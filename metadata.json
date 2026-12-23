@@ -1,0 +1,6 @@
+{
+  "name": "Maschine+ Lab Studio",
+  "description": "Interactive Maschine+ Lab hardware workbench, WebAudio DSP & step-sequencer twin, dual 480x272 display designer, Linux VST3 SDK generator, and MCP command runner.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
