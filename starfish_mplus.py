@@ -523,28 +523,33 @@ class StarfishApp:
 
     def update_leds(self, leds):
         n = self.n
+        c_white = getattr(n, "LED_WHITE", 0)
+        c_cyan = getattr(n, "LED_CYAN", c_white)
+        c_blue = getattr(n, "LED_BLUE", c_cyan)
+        c_play = getattr(n, "LED_GREEN", c_white)
+        c_step = getattr(n, "LED_ORANGE", c_cyan)
         for btn, pg in self.button_map.items():
             name = n.BUTTONS[btn]
             led = n.LEDS.get(name)
             if led is None:
                 continue
-            leds[led] = n.led_byte(n.LED_WHITE, n.BRIGHT if self.page == pg else n.DIM)
+            leds[led] = n.led_byte(c_white, n.BRIGHT if self.page == pg else n.DIM)
         play_led = n.LEDS.get("PLAY")
         if play_led is not None:
-            leds[play_led] = n.led_byte(n.LED_GREEN, n.BRIGHT if self.playing else n.DIM)
+            leds[play_led] = n.led_byte(c_play, n.BRIGHT if self.playing else n.DIM)
         cur_step = self.lib.mp_get_cur_step()
         for pad in range(n.NUM_PADS):
             pnum = n.PAD_NUMBER[pad] - 1
             if self.page == "SEQ":
                 on = bool(self.lib.mp_get_drum_step(self.sel_drum, pnum))
                 if self.playing and pnum == cur_step:
-                    leds[n.LED_PAD + pad] = n.led_byte(n.LED_WHITE, n.BRIGHT)
+                    leds[n.LED_PAD + pad] = n.led_byte(c_white, n.BRIGHT)
                 elif on:
-                    leds[n.LED_PAD + pad] = n.led_byte(n.LED_ORANGE, n.BRIGHT)
+                    leds[n.LED_PAD + pad] = n.led_byte(c_step, n.BRIGHT)
                 else:
-                    leds[n.LED_PAD + pad] = n.led_byte(n.LED_BLUE, n.DIM)
+                    leds[n.LED_PAD + pad] = n.led_byte(c_blue, n.DIM)
             else:
-                leds[n.LED_PAD + pad] = n.led_byte(n.LED_CYAN, n.BRIGHT if self.pad_down[pad] else n.DIM)
+                leds[n.LED_PAD + pad] = n.led_byte(c_cyan, n.BRIGHT if self.pad_down[pad] else n.DIM)
 
     def render_left(self, t, scope):
         c = self.cv_a
