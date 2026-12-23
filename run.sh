@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$HERE"
+
+# 1. Build libstarfish_dsp.so automatically on Maschine+ Developer Image if not pre-built
+if [ ! -f "$HERE/libstarfish_dsp.so" ]; then
+  if command -v gcc >/dev/null 2>&1; then
+    echo "[STARFISH] Building libstarfish_dsp.so..."
+    make -C "$HERE/native" MARCH=x86-64
+  else
+    echo "[STARFISH] ERROR: libstarfish_dsp.so is missing and gcc is not installed."
+    echo "[STARFISH] Download the compiled artifact from GitHub Actions (build.yml)."
+    exit 1
+  fi
+fi
+
+# 2. Detect Developer Image (ni-maschine-plus-demo) vs Release Image (ni-mh1071-display)
+MODE="dev"
+if command -v ni-mh1071-display >/dev/null 2>&1 && ! systemctl list-unit-files ni-maschine-plus-demo.service >/dev/null 2>&1; then
+  MODE="release"
+fi
+
+unbind_vtcon() {
+  for vt in /sys/class/vtconsole/vtcon*; do
+    if [ -f "$vt/name" ] && grep -q "frame buffer" "$vt/name"; then
+      echo 0 > "$vt/bind" 2>/dev/null || true
+    fi
+  done
+}
+
+restore_maschine() {
+  echo "[STARFISH] Restoring Maschine+ display services..."
+  if [ "$MODE" = "release" ]; then
+    ni-mh1071-display off || true
+  else
+    systemctl start ni-mh1071-console ni-maschine-plus-demo 2>/dev/null || true
+  fi
+}
+
+trap restore_maschine EXIT INT TERM
+
+if [ "$MODE" = "release" ]; then
+  ni-mh1071-display on dual
+else
+  systemctl stop ni-maschine-plus-demo ni-mh1071-console 2>/dev/null || true
+fi
+unbind_vtcon
+
+mkdir -p "$HERE/results"
+echo "[STARFISH] Starting dual-screen synth (hold FILE 2s or Ctrl-C to quit)..."
+exec python3 "$HERE/starfish_mplus.py" --stats 10 --log "$HERE/results/starfish-run.log" "$@"
