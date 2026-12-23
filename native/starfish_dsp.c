@@ -570,7 +570,11 @@ static void *audio_loop(void *arg) {
         return NULL;
     }
     snd_pcm_hw_params_t *hw = NULL;
-    snd_pcm_hw_params_alloca(&hw);
+    if (snd_pcm_hw_params_malloc(&hw) < 0) {
+        snd_pcm_close(pcm);
+        g_audio_err = 3;
+        return NULL;
+    }
     snd_pcm_hw_params_any(pcm, hw);
     snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED);
     snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S16_LE);
@@ -582,7 +586,9 @@ static void *audio_loop(void *arg) {
     snd_pcm_uframes_t bufsize = BLOCK_FRAMES * 4;
     snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &bufsize);
 
-    if (snd_pcm_hw_params(pcm, hw) < 0) {
+    int hw_rc = snd_pcm_hw_params(pcm, hw);
+    snd_pcm_hw_params_free(hw);
+    if (hw_rc < 0) {
         snd_pcm_close(pcm);
         g_audio_err = 3;
         return NULL;
