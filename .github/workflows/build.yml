@@ -26,7 +26,7 @@ jobs:
         run: |
           python3 -m py_compile starfish_mplus.py
           chmod +x run.sh
-          nm -D libstarfish_dsp.so | grep -E "mp_boot|mp_audio_start|mp_note|mp_set_param"
+          nm -D libstarfish_dsp.so | grep -E "mp_boot|mp_audio_start|mp_note|mp_set_param|mp_gfx_render_left|mp_gfx_render_right"
           objdump -T libstarfish_dsp.so | grep -oE "GLIBC_[0-9.]+" | sort -Vu | tail -n 5
 
       - name: Package deployable kit
