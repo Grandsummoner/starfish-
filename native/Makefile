@@ -8,12 +8,12 @@ TARGET  := ../libstarfish_dsp.so
 
 all: $(TARGET)
 
-$(TARGET): starfish_dsp.c
-	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+$(TARGET): starfish_dsp.c starfish_gfx.c
+	$(CC) $(CFLAGS) -o $@ starfish_dsp.c starfish_gfx.c $(LDFLAGS)
 
 # Quick syntax & ABI compile check on machines without libasound2-dev
 check:
-	$(CC) -O2 -Wall -Wextra -std=gnu99 -fPIC -DNO_ALSA -shared -o /tmp/libstarfish_dsp_check.so starfish_dsp.c -lpthread -lm
+	$(CC) -O2 -Wall -Wextra -Werror -std=gnu99 -fPIC -DNO_ALSA -shared -o /tmp/libstarfish_dsp_check.so starfish_dsp.c starfish_gfx.c -lpthread -lm
 	rm -f /tmp/libstarfish_dsp_check.so
 
 clean:

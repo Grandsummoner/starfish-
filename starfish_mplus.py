@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
-"""STARFISH on Maschine+ — High-resolution dual 480x272 framebuffer synth + 8-track drum runner.
+"""STARFISH on Maschine+ — Native C99 60-FPS dual 480x272 synth + 8-track drum runner.
 
 Reuses NI's /usr/bin/ni-maschine-plus-demo for verified USB HID, LEDs, and dual 480x272
-XRGB32 framebuffers (with automatic /dev/fb1 fallback if Screen 2 is unavailable), paired
-with libstarfish_dsp.so (C99 ALSA polyphonic synth + 8-track drum engine).
+XRGB32 framebuffers (with automatic /dev/fb1 fallback), paired with libstarfish_dsp.so
+(C99 ALSA polyphonic synth + 8-track drums + native anti-aliased graphics engine).
 
-Highlights:
+Features:
+- Silky smooth native C99 anti-aliased rendering (~2 ms dual-screen -> locked 30–60 FPS).
+- Exact Starfish fwsc K1-K4 order on EVERY page & sub-page + K5-K8 visual stage
+  (or next SEQ sub-page in Drum Grid mode).
+- All 10 genuinely distinct animated Visual Kits + AUTO cycle mode.
 - Full sub-page cycling on ALL top buttons: FX (1/3) SEL (1/2) ENV (1/2) LFO (1/3)
   EDIT (1/3) GLO (1/4) ARP (1/3) SEQ (1/4) + PAD_MODE=HOME (1/3) + KEYBOARD=SAVE.
-- True deep-obsidian XRGB32 palette (0xFF alpha) engineered for crisp Maschine+ LCD contrast.
-- Full animated FX visualizers restored:
-    FX 1/3: Shimmer orbital particles, drifting Cloud waves, Delay ping-pong ripples, Reverb halo
-    FX 2/3: Animated 10-tap ping-pong delay echo comb + live tanh Saturation transfer curve
-    FX 3/3: Smooth animated 16-step Trance Gate with BPM playhead + smooth curve overlay
-- Smooth filled gradient Filter & Envelope curves, multi-harmonic LFO & swarm ribbons,
-  engine-specific unison oscilloscope, 6 randomized mascot boot scenes + matching Screen 2
-  boot stage, and high-res music-reactive harmonic kaleidoscope stage with 10 palettes.
+- BUTTON_8 and STEP both open SEQ Drum Grid mode.
 - Safe FILE hold (1.5s with live countdown bar) + clean shutdown clearing both screens.
 """
 import argparse
@@ -44,6 +41,7 @@ KNOB_ACCEL_REF = float(os.environ.get("MP_KNOB_REF", "500"))
 KNOB_ACCEL_MAX = float(os.environ.get("MP_KNOB_MAX", "4"))
 FILE_HOLD_SECS = 1.5
 BOOT_SPLASH_SECS = 3.2
+TARGET_FPS = 45.0
 
 # Parameter indices matching native/starfish_dsp.c
 P_OSC_WAVE, P_UNISON, P_DETUNE, P_PW = 0, 1, 2, 3
@@ -57,19 +55,13 @@ P_LFO_RATE, P_LFO_DEPTH = 22, 23
 P_DELAY_MIX, P_DELAY_TIME, P_REVERB, P_DRIVE = 24, 25, 26, 27
 P_SYNTH_LVL, P_DRUM_LVL, P_DRUM_KIT, P_BPM = 28, 29, 30, 31
 
-PAGES = ["FX", "SEL", "ENV", "LFO", "EDIT", "GLO", "ARP", "SEQ"]
-PAGE_COLORS = {
-    "HOME": (34, 211, 238),
-    "FX":   (192, 132, 252),
-    "SEL":  (56, 189, 248),
-    "ENV":  (52, 211, 153),
-    "LFO":  (251, 191, 36),
-    "EDIT": (244, 114, 182),
-    "GLO":  (125, 211, 252),
-    "ARP":  (96, 165, 250),
-    "SEQ":  (245, 158, 11),
-    "SAVE": (251, 191, 36),
+# Page IDs matching native/starfish_gfx.c
+PG_HOME, PG_FX, PG_SEL, PG_ENV, PG_LFO, PG_EDIT, PG_GLO, PG_ARP, PG_SEQ, PG_SAVE = range(10)
+PAGE_IDS = {
+    "HOME": PG_HOME, "FX": PG_FX, "SEL": PG_SEL, "ENV": PG_ENV, "LFO": PG_LFO,
+    "EDIT": PG_EDIT, "GLO": PG_GLO, "ARP": PG_ARP, "SEQ": PG_SEQ, "SAVE": PG_SAVE,
 }
+
 DEFAULT_PAGE_SUBS = {
     "HOME": ["PATCH PERF", "PATCH STAGE", "GLOBAL MIX"],
     "FX":   ["FX RACK", "DLY & SAT", "TRANCE GATE"],
@@ -82,28 +74,35 @@ DEFAULT_PAGE_SUBS = {
     "SEQ":  ["DRUM VOX", "EUCLID & GRV", "DRUM LOOP", "SIDECHAIN"],
     "SAVE": ["USER BANK X"],
 }
-DRUM_COLORS = [
-    (244, 63, 94),   # BD
-    (251, 146, 60),  # SD
-    (250, 204, 21),  # CH
-    (163, 230, 53),  # OH
-    (52, 211, 153),  # CP
-    (56, 189, 248),  # TM
-    (129, 140, 248), # RD
-    (232, 121, 249), # RS
-]
-FILTER_NAMES = ["LP", "BP", "HP", "NOTCH"]
-ROUTE_NAMES = ["PAR", "SER", "DUAL"]
+FILTER_NAMES = ["LOWPASS", "BANDPASS", "HIGHPASS", "NOTCH"]
+ROUTE_NAMES = ["SERIAL", "PARALLEL", "SPLIT"]
+SUB_WAVES = ["SQUARE", "SINE", "TRI"]
+SPACE_ERAS = ["PLATE", "HALL", "ROOM", "CLOUD", "SHIMMER"]
+SAT_NAMES = ["TAPE", "TUBE", "CRUSH", "OFF"]
+GATE_SHAPES = ["OFF", "TRNC 1", "TRNC 2", "PUMP", "STUT", "SWEEP", "GATE 7", "GATE 8", "GATE 9", "GATE 10", "GATE 11", "GATE 12"]
+GATE_RATES = ["1/8", "1/16", "1/16T", "1/32"]
+LFO_WAVES = ["SINE", "TRI", "SAW", "S&H"]
+LFO_TARGETS = ["FLT1 CUT", "FLT2 CUT", "PITCH", "AMP", "PAN", "PW", "DETUNE", "RESO", "FX MIX", "DRIVE", "FM", "RING", "SUB", "NOISE", "SHIM", "SPREAD"]
+ARP_MODES = ["UP", "DOWN", "UP/DN", "RAND", "ORDER", "CHORD"]
+ARP_RATES = ["1/1", "1/2", "1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"]
+PROG_STYLES = ["OFF", "EDM 1", "TRANCE", "MELODIC", "DEEP", "SUNSET", "DRIVE", "CHILL"]
+PROG_VOICINGS = ["CLOSE", "OPEN", "DROP2", "WIDE"]
+PROG_MODES = ["KEY TRIG", "AUTO", "LATCH"]
+DRUM_LOOPS = ["1 BAR", "2 BAR", "3 BAR", "4 BAR"]
+BAR_VIEWS = ["FOLLOW", "FIXED"]
+AUTO_FILLS = ["OFF", "4 BAR", "8 BAR", "16 BAR"]
+DUCK_SRCS = ["BD", "SD", "CH", "ALL"]
+DRUM_BUSES = ["CLEAN", "WARM CON", "PUNCH", "CRUSH"]
 SCALE_NAMES = ["CHROM", "MAJOR", "MINOR", "DORIAN", "PENTA", "PHRYG"]
 ROOT_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+CHORD_NAMES = ["SINGLE", "OCTAVE", "FIFTH", "MAJ", "MIN", "7TH"]
 VOICE_MODES = ["POLY", "MONO", "LEGATO"]
-GATE_SHAPES = ["OFF", "TRNC 1", "TRNC 2", "PUMP", "STUT", "SWEEP"]
-GATE_RATES = ["1/8", "1/16", "1/16T", "1/32"]
-ARP_MODES = ["OFF", "UP", "DOWN", "UP/DN", "RAND", "CHORD"]
-ARP_RATES = ["1/4", "1/8", "1/8T", "1/16", "1/32"]
-PROG_NAMES = ["I-V-vi-IV", "vi-IV-I-V", "i-VI-III-VII", "ii-V-I-vi", "I-iii-vi-IV", "i-iv-v-i"]
-THEME_NAMES = ["OCEAN", "NEON", "AMBER", "MONO"]
+AT_DESTS = ["CUTOFF", "VIBRATO", "AMP", "DRIVE"]
+THEME_NAMES = ["OCEAN", "ABYSSAL", "AMBER", "MONO"]
 STYLE_NAMES = ["ALL", "PAD", "LEAD", "BASS", "PLUCK", "ARP"]
+BT_MODES = ["PC + KYBD", "PC ONLY", "KYBD ONLY", "OFF"]
+OUT_MODES = ["AUTO 0DB", "+3DB", "+6DB", "PAD -6DB"]
+SAVE_ACTIONS = ["SAVE", "INIT", "REVERT"]
 MASCOT_TITLES = [
     "BEACH CHILLIN", "MOON EXPLORER", "SUB CAPTAIN",
     "CAMPFIRE JAM", "ROCKET SKATER", "STARFISH CHEF",
@@ -113,78 +112,112 @@ WHITE_OFFSETS = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24, 26]
 BUTTON_TO_PAGE = {
     "BUTTON_1": "FX", "BUTTON_2": "SEL", "BUTTON_3": "ENV", "BUTTON_4": "LFO",
     "BUTTON_5": "EDIT", "BUTTON_6": "GLO", "BUTTON_7": "ARP", "BUTTON_8": "SEQ",
+    "STEP": "SEQ",  # Also allow hardware STEP button to open Drum Grid mode
 }
 
-FONT = {
-    "A": [0x0E,0x11,0x11,0x1F,0x11,0x11,0x11], "B": [0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E],
-    "C": [0x0E,0x11,0x10,0x10,0x10,0x11,0x0E], "D": [0x1C,0x12,0x11,0x11,0x11,0x12,0x1C],
-    "E": [0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F], "F": [0x1F,0x10,0x10,0x1E,0x10,0x10,0x10],
-    "G": [0x0E,0x11,0x10,0x17,0x11,0x11,0x0F], "H": [0x11,0x11,0x11,0x1F,0x11,0x11,0x11],
-    "I": [0x0E,0x04,0x04,0x04,0x04,0x04,0x0E], "J": [0x07,0x02,0x02,0x02,0x12,0x12,0x0C],
-    "K": [0x11,0x12,0x14,0x18,0x14,0x12,0x11], "L": [0x10,0x10,0x10,0x10,0x10,0x10,0x1F],
-    "M": [0x11,0x1B,0x15,0x15,0x11,0x11,0x11], "N": [0x11,0x19,0x15,0x13,0x11,0x11,0x11],
-    "O": [0x0E,0x11,0x11,0x11,0x11,0x11,0x0E], "P": [0x1E,0x11,0x11,0x1E,0x10,0x10,0x10],
-    "Q": [0x0E,0x11,0x11,0x11,0x15,0x12,0x0D], "R": [0x1E,0x11,0x11,0x1E,0x14,0x12,0x11],
-    "S": [0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E], "T": [0x1F,0x04,0x04,0x04,0x04,0x04,0x04],
-    "U": [0x11,0x11,0x11,0x11,0x11,0x11,0x0E], "V": [0x11,0x11,0x11,0x11,0x11,0x0A,0x04],
-    "W": [0x11,0x11,0x11,0x15,0x15,0x1B,0x11], "X": [0x11,0x11,0x0A,0x04,0x0A,0x11,0x11],
-    "Y": [0x11,0x11,0x0A,0x04,0x04,0x04,0x04], "Z": [0x1F,0x01,0x02,0x04,0x08,0x10,0x1F],
-    "0": [0x0E,0x11,0x13,0x15,0x19,0x11,0x0E], "1": [0x04,0x0C,0x04,0x04,0x04,0x04,0x0E],
-    "2": [0x0E,0x11,0x01,0x06,0x08,0x10,0x1F], "3": [0x1F,0x02,0x04,0x06,0x01,0x11,0x0E],
-    "4": [0x02,0x06,0x0A,0x12,0x1F,0x02,0x02], "5": [0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E],
-    "6": [0x06,0x08,0x10,0x1E,0x11,0x11,0x0E], "7": [0x1F,0x01,0x02,0x04,0x08,0x08,0x08],
-    "8": [0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E], "9": [0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C],
-    ":": [0x00,0x04,0x04,0x00,0x04,0x04,0x00], ".": [0x00,0x00,0x00,0x00,0x00,0x0C,0x0C],
-    "-": [0x00,0x00,0x00,0x1F,0x00,0x00,0x00], "+": [0x00,0x04,0x04,0x1F,0x04,0x04,0x00],
-    "/": [0x01,0x01,0x02,0x04,0x08,0x10,0x10], "%": [0x18,0x19,0x02,0x04,0x08,0x13,0x03],
-    " ": [0x00,0x00,0x00,0x00,0x00,0x00,0x00], "!": [0x04,0x04,0x04,0x04,0x04,0x00,0x04],
-    "(": [0x02,0x04,0x08,0x08,0x08,0x04,0x02], ")": [0x08,0x04,0x02,0x02,0x02,0x04,0x08],
-    "|": [0x04,0x04,0x04,0x04,0x04,0x04,0x04], ">": [0x10,0x08,0x04,0x02,0x04,0x08,0x10],
-    "#": [0x0A,0x0A,0x1F,0x0A,0x1F,0x0A,0x0A], "'": [0x04,0x04,0x08,0x00,0x00,0x00,0x00],
-    "&": [0x0C,0x12,0x14,0x08,0x15,0x12,0x0D], ",": [0x00,0x00,0x00,0x00,0x04,0x04,0x08],
-}
 
-# Deep obsidian color theme for crisp high-contrast Maschine+ IPS LCD output
-BG_MAIN = 0xFF010308
-BG_CARD = 0xFF060C16
-BG_CARD_ALT = 0xFF0A1220
-BG_TRACK = 0xFF111E30
-BORDER_DIM = 0xFF1B3048
-TEXT_PRI = 0xFFF8FAFC
-TEXT_SEC = 0xFF94A3B8
+class StarfishGfxState(ctypes.Structure):
+    """Exact field-for-field mirror of StarfishGfxState in native/starfish_gfx.c."""
+    _fields_ = [
+        ("t", ctypes.c_float),
+        ("peak", ctypes.c_float),
+        ("boot_pct", ctypes.c_float),
+        ("boot_act", ctypes.c_int32),
+        ("page", ctypes.c_int32),
+        ("sub_idx", ctypes.c_int32),
+        ("sub_count", ctypes.c_int32),
+        ("playing", ctypes.c_int32),
+        ("cur_step", ctypes.c_int32),
+        ("sel_drum", ctypes.c_int32),
+        ("drum_kit", ctypes.c_int32),
+        ("bpm", ctypes.c_int32),
+        ("browser_open", ctypes.c_int32),
+        ("preset_idx", ctypes.c_int32),
+        ("preset_count", ctypes.c_int32),
+        ("pat_count", ctypes.c_int32),
+        ("vis_kit", ctypes.c_int32),
+        ("vis_intens", ctypes.c_int32),
+        ("vis_hue", ctypes.c_int32),
+        ("vis_chaos", ctypes.c_int32),
+        ("file_active", ctypes.c_int32),
+        ("file_pct", ctypes.c_float),
+        ("file_rem", ctypes.c_float),
+        ("hud_active", ctypes.c_int32),
+        ("osc_wave", ctypes.c_int32),
+        ("unison", ctypes.c_int32),
+        ("detune", ctypes.c_float),
+        ("pw", ctypes.c_float),
+        ("f1_cut", ctypes.c_float),
+        ("f1_res", ctypes.c_float),
+        ("f1_type", ctypes.c_int32),
+        ("f2_cut", ctypes.c_float),
+        ("f2_res", ctypes.c_float),
+        ("f2_type", ctypes.c_int32),
+        ("f_route", ctypes.c_int32),
+        ("atk", ctypes.c_float),
+        ("dec", ctypes.c_float),
+        ("sus", ctypes.c_float),
+        ("rel", ctypes.c_float),
+        ("fatk", ctypes.c_float),
+        ("fdec", ctypes.c_float),
+        ("fsus", ctypes.c_float),
+        ("frel", ctypes.c_float),
+        ("lfo_rate", ctypes.c_float),
+        ("lfo_depth", ctypes.c_float),
+        ("lfo2_rate", ctypes.c_float),
+        ("lfo2_depth", ctypes.c_float),
+        ("swarm", ctypes.c_float),
+        ("shimmer", ctypes.c_float),
+        ("cloud", ctypes.c_float),
+        ("dly_mix", ctypes.c_float),
+        ("dly_time", ctypes.c_float),
+        ("feedback", ctypes.c_float),
+        ("reverb", ctypes.c_float),
+        ("drive", ctypes.c_float),
+        ("sat_mode", ctypes.c_int32),
+        ("gate_shape", ctypes.c_int32),
+        ("gate_rate", ctypes.c_int32),
+        ("gate_depth", ctypes.c_float),
+        ("gate_smooth", ctypes.c_float),
+        ("synth_lvl", ctypes.c_float),
+        ("prog_lvl", ctypes.c_float),
+        ("arp_lvl", ctypes.c_float),
+        ("drum_lvl", ctypes.c_float),
+        ("k_pct", ctypes.c_float * 8),
+        ("scope", ctypes.c_float * 128),
+        ("drum_grid", ctypes.c_uint8 * 128),
+        ("preset_name", ctypes.c_char * 32),
+        ("sub_title", ctypes.c_char * 24),
+        ("boot_title", ctypes.c_char * 24),
+        ("boot_jingle", ctypes.c_char * 24),
+        ("hud_text", ctypes.c_char * 32),
+        ("k_lbl", (ctypes.c_char * 16) * 8),
+        ("k_val", (ctypes.c_char * 16) * 8),
+        ("browser_names", (ctypes.c_char * 36) * 8),
+        ("browser_sel", ctypes.c_int32),
+        ("browser_start", ctypes.c_int32),
+        ("drum_names", (ctypes.c_char * 4) * 8),
+        ("eng_name", ctypes.c_char * 12),
+        ("gate_name", ctypes.c_char * 12),
+        ("gate_rate_name", ctypes.c_char * 8),
+        ("vis_title", ctypes.c_char * 16),
+        ("vis_col", ctypes.c_uint32 * 4),
+    ]
 
 
-def rgb(r, g, b):
-    return 0xFF000000 | (int(max(0, min(255, r))) << 16) | (int(max(0, min(255, g))) << 8) | int(max(0, min(255, b)))
-
-
-def c_tuple(col):
-    return ((col >> 16) & 0xFF, (col >> 8) & 0xFF, col & 0xFF)
-
-
-def lerp_rgb(c1, c2, t):
-    t = max(0.0, min(1.0, t))
-    return (
-        int(c1[0] + (c2[0] - c1[0]) * t),
-        int(c1[1] + (c2[1] - c1[1]) * t),
-        int(c1[2] + (c2[2] - c1[2]) * t),
-    )
-
-
-def dim_col(col, frac):
-    r, g, b = c_tuple(col)
-    return rgb(r * frac, g * frac, b * frac)
+def _cstr(text, max_len):
+    return str(text).encode("ascii", "ignore")[:max_len - 1]
 
 
 def hue_rotate(c, deg):
     if not deg:
         return c
     rad = math.radians(deg)
-    cos_a, sin_a = math.cos(rad), math.sin(rad)
+    ca, sa = math.cos(rad), math.sin(rad)
     r, g, b = c[0] / 255.0, c[1] / 255.0, c[2] / 255.0
-    nr = (0.299 + 0.701 * cos_a + 0.168 * sin_a) * r + (0.587 - 0.587 * cos_a + 0.330 * sin_a) * g + (0.114 - 0.114 * cos_a - 0.497 * sin_a) * b
-    ng = (0.299 - 0.299 * cos_a - 0.328 * sin_a) * r + (0.587 + 0.413 * cos_a + 0.035 * sin_a) * g + (0.114 - 0.114 * cos_a + 0.292 * sin_a) * b
-    nb = (0.299 - 0.300 * cos_a + 1.250 * sin_a) * r + (0.587 - 0.588 * cos_a - 1.050 * sin_a) * g + (0.114 + 0.886 * cos_a - 0.203 * sin_a) * b
+    nr = (0.299 + 0.701 * ca + 0.168 * sa) * r + (0.587 - 0.587 * ca + 0.330 * sa) * g + (0.114 - 0.114 * ca - 0.497 * sa) * b
+    ng = (0.299 - 0.299 * ca - 0.328 * sa) * r + (0.587 + 0.413 * ca + 0.035 * sa) * g + (0.114 - 0.114 * ca + 0.292 * sa) * b
+    nb = (0.299 - 0.300 * ca + 1.250 * sa) * r + (0.587 - 0.588 * ca - 1.050 * sa) * g + (0.114 + 0.886 * ca - 0.203 * sa) * b
     return (int(max(0, min(255, nr * 255))), int(max(0, min(255, ng * 255))), int(max(0, min(255, nb * 255))))
 
 
@@ -196,13 +229,16 @@ def hex_to_rgb(hx, fallback=(34, 211, 238)):
         return fallback
 
 
+def pack_u32(c):
+    return ((int(c[0]) & 0xFF) << 16) | ((int(c[1]) & 0xFF) << 8) | (int(c[2]) & 0xFF)
+
+
 class RawLinuxFB:
-    """Direct /dev/fbX fallback in case NI's Framebuffer('right') cannot be opened."""
+    """Direct /dev/fb1 fallback if NI's Framebuffer('right') cannot be opened."""
     def __init__(self, path="/dev/fb1", name="raw_right"):
         self.path = path
         self.name = name
         self.fd = os.open(path, os.O_RDWR)
-        # FBIOGET_FSCREENINFO = 0x4602, FBIOGET_VSCREENINFO = 0x4600
         finfo = bytearray(80)
         vinfo = bytearray(160)
         fcntl.ioctl(self.fd, 0x4602, finfo, True)
@@ -212,12 +248,10 @@ class RawLinuxFB:
         self.fb_stride = struct.unpack_from("<I", finfo, 48)[0] or (self.width * 4)
         self.fb_x = 0
         self.fb_y = 0
-        map_len = max(self.fb_stride * self.height, W * H * 4)
-        self.mm = mmap.mmap(self.fd, map_len, mmap.MAP_SHARED, mmap.PROT_WRITE | mmap.PROT_READ)
+        self.mm = mmap.mmap(self.fd, max(self.fb_stride * self.height, W * H * 4), mmap.MAP_SHARED, mmap.PROT_WRITE | mmap.PROT_READ)
 
     def flush(self):
         try:
-            # Trigger pan/sync gently if supported
             vinfo = bytearray(160)
             fcntl.ioctl(self.fd, 0x4600, vinfo, True)
             fcntl.ioctl(self.fd, 0x4606, vinfo, False)
@@ -231,308 +265,11 @@ class RawLinuxFB:
             os.close(self.fd)
 
 
-class Canvas:
-    """Fast high-resolution 480x272 XRGB32 (0xFF alpha) software framebuffer."""
-    def __init__(self, w=W, h=H):
-        self.w = w
-        self.h = h
-        self.stride = w * 4
-        self.buf = bytearray(w * h * 4)
-
-    def clear(self, color=BG_MAIN):
-        px = struct.pack("<I", 0xFF000000 | color)
-        self.buf[:] = px * (self.w * self.h)
-
-    def px(self, x, y, color):
-        ix, iy = int(x), int(y)
-        if 0 <= ix < self.w and 0 <= iy < self.h:
-            off = iy * self.stride + ix * 4
-            self.buf[off:off + 4] = struct.pack("<I", 0xFF000000 | color)
-
-    def px_add(self, x, y, r, g, b, alpha=1.0):
-        ix, iy = int(x), int(y)
-        if 0 <= ix < self.w and 0 <= iy < self.h:
-            off = iy * self.stride + ix * 4
-            nb = min(255, int(self.buf[off] + b * alpha))
-            ng = min(255, int(self.buf[off + 1] + g * alpha))
-            nr = min(255, int(self.buf[off + 2] + r * alpha))
-            self.buf[off] = nb
-            self.buf[off + 1] = ng
-            self.buf[off + 2] = nr
-            self.buf[off + 3] = 255
-
-    def px_blend(self, x, y, r, g, b, alpha):
-        ix, iy = int(x), int(y)
-        if 0 <= ix < self.w and 0 <= iy < self.h:
-            a = max(0.0, min(1.0, alpha))
-            inv = 1.0 - a
-            off = iy * self.stride + ix * 4
-            self.buf[off] = int(self.buf[off] * inv + b * a)
-            self.buf[off + 1] = int(self.buf[off + 1] * inv + g * a)
-            self.buf[off + 2] = int(self.buf[off + 2] * inv + r * a)
-            self.buf[off + 3] = 255
-
-    def rect(self, x, y, w, h, color):
-        x0 = max(0, int(x))
-        y0 = max(0, int(y))
-        x1 = min(self.w, int(x + w))
-        y1 = min(self.h, int(y + h))
-        if x1 <= x0 or y1 <= y0:
-            return
-        row = struct.pack("<I", 0xFF000000 | color) * (x1 - x0)
-        rw = len(row)
-        off = y0 * self.stride + x0 * 4
-        for _ in range(y1 - y0):
-            self.buf[off:off + rw] = row
-            off += self.stride
-
-    def rect_blend(self, x, y, w, h, color, alpha=0.5):
-        x0 = max(0, int(x))
-        y0 = max(0, int(y))
-        x1 = min(self.w, int(x + w))
-        y1 = min(self.h, int(y + h))
-        if x1 <= x0 or y1 <= y0:
-            return
-        r, g, b = c_tuple(color)
-        a = max(0.0, min(1.0, alpha))
-        inv = 1.0 - a
-        ra, ga, ba = int(r * a), int(g * a), int(b * a)
-        for yy in range(y0, y1):
-            off = yy * self.stride + x0 * 4
-            for _ in range(x1 - x0):
-                self.buf[off] = min(255, int(self.buf[off] * inv) + ba)
-                self.buf[off + 1] = min(255, int(self.buf[off + 1] * inv) + ga)
-                self.buf[off + 2] = min(255, int(self.buf[off + 2] * inv) + ra)
-                self.buf[off + 3] = 255
-                off += 4
-
-    def rrect(self, x, y, w, h, color, r=4):
-        """Crisp rounded-corner filled rectangle."""
-        x, y, w, h = int(x), int(y), int(w), int(h)
-        if w <= 0 or h <= 0:
-            return
-        r = max(0, min(r, w // 2, h // 2))
-        if r <= 0:
-            self.rect(x, y, w, h, color)
-            return
-        self.rect(x, y + r, w, h - 2 * r, color)
-        for dy in range(r):
-            inset = r - int(math.sqrt(max(0, r * r - (r - dy - 0.5) ** 2)))
-            self.rect(x + inset, y + dy, w - 2 * inset, 1, color)
-            self.rect(x + inset, y + h - 1 - dy, w - 2 * inset, 1, color)
-
-    def vgrad(self, x, y, w, h, c_top, c_bot, step=1):
-        x0 = max(0, int(x))
-        x1 = min(self.w, int(x + w))
-        y0 = max(0, int(y))
-        y1 = min(self.h, int(y + h))
-        span = max(1, y1 - y0)
-        rw = x1 - x0
-        if rw <= 0 or span <= 0:
-            return
-        for yy in range(y0, y1, step):
-            col = rgb(*lerp_rgb(c_top, c_bot, (yy - y0) / span))
-            row = struct.pack("<I", col) * rw
-            rlen = len(row)
-            for sy in range(min(step, y1 - yy)):
-                off = (yy + sy) * self.stride + x0 * 4
-                self.buf[off:off + rlen] = row
-
-    def fill_circle(self, cx, cy, r, color):
-        cx, cy, r = int(cx), int(cy), int(r)
-        if r <= 0:
-            return
-        r2 = r * r
-        px4 = struct.pack("<I", 0xFF000000 | color)
-        for dy in range(-r, r + 1):
-            py = cy + dy
-            if py < 0 or py >= self.h:
-                continue
-            dx = int(math.sqrt(max(0, r2 - dy * dy)))
-            x0 = max(0, cx - dx)
-            x1 = min(self.w, cx + dx + 1)
-            if x1 > x0:
-                off = py * self.stride + x0 * 4
-                self.buf[off:off + (x1 - x0) * 4] = px4 * (x1 - x0)
-
-    def circle_outline(self, cx, cy, r, color, thick=1.5):
-        """Smooth ring outline without filling the interior."""
-        cx, cy = float(cx), float(cy)
-        r_out = r + thick * 0.5
-        r_in = max(0.0, r - thick * 0.5)
-        r_out2 = r_out * r_out
-        r_in2 = r_in * r_in
-        col_r, col_g, col_b = c_tuple(color)
-        y0 = max(0, int(cy - r_out - 1))
-        y1 = min(self.h - 1, int(cy + r_out + 1))
-        x0 = max(0, int(cx - r_out - 1))
-        x1 = min(self.w - 1, int(cx + r_out + 1))
-        for py in range(y0, y1 + 1):
-            dy2 = (py - cy) ** 2
-            off = py * self.stride + x0 * 4
-            for px in range(x0, x1 + 1):
-                d2 = (px - cx) ** 2 + dy2
-                if r_in2 <= d2 <= r_out2:
-                    self.buf[off] = col_b
-                    self.buf[off + 1] = col_g
-                    self.buf[off + 2] = col_r
-                    self.buf[off + 3] = 255
-                off += 4
-
-    def glow_circle(self, cx, cy, r, color, intensity=0.55):
-        """Soft radial additive glow halo for high-res neon look."""
-        cx, cy, r = int(cx), int(cy), max(2, int(r))
-        cr, cg, cb = c_tuple(color)
-        y0 = max(0, cy - r)
-        y1 = min(self.h - 1, cy + r)
-        x0 = max(0, cx - r)
-        x1 = min(self.w - 1, cx + r)
-        inv_r = 1.0 / r
-        for py in range(y0, y1 + 1, 1):
-            dy = py - cy
-            dy2 = dy * dy
-            off = py * self.stride + x0 * 4
-            for px in range(x0, x1 + 1, 1):
-                dx = px - cx
-                d2 = dx * dx + dy2
-                if d2 < r * r:
-                    t = 1.0 - math.sqrt(d2) * inv_r
-                    a = t * t * intensity
-                    self.buf[off] = min(255, int(self.buf[off] + cb * a))
-                    self.buf[off + 1] = min(255, int(self.buf[off + 1] + cg * a))
-                    self.buf[off + 2] = min(255, int(self.buf[off + 2] + cr * a))
-                    self.buf[off + 3] = 255
-                off += 4
-
-    def ring_arc(self, cx, cy, radius, a_start_deg, a_sweep_deg, color, thick=3.0):
-        """Crisp radial arc gauge (used on FX knobs & dials)."""
-        segs = max(8, int(abs(a_sweep_deg) / 6))
-        prev = None
-        for i in range(segs + 1):
-            ang = math.radians(a_start_deg + a_sweep_deg * (i / float(segs)))
-            px = cx + math.cos(ang) * radius
-            py = cy + math.sin(ang) * radius
-            if prev is not None:
-                self.line(prev[0], prev[1], px, py, color, max(1, int(thick)))
-            prev = (px, py)
-        return prev
-
-    def fill_ellipse(self, cx, cy, rx, ry, color):
-        cx, cy, rx, ry = int(cx), int(cy), max(1, int(rx)), max(1, int(ry))
-        px4 = struct.pack("<I", 0xFF000000 | color)
-        for dy in range(-ry, ry + 1):
-            py = cy + dy
-            if py < 0 or py >= self.h:
-                continue
-            frac = 1.0 - (dy * dy) / float(ry * ry)
-            if frac <= 0:
-                continue
-            dx = int(rx * math.sqrt(frac))
-            x0 = max(0, cx - dx)
-            x1 = min(self.w, cx + dx + 1)
-            if x1 > x0:
-                off = py * self.stride + x0 * 4
-                self.buf[off:off + (x1 - x0) * 4] = px4 * (x1 - x0)
-
-    def border(self, x, y, w, h, color, t=1):
-        self.rect(x, y, w, t, color)
-        self.rect(x, y + h - t, w, t, color)
-        self.rect(x, y, t, h, color)
-        self.rect(x + w - t, y, t, h, color)
-
-    def line(self, x0, y0, x1, y1, color, thick=1):
-        x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
-        dx = abs(x1 - x0)
-        dy = abs(y1 - y0)
-        sx = 1 if x0 < x1 else -1
-        sy = 1 if y0 < y1 else -1
-        err = dx - dy
-        t = max(1, int(thick))
-        while True:
-            self.rect(x0, y0, t, t, color)
-            if x0 == x1 and y0 == y1:
-                break
-            e2 = err * 2
-            if e2 > -dy:
-                err -= dy
-                x0 += sx
-            if e2 < dx:
-                err += dx
-                y0 += sy
-
-    def aa_line(self, x0, y0, x1, y1, color, alpha=1.0):
-        """Fast Xiaolin-Wu anti-aliased 1px line for crisp waveforms & petals."""
-        cr, cg, cb = c_tuple(color)
-        steep = abs(y1 - y0) > abs(x1 - x0)
-        if steep:
-            x0, y0 = y0, x0
-            x1, y1 = y1, x1
-        if x0 > x1:
-            x0, x1 = x1, x0
-            y0, y1 = y1, y0
-        dx = x1 - x0
-        dy = y1 - y0
-        grad = 1.0 if dx == 0 else dy / dx
-        y = float(y0)
-        for ix in range(int(round(x0)), int(round(x1)) + 1):
-            iy = int(math.floor(y))
-            f = y - iy
-            if steep:
-                self.px_blend(iy, ix, cr, cg, cb, (1.0 - f) * alpha)
-                self.px_blend(iy + 1, ix, cr, cg, cb, f * alpha)
-            else:
-                self.px_blend(ix, iy, cr, cg, cb, (1.0 - f) * alpha)
-                self.px_blend(ix, iy + 1, cr, cg, cb, f * alpha)
-            y += grad
-
-    def text(self, x, y, s, color=TEXT_PRI, scale=1, shadow=False):
-        if shadow:
-            self.text(x + 1, y + 1, s, 0xFF000000, scale=scale, shadow=False)
-        cx = int(x)
-        cy = int(y)
-        sc = max(1, int(scale))
-        px = struct.pack("<I", 0xFF000000 | color) * sc
-        for ch in str(s).upper():
-            glyph = FONT.get(ch, FONT[" "])
-            for ry, bits in enumerate(glyph):
-                py = cy + ry * sc
-                if py < 0 or py + sc > self.h:
-                    continue
-                for rx in range(5):
-                    if bits & (0x10 >> rx):
-                        px0 = cx + rx * sc
-                        if 0 <= px0 and px0 + sc <= self.w:
-                            off = py * self.stride + px0 * 4
-                            for sy in range(sc):
-                                self.buf[off + sy * self.stride:off + sy * self.stride + sc * 4] = px
-            cx += 6 * sc
-
-    def blit_to(self, fb):
-        """Copies 480x272 XRGB32 safely into either split (/dev/fb0 + /dev/fb1) or wide (960x272) mmap."""
-        fb_stride = int(getattr(fb, "fb_stride", self.w * 4))
-        dst_x = max(0, int(getattr(fb, "fb_x", 0)))
-        dst_y = max(0, int(getattr(fb, "fb_y", 0)))
-        fb_px_w = max(1, fb_stride // 4)
-        # Critical fix: if NI reports logical fb_x=480 on a dedicated 480px-wide /dev/fb1,
-        # resetting dst_x=0 avoids copy_w=0 (completely blank Screen 2!).
-        if dst_x + self.w > fb_px_w:
-            dst_x = 0
-        copy_w = min(self.w, fb_px_w - dst_x)
-        row_bytes = copy_w * 4
-        max_bytes = len(fb.mm)
-        src = memoryview(self.buf)
-        dst_off_x = dst_x * 4
-        for y in range(self.h):
-            d0 = (dst_y + y) * fb_stride + dst_off_x
-            if d0 + row_bytes > max_bytes:
-                break
-            s0 = y * self.stride
-            fb.mm[d0:d0 + row_bytes] = src[s0:s0 + row_bytes]
-        fb.flush()
+def fb_ptr(fb):
+    return ctypes.cast(ctypes.addressof(ctypes.c_char.from_buffer(fb.mm)), ctypes.c_void_p)
 
 
-def clear_hw_fb(fb):
-    """Explicitly blanks a hardware framebuffer to pure black and flushes."""
+def clear_hw_fb(fb, lib):
     try:
         if hasattr(fb, "rect") and hasattr(fb, "width") and hasattr(fb, "height"):
             fb.rect(0, 0, fb.width, fb.height, 0)
@@ -541,22 +278,8 @@ def clear_hw_fb(fb):
     except Exception:
         pass
     try:
-        fb_stride = int(getattr(fb, "fb_stride", W * 4))
-        dst_x = max(0, int(getattr(fb, "fb_x", 0)))
-        dst_y = max(0, int(getattr(fb, "fb_y", 0)))
-        fb_px_w = max(1, fb_stride // 4)
-        if dst_x + W > fb_px_w:
-            dst_x = 0
-        copy_w = min(W, fb_px_w - dst_x)
-        if copy_w <= 0:
-            return
-        row = b"\x00" * (copy_w * 4)
-        max_bytes = len(fb.mm)
-        for y in range(H):
-            d0 = (dst_y + y) * fb_stride + dst_x * 4
-            if d0 + len(row) > max_bytes:
-                break
-            fb.mm[d0:d0 + len(row)] = row
+        lib.mp_gfx_clear(fb_ptr(fb), int(getattr(fb, "fb_stride", W * 4)),
+                         int(getattr(fb, "fb_x", 0)), int(getattr(fb, "fb_y", 0)), len(fb.mm))
         fb.flush()
     except Exception:
         pass
@@ -585,7 +308,7 @@ def load_presets():
         "drumPatterns": [],
         "mascotTitles": MASCOT_TITLES,
         "jingleNames": ["CORAL MAJ9"],
-        "visualPalettes": [{"title": "SAND DUNES", "colors": ["#F59E0B", "#D97706", "#7C2D12", "#FDE68A"]}],
+        "visualPalettes": [{"title": "SAND DUNES", "name": "DUNES", "colors": ["#F59E0B", "#D97706", "#7C2D12", "#FDE68A"]}],
         "presets": [],
     }
 
@@ -594,9 +317,12 @@ def _bit_set(d, bit):
     if bit is None or bit < 0:
         return False
     idx = bit // 8
-    if idx >= len(d):
-        return False
-    return bool(d[idx] & (1 << (bit % 8)))
+    return idx < len(d) and bool(d[idx] & (1 << (bit % 8)))
+
+
+def _fmt_env_ms(val, max_ms):
+    ms = int(round((val / 100.0) ** 2 * max_ms))
+    return f"{ms / 1000:.2f}S" if ms >= 1000 else f"{ms}MS"
 
 
 class StarfishApp:
@@ -607,12 +333,13 @@ class StarfishApp:
         self.log = log
         self.engines = data.get("engines", ["HYPERSAW", "SAW", "PWM", "TRIANGLE", "SYNC", "WAVETABL"])
         self.osc_order = data.get("oscOrder", [0, 1, 2, 5, 4, 3])
+        self.banks = data.get("banks", [{"id": "A"}])
         self.presets = data.get("presets", [])
         self.page_names = data.get("pageNames", DEFAULT_PAGE_SUBS)
         self.drum_names = data.get("drumVoiceNames", ["BD", "SD", "CH", "OH", "CP", "TM", "RD", "RS"])
         self.drum_kits = data.get("drumKits", ["DEFAULT"])
         self.drum_patterns = data.get("drumPatterns", [])
-        self.vis_palettes = data.get("visualPalettes", [{"title": "SAND DUNES", "colors": ["#F59E0B", "#D97706", "#7C2D12", "#FDE68A"]}])
+        self.vis_palettes = data.get("visualPalettes", [{"name": "DUNES", "title": "SAND DUNES", "colors": ["#F59E0B", "#D97706", "#7C2D12", "#FDE68A"]}])
         self.mascot_titles = data.get("mascotTitles", MASCOT_TITLES)
         self.jingle_names = data.get("jingleNames", ["CORAL MAJ9"])
 
@@ -626,19 +353,16 @@ class StarfishApp:
         self.drum_kit = 0
         self.drum_pat = 0
         self.bpm = 120
-        self.vis_kit = 0
-        self.vis_intens = 72
+        self.vis_kit = 0   # 0..9 = 10 kits, 10 = AUTO
+        self.vis_intens = 68
         self.vis_hue = 0
-        self.vis_chaos = 28
+        self.vis_chaos = 24
 
         rng = random.Random()
         self.boot_act = rng.randrange(len(self.mascot_titles))
         self.boot_jingle = rng.randrange(len(self.jingle_names))
         self.boot_start = time.monotonic()
         self.boot_until = self.boot_start + BOOT_SPLASH_SECS
-
-        self.stars = [(rng.randint(12, W - 12), rng.randint(24, 180), rng.randint(1, 2), rng.random() * 6.28) for _ in range(42)]
-        self.particles = [(rng.random(), rng.random(), rng.uniform(0.35, 1.1), rng.uniform(0.0, 6.28)) for _ in range(36)]
 
         self.hud_text = ""
         self.hud_until = 0.0
@@ -654,48 +378,66 @@ class StarfishApp:
         self.knob_time = [0.0] * 8
         self.knob_speed = [0.0] * 8
         self.btn_down = set()
-        self.button_map = {nimh.BUTTON_NUMBER[k]: v for k, v in BUTTON_TO_PAGE.items() if k in nimh.BUTTON_NUMBER}
+        self.button_map = {}
+        for k, v in BUTTON_TO_PAGE.items():
+            if k in nimh.BUTTON_NUMBER:
+                self.button_map[nimh.BUTTON_NUMBER[k]] = v
         self.file_bits = [b for b in (getattr(nimh, "FILE", None), nimh.BUTTON_NUMBER.get("FILE")) if b is not None]
 
         self.params = {
             P_OSC_WAVE: 0.0, P_UNISON: 3.0, P_DETUNE: 28.0, P_PW: 50.0,
-            P_SUB_LVL: 28.0, P_NOISE_LVL: 8.0, P_F1_CUTOFF: 1800.0, P_F1_RES: 24.0,
-            P_F1_TYPE: 0.0, P_F2_CUTOFF: 4200.0, P_F2_RES: 14.0, P_F2_TYPE: 0.0,
-            P_F_ROUTE: 0.0, P_F_ENV_AMT: 48.0, P_ATK: 12.0, P_DEC: 35.0,
-            P_SUS: 72.0, P_REL: 40.0, P_F_ATK: 10.0, P_F_DEC: 32.0,
-            P_F_SUS: 42.0, P_F_REL: 38.0, P_LFO_RATE: 28.0, P_LFO_DEPTH: 18.0,
-            P_DELAY_MIX: 24.0, P_DELAY_TIME: 42.0, P_REVERB: 34.0, P_DRIVE: 12.0,
-            P_SYNTH_LVL: 82.0, P_DRUM_LVL: 78.0, P_DRUM_KIT: 0.0, P_BPM: 120.0,
+            P_SUB_LVL: 30.0, P_NOISE_LVL: 0.0, P_F1_CUTOFF: 3400.0, P_F1_RES: 28.0,
+            P_F1_TYPE: 0.0, P_F2_CUTOFF: 7800.0, P_F2_RES: 14.0, P_F2_TYPE: 0.0,
+            P_F_ROUTE: 0.0, P_F_ENV_AMT: 50.0, P_ATK: 4.0, P_DEC: 48.0,
+            P_SUS: 72.0, P_REL: 38.0, P_F_ATK: 2.0, P_F_DEC: 36.0,
+            P_F_SUS: 30.0, P_F_REL: 28.0, P_LFO_RATE: 2.2, P_LFO_DEPTH: 12.0,
+            P_DELAY_MIX: 28.0, P_DELAY_TIME: 38.0, P_REVERB: 38.0, P_DRIVE: 16.0,
+            P_SYNTH_LVL: 85.0, P_DRUM_LVL: 85.0, P_DRUM_KIT: 0.0, P_BPM: 120.0,
         }
         self.ui = {
-            "tilt": 0.0, "width": 100.0, "gain_db": 0.0, "punch": 25.0,
-            "shimmer": 45.0, "cloud": 35.0, "feedback": 48.0,
-            "gate_shape": 1, "gate_rate": 1, "gate_depth": 75, "gate_smooth": 25,
-            "root": 0, "scale": 2, "swing": 50,
-            "theme": 0, "voice_mode": 0, "glide": 12, "vel_sens": 65,
-            "rand_style": 0, "rand_chaos": 55,
-            "midi_ch": 1, "drum_ch": 10,
-            "arp_mode": 0, "arp_rate": 2, "arp_oct": 2, "arp_gate": 65,
-            "prog_idx": 0, "prog_on": 0,
-            "lfo2_rate": 35, "lfo2_depth": 22, "swarm": 25,
-            "euclid_hits": 4, "euclid_rot": 0, "duck": 20, "save_slot": 0,
+            "gain_db": 0.0, "tilt": 0, "width": 100.0, "punch": 20.0,
+            "prog_lvl": 72.0, "arp_lvl": 80.0,
+            "shimmer": 34.0, "cloud": 40.0, "feedback": 36.0,
+            "space_era": 0, "sat_mode": 3,
+            "gate_shape": 1, "gate_depth": 80.0, "gate_smooth": 25.0, "gate_rate": 1,
+            "f_balance": 50.0, "f_keyfollow": 50.0, "f2_env": 0.0, "vel_sens": 50.0,
+            "osc_bal": 50.0, "osc2_semi": 0, "spread": 28.0,
+            "sub_wave": 0, "ring_mod": 0.0, "osc_sync": 0, "fm_amt": 0.0, "uni_pan": 65.0,
+            "lfo_target": 0, "lfo_wave": 0,
+            "lfo2_rate": 1.8, "lfo2_depth": 0.0, "lfo2_target": 4, "lfo2_wave": 0,
+            "swarm_depth": 20.0, "swarm_rate": 16.0, "glide": 8.0,
+            "arp_on": 0, "arp_latch": 0, "arp_mode": 2, "arp_rate": 5,
+            "arp_oct": 2, "arp_density": 100.0, "arp_gate": 72.0, "arp_accent": 35.0,
+            "prog_style": 0, "prog_bars": 8, "prog_voicing": 0, "prog_mode": 0,
+            "drum_tune": 0, "drum_decay": 100.0, "drum_tone": 60.0, "drum_level": 90.0,
+            "euc_hits": 4, "euc_rot": 0, "swing": 50.0,
+            "view_bar": 0, "drm_loop": 3, "bar_view": 0, "auto_fill": 0,
+            "duck_amt": 87.0, "duck_src": 0, "duck_rel": 320.0, "drm_bus": 1,
+            "root": 0, "scale": 0, "chord": 1,
+            "theme": 1, "voice_mode": 0, "poly": 8, "at_dest": 0,
+            "rand_style": 0, "rand_count": 0, "rand_chaos": 60.0, "save_slot": 0,
+            "midi_synth_ch": 1, "midi_drum_ch": 10, "bt_mode": 0, "out_mode": 0,
+            "save_action": 0, "bank_idx": 0,
         }
-
-        self.cv_a = Canvas()
-        self.cv_b = Canvas()
+        self.gfx_state = StarfishGfxState()
         if self.presets:
             self.apply_preset(0, silent=True)
 
     def subs_for(self, page):
         return self.page_names.get(page, DEFAULT_PAGE_SUBS.get(page, [page]))
 
-    def cur_sub(self):
-        subs = self.subs_for(self.page)
-        return self.sub_idx.get(self.page, 0) % max(1, len(subs))
+    def cur_sub(self, page=None):
+        pg = page or self.page
+        subs = self.subs_for(pg)
+        return self.sub_idx.get(pg, 0) % max(1, len(subs))
 
     def set_param(self, idx, val):
         self.params[idx] = float(val)
-        self.lib.mp_set_param(int(idx), ctypes.c_float(float(val)))
+        # Keep DSP LFO rate in 0..100 range even though UI displays 0.1..20Hz
+        dsp_val = float(val)
+        if idx == P_LFO_RATE:
+            dsp_val = max(0.0, min(100.0, (float(val) / 20.0) * 100.0))
+        self.lib.mp_set_param(int(idx), ctypes.c_float(dsp_val))
 
     def apply_preset(self, idx, silent=False):
         if not self.presets:
@@ -718,11 +460,26 @@ class StarfishApp:
         for key, pid in mapping:
             if key in p and p[key] is not None:
                 self.set_param(pid, float(p[key]))
-        for uk, pk in (("shimmer", "shimmer"), ("cloud", "cloud"), ("feedback", "feedback"),
-                       ("gateShape", "gate_shape"), ("gateRate", "gate_rate"),
-                       ("gateDepth", "gate_depth"), ("gateSmooth", "gate_smooth")):
-            if uk in p and p[uk] is not None:
-                self.ui[pk] = p[uk]
+        ui_map = (
+            ("shimmer", "shimmer"), ("cloud", "cloud"), ("feedback", "feedback"),
+            ("spaceEra", "space_era"), ("satMode", "sat_mode"),
+            ("gateShape", "gate_shape"), ("gateRate", "gate_rate"),
+            ("gateDepth", "gate_depth"), ("gateSmooth", "gate_smooth"),
+            ("fBalance", "f_balance"), ("fKeyfollow", "f_keyfollow"),
+            ("f2EnvAmt", "f2_env"), ("velSens", "vel_sens"),
+            ("oscBal", "osc_bal"), ("osc2Semi", "osc2_semi"), ("spread", "spread"),
+            ("subWave", "sub_wave"), ("ringMod", "ring_mod"),
+            ("oscSync", "osc_sync"), ("fmAmt", "fm_amt"), ("uniPan", "uni_pan"),
+            ("lfoTarget", "lfo_target"), ("lfoWave", "lfo_wave"),
+            ("lfo2Rate", "lfo2_rate"), ("lfo2Depth", "lfo2_depth"),
+            ("lfo2Target", "lfo2_target"), ("lfo2Wave", "lfo2_wave"),
+            ("swarmDepth", "swarm_depth"), ("swarmRate", "swarm_rate"),
+            ("glide", "glide"), ("patchGainDb", "gain_db"),
+            ("tiltEq", "tilt"), ("msWidth", "width"), ("punch", "punch"),
+        )
+        for pk, uk in ui_map:
+            if pk in p and p[pk] is not None:
+                self.ui[uk] = p[pk]
         if not silent:
             self.show_hud(p.get("name", f"PRESET {idx + 1}"))
 
@@ -752,162 +509,240 @@ class StarfishApp:
         self.set_param(P_REL, rng.randint(18, 82))
         self.set_param(P_REVERB, rng.randint(12, 75))
         self.set_param(P_DELAY_MIX, rng.randint(0, 58))
-        self.show_hud("PATCH RANDOMIZED!")
+        self.ui["rand_count"] += 1
+        self.show_hud(f"RANDOMIZED #{self.ui['rand_count']}")
 
     def show_hud(self, text, dur=1.4):
         self.hud_text = str(text)[:28]
         self.hud_until = time.monotonic() + dur
 
-    def active_k14(self):
-        sub = self.cur_sub()
-        p = self.page
-        if p == "HOME":
+    def subpage_knobs(self, page, sub):
+        """EXACT K1-K4 order of appearance matching src/types/starfish.ts (getStarfishSubPageKnobs)."""
+        if page == "FX":
             if sub == 1:
-                return [("TILT EQ", "ui", "tilt", -7, 7, "ST"), ("WIDTH", "ui", "width", 0, 200, "%"),
-                        ("GAIN", "ui", "gain_db", -12, 12, "DB"), ("PUNCH", "ui", "punch", 0, 100, "%")]
+                return [("DELAY MIX", "p", P_DELAY_MIX, 0, 100, "%"),
+                        ("DELAY FB", "ui", "feedback", 0, 95, "%"),
+                        ("SPACE", "ui", "space_era", 0, 4, "SE"),
+                        ("SATURATION", "ui", "sat_mode", 0, 3, "SA")]
             if sub == 2:
-                return [("SYNTH", "p", P_SYNTH_LVL, 0, 100, "%"), ("DRUMS", "p", P_DRUM_LVL, 0, 100, "%"),
-                        ("REVERB", "p", P_REVERB, 0, 100, "%"), ("DELAY", "p", P_DELAY_MIX, 0, 100, "%")]
-            return [("CUT 1", "p", P_F1_CUTOFF, 40, 12500, "HZ"), ("RESO 1", "p", P_F1_RES, 0, 100, "%"),
-                    ("CUT 2", "p", P_F2_CUTOFF, 40, 12500, "HZ"), ("RESO 2", "p", P_F2_RES, 0, 100, "%")]
-        if p == "FX":
+                return [("SHAPE", "ui", "gate_shape", 0, 11, "GS"),
+                        ("DEPTH", "ui", "gate_depth", 0, 100, "%"),
+                        ("SMOOTH", "ui", "gate_smooth", 0, 90, "%"),
+                        ("RATE", "ui", "gate_rate", 0, 3, "GR")]
+            return [("SHIMMER", "ui", "shimmer", 0, 100, "%"),
+                    ("CLOUD", "ui", "cloud", 0, 100, "%"),
+                    ("DELAY", "p", P_DELAY_TIME, 5, 100, "DT"),
+                    ("REVERB", "p", P_REVERB, 0, 100, "%")]
+        if page == "SEL":
             if sub == 1:
-                return [("DLY MIX", "p", P_DELAY_MIX, 0, 100, "%"), ("D.TIME", "p", P_DELAY_TIME, 5, 95, "%"),
-                        ("FDBACK", "ui", "feedback", 0, 95, "%"), ("DRIVE", "p", P_DRIVE, 0, 100, "%")]
+                return [("FLT ENV", "p", P_F_ENV_AMT, -100, 100, "%"),
+                        ("KEYFOLLOW", "ui", "f_keyfollow", 0, 100, "%"),
+                        ("F2 ENV", "ui", "f2_env", -100, 100, "%"),
+                        ("VEL SENS", "ui", "vel_sens", 0, 100, "%")]
+            return [("FILTER 1", "p", P_F1_TYPE, 0, 3, "FT"),
+                    ("ROUTING", "p", P_F_ROUTE, 0, 2, "RT"),
+                    ("FILTER 2", "p", P_F2_TYPE, 0, 3, "FT"),
+                    ("BALANCE", "ui", "f_balance", 0, 100, "%")]
+        if page == "EDIT":
+            if sub == 1:
+                return [("SUB LEVEL", "p", P_SUB_LVL, 0, 100, "%"),
+                        ("SUB WAVE", "ui", "sub_wave", 0, 2, "SW"),
+                        ("NOISE", "p", P_NOISE_LVL, 0, 100, "%"),
+                        ("RING MOD", "ui", "ring_mod", 0, 100, "%")]
             if sub == 2:
-                return [("SHAPE", "ui", "gate_shape", 0, len(GATE_SHAPES) - 1, "GS"),
-                        ("RATE", "ui", "gate_rate", 0, len(GATE_RATES) - 1, "GR"),
-                        ("DEPTH", "ui", "gate_depth", 0, 100, "%"), ("SMOOTH", "ui", "gate_smooth", 0, 100, "%")]
-            return [("SHIMMER", "ui", "shimmer", 0, 100, "%"), ("CLOUD", "ui", "cloud", 0, 100, "%"),
-                    ("DELAY", "p", P_DELAY_MIX, 0, 100, "%"), ("REVERB", "p", P_REVERB, 0, 100, "%")]
-        if p == "SEL":
+                return [("SYNC", "ui", "osc_sync", 0, 1, "OF"),
+                        ("FM AMT", "ui", "fm_amt", 0, 100, "%"),
+                        ("UNI PAN", "ui", "uni_pan", 0, 100, "%"),
+                        ("DRIVE", "p", P_DRIVE, 0, 100, "%")]
+            ow = int(self.params[P_OSC_WAVE]) % 6
+            lbl3 = "WT POS" if ow == 5 else ("PULSE W" if ow == 2 else "SPREAD")
+            key3 = ("p", P_PW) if ow in (2, 5) else ("ui", "spread")
+            return [("OSC BAL", "ui", "osc_bal", 0, 100, "%"),
+                    ("OSC2 PITCH", "ui", "osc2_semi", -24, 24, "SM"),
+                    (lbl3, key3[0], key3[1], 0, 100, "%"),
+                    ("UNISON", "p", P_UNISON, 1, 5, "V")]
+        if page == "ENV":
             if sub == 1:
-                return [("F.ENV", "p", P_F_ENV_AMT, -100, 100, "%"), ("F.ATK", "p", P_F_ATK, 0, 100, "%"),
-                        ("F.DEC", "p", P_F_DEC, 0, 100, "%"), ("F.SUS", "p", P_F_SUS, 0, 100, "%")]
-            return [("F1 TYPE", "p", P_F1_TYPE, 0, 3, "FT"), ("F2 TYPE", "p", P_F2_TYPE, 0, 3, "FT"),
-                    ("ROUTE", "p", P_F_ROUTE, 0, 2, "RT"), ("CUT 1", "p", P_F1_CUTOFF, 40, 12500, "HZ")]
-        if p == "ENV":
+                return [("FLT ATK", "p", P_F_ATK, 0, 100, "MF"),
+                        ("FLT DEC", "p", P_F_DEC, 0, 100, "MF"),
+                        ("FLT SUS", "p", P_F_SUS, 0, 100, "%"),
+                        ("FLT REL", "p", P_F_REL, 0, 100, "MF")]
+            return [("ATTACK", "p", P_ATK, 0, 100, "MA"),
+                    ("DECAY", "p", P_DEC, 0, 100, "MA"),
+                    ("SUSTAIN", "p", P_SUS, 0, 100, "%"),
+                    ("RELEASE", "p", P_REL, 0, 100, "MA")]
+        if page == "LFO":
             if sub == 1:
-                return [("F.ATK", "p", P_F_ATK, 0, 100, "%"), ("F.DEC", "p", P_F_DEC, 0, 100, "%"),
-                        ("F.SUS", "p", P_F_SUS, 0, 100, "%"), ("F.REL", "p", P_F_REL, 0, 100, "%")]
-            return [("ATTACK", "p", P_ATK, 0, 100, "%"), ("DECAY", "p", P_DEC, 0, 100, "%"),
-                    ("SUSTAIN", "p", P_SUS, 0, 100, "%"), ("RELEASE", "p", P_REL, 0, 100, "%")]
-        if p == "LFO":
-            if sub == 1:
-                return [("LFO2 RT", "ui", "lfo2_rate", 0, 100, "%"), ("LFO2 DP", "ui", "lfo2_depth", 0, 100, "%"),
-                        ("CUT 2", "p", P_F2_CUTOFF, 40, 12500, "HZ"), ("RESO 2", "p", P_F2_RES, 0, 100, "%")]
+                return [("RATE", "ui", "lfo2_rate", 0.1, 20.0, "HF"),
+                        ("DEPTH", "ui", "lfo2_depth", 0, 100, "%"),
+                        ("DEST", "ui", "lfo2_target", 0, 15, "LT"),
+                        ("SHAPE", "ui", "lfo2_wave", 0, 3, "LW")]
             if sub == 2:
-                return [("SWARM", "ui", "swarm", 0, 100, "%"), ("DETUNE", "p", P_DETUNE, 0, 100, "%"),
-                        ("UNISON", "p", P_UNISON, 1, 5, "V"), ("PW", "p", P_PW, 8, 92, "%")]
-            return [("RATE", "p", P_LFO_RATE, 0, 100, "%"), ("DEPTH", "p", P_LFO_DEPTH, 0, 100, "%"),
-                    ("CUT 1", "p", P_F1_CUTOFF, 40, 12500, "HZ"), ("RESO 1", "p", P_F1_RES, 0, 100, "%")]
-        if p == "EDIT":
+                return [("SWARM", "ui", "swarm_depth", 0, 100, "%"),
+                        ("SWM RATE", "ui", "swarm_rate", 1, 80, "SR"),
+                        ("GLIDE", "ui", "glide", 0, 85, "B"),
+                        ("DETUNE", "p", P_DETUNE, 0, 100, "CT")]
+            return [("RATE", "p", P_LFO_RATE, 0.1, 20.0, "HF"),
+                    ("DEPTH", "p", P_LFO_DEPTH, 0, 100, "%"),
+                    ("DEST", "ui", "lfo_target", 0, 15, "LT"),
+                    ("SHAPE", "ui", "lfo_wave", 0, 3, "LW")]
+        if page == "ARP":
             if sub == 1:
-                return [("SUB LVL", "p", P_SUB_LVL, 0, 100, "%"), ("NOISE", "p", P_NOISE_LVL, 0, 100, "%"),
-                        ("PW", "p", P_PW, 8, 92, "%"), ("CUT 1", "p", P_F1_CUTOFF, 40, 12500, "HZ")]
+                return [("OCTAVES", "ui", "arp_oct", 1, 4, "OC"),
+                        ("DENSITY", "ui", "arp_density", 10, 100, "%"),
+                        ("GATE", "ui", "arp_gate", 20, 95, "%"),
+                        ("ACCENT", "ui", "arp_accent", 0, 100, "%")]
             if sub == 2:
-                return [("DRIVE", "p", P_DRIVE, 0, 100, "%"), ("DETUNE", "p", P_DETUNE, 0, 100, "%"),
-                        ("F.ENV", "p", P_F_ENV_AMT, -100, 100, "%"), ("REVERB", "p", P_REVERB, 0, 100, "%")]
-            return [("ENGINE", "p", P_OSC_WAVE, 0, 5, "EN"), ("UNISON", "p", P_UNISON, 1, 5, "V"),
-                    ("DETUNE", "p", P_DETUNE, 0, 100, "%"), ("PW", "p", P_PW, 8, 92, "%")]
-        if p == "GLO":
+                return [("STYLE", "ui", "prog_style", 0, len(PROG_STYLES) - 1, "PS"),
+                        ("BARS", "ui", "prog_bars", 4, 16, "BR"),
+                        ("VOICING", "ui", "prog_voicing", 0, 3, "PV"),
+                        ("MODE", "ui", "prog_mode", 0, 2, "PM")]
+            return [("ARP", "ui", "arp_on", 0, 1, "OF"),
+                    ("LATCH", "ui", "arp_latch", 0, 1, "OF"),
+                    ("PATTERN", "ui", "arp_mode", 0, len(ARP_MODES) - 1, "AM"),
+                    ("RATE", "ui", "arp_rate", 0, len(ARP_RATES) - 1, "AR")]
+        if page == "SEQ":
             if sub == 1:
-                return [("THEME", "ui", "theme", 0, len(THEME_NAMES) - 1, "TH"),
-                        ("VOICE", "ui", "voice_mode", 0, len(VOICE_MODES) - 1, "VM"),
-                        ("GLIDE", "ui", "glide", 0, 100, "%"), ("VEL", "ui", "vel_sens", 0, 100, "%")]
+                return [("EUC HITS", "ui", "euc_hits", 0, 16, "B"),
+                        ("ROTATE", "ui", "euc_rot", 0, 15, "RO"),
+                        ("SWING", "ui", "swing", 50, 75, "%"),
+                        ("PATTERN", "ui", "drum_pat", 0, max(0, len(self.drum_patterns) - 1), "PT")]
+            if sub == 2:
+                return [("VIEW BAR", "ui", "view_bar", 0, 3, "VB"),
+                        ("DRM LOOP", "ui", "drm_loop", 0, 3, "DL"),
+                        ("BAR VIEW", "ui", "bar_view", 0, 1, "BV"),
+                        ("AUTO FILL", "ui", "auto_fill", 0, 3, "AF")]
+            if sub == 3:
+                return [("DUCK AMT", "ui", "duck_amt", 0, 100, "%"),
+                        ("DUCK SRC", "ui", "duck_src", 0, 3, "DS"),
+                        ("DUCK REL", "ui", "duck_rel", 60, 480, "MS"),
+                        ("DRM BUS", "ui", "drm_bus", 0, 3, "DBU")]
+            return [("TUNE", "ui", "drum_tune", -12, 12, "SM"),
+                    ("DECAY", "ui", "drum_decay", 25, 200, "%"),
+                    ("TONE", "ui", "drum_tone", 0, 100, "%"),
+                    ("LEVEL", "ui", "drum_level", 0, 100, "%")]
+        if page == "GLO":
+            if sub == 1:
+                return [("THEME", "ui", "theme", 0, 3, "TH"),
+                        ("VOICE", "ui", "voice_mode", 0, 2, "VM"),
+                        ("POLY", "ui", "poly", 1, 8, "V"),
+                        ("AT DEST", "ui", "at_dest", 0, 3, "AT")]
             if sub == 2:
                 return [("STYLE", "ui", "rand_style", 0, len(STYLE_NAMES) - 1, "ST"),
-                        ("ROLL!", "ui", "rand_trig", 0, 100, "RN"),
-                        ("CHAOS", "ui", "rand_chaos", 0, 100, "%"), ("SLOT", "ui", "save_slot", 0, 31, "SL")]
+                        ("RANDOMIZE", "ui", "rand_trig", 0, 15, "RN"),
+                        ("CHAOS", "ui", "rand_chaos", 20, 100, "%"),
+                        ("BANK X", "ui", "save_slot", 0, 7, "SL")]
             if sub == 3:
-                return [("SYN CH", "ui", "midi_ch", 1, 16, "CH"), ("DRM CH", "ui", "drum_ch", 1, 16, "CH"),
-                        ("BPM", "p", P_BPM, 60, 200, "B"), ("SYNTH", "p", P_SYNTH_LVL, 0, 100, "%")]
-            return [("ROOT", "ui", "root", 0, 11, "RK"), ("SCALE", "ui", "scale", 0, len(SCALE_NAMES) - 1, "SC"),
-                    ("BPM", "p", P_BPM, 60, 200, "B"), ("SWING", "ui", "swing", 50, 75, "%")]
-        if p == "ARP":
-            if sub == 1:
-                return [("GATE", "ui", "arp_gate", 10, 100, "%"), ("SWING", "ui", "swing", 50, 75, "%"),
-                        ("BPM", "p", P_BPM, 60, 200, "B"), ("DELAY", "p", P_DELAY_MIX, 0, 100, "%")]
-            if sub == 2:
-                return [("PROG", "ui", "prog_idx", 0, len(PROG_NAMES) - 1, "PR"),
-                        ("ACTIVE", "ui", "prog_on", 0, 1, "OF"),
-                        ("ROOT", "ui", "root", 0, 11, "RK"), ("SCALE", "ui", "scale", 0, len(SCALE_NAMES) - 1, "SC")]
-            return [("MODE", "ui", "arp_mode", 0, len(ARP_MODES) - 1, "AM"),
-                    ("RATE", "ui", "arp_rate", 0, len(ARP_RATES) - 1, "AR"),
-                    ("OCTAVE", "ui", "arp_oct", 1, 4, "OC"), ("GATE", "ui", "arp_gate", 10, 100, "%")]
-        if p == "SEQ":
-            if sub == 1:
-                return [("HITS", "ui", "euclid_hits", 1, 16, "B"), ("ROTATE", "ui", "euclid_rot", 0, 15, "B"),
-                        ("SWING", "ui", "swing", 50, 75, "%"), ("PAT", "ui", "drum_pat", 0, max(0, len(self.drum_patterns) - 1), "PT")]
-            if sub == 2:
-                return [("PAT", "ui", "drum_pat", 0, max(0, len(self.drum_patterns) - 1), "PT"),
-                        ("BPM", "p", P_BPM, 60, 200, "B"), ("KIT", "p", P_DRUM_KIT, 0, max(0, len(self.drum_kits) - 1), "K"),
-                        ("DRUMS", "p", P_DRUM_LVL, 0, 100, "%")]
-            if sub == 3:
-                return [("DUCK", "ui", "duck", 0, 100, "%"), ("DRUMS", "p", P_DRUM_LVL, 0, 100, "%"),
-                        ("SYNTH", "p", P_SYNTH_LVL, 0, 100, "%"), ("DRIVE", "p", P_DRIVE, 0, 100, "%")]
-            return [("BPM", "p", P_BPM, 60, 200, "B"), ("KIT", "p", P_DRUM_KIT, 0, max(0, len(self.drum_kits) - 1), "K"),
-                    ("DRUMS", "p", P_DRUM_LVL, 0, 100, "%"), ("SYNTH", "p", P_SYNTH_LVL, 0, 100, "%")]
-        return [("SLOT", "ui", "save_slot", 0, 31, "SL"), ("BPM", "p", P_BPM, 60, 200, "B"),
-                ("SYNTH", "p", P_SYNTH_LVL, 0, 100, "%"), ("DRUMS", "p", P_DRUM_LVL, 0, 100, "%")]
+                return [("SYNTH CH", "ui", "midi_synth_ch", 0, 16, "CH"),
+                        ("DRUM CH", "ui", "midi_drum_ch", 0, 16, "CD"),
+                        ("BT MIDI", "ui", "bt_mode", 0, 3, "BT"),
+                        ("OUT LVL", "ui", "out_mode", 0, 3, "OM")]
+            return [("ROOT", "ui", "root", 0, 11, "RK"),
+                    ("SCALE", "ui", "scale", 0, len(SCALE_NAMES) - 1, "SC"),
+                    ("CHORD", "ui", "chord", 0, len(CHORD_NAMES) - 1, "CR"),
+                    ("TEMPO", "p", P_BPM, 60, 200, "BPM")]
+        if page == "SAVE":
+            return [("SLOT", "ui", "save_slot", 0, 7, "SL"),
+                    ("ACTION", "ui", "save_action", 0, 2, "AC"),
+                    ("BANK", "ui", "bank_idx", 0, max(0, len(self.banks) - 1), "BK"),
+                    ("PATCH GN", "ui", "gain_db", -12, 12, "DB")]
+        # HOME
+        if sub == 1:
+            return [("PATCH GN", "ui", "gain_db", -12, 12, "DB"),
+                    ("TILT EQ", "ui", "tilt", -7, 7, "TQ"),
+                    ("M/S WIDTH", "ui", "width", 0, 200, "%"),
+                    ("PUNCH", "ui", "punch", 0, 100, "%")]
+        if sub == 2:
+            return [("SYNTH LVL", "p", P_SYNTH_LVL, 0, 100, "%"),
+                    ("PROG LVL", "ui", "prog_lvl", 0, 100, "%"),
+                    ("ARP LVL", "ui", "arp_lvl", 0, 100, "%"),
+                    ("DRM LVL", "p", P_DRUM_LVL, 0, 100, "%")]
+        return [("CUTOFF 1", "p", P_F1_CUTOFF, 40, 12500, "HZ"),
+                ("RESO 1", "p", P_F1_RES, 0, 100, "%"),
+                ("CUTOFF 2", "p", P_F2_CUTOFF, 40, 12500, "HZ"),
+                ("RESO 2", "p", P_F2_RES, 0, 100, "%")]
 
-    def get_spec_val(self, kind, key):
+    def active_k58(self):
+        if self.page == "SEQ" and not self.browser_open:
+            nxt = (self.cur_sub("SEQ") + 1) % len(self.subs_for("SEQ"))
+            return self.subpage_knobs("SEQ", nxt)
+        return [
+            ("ART KIT", "vis", "kit", 0, len(self.vis_palettes), "VK"),
+            ("INTENS",  "vis", "intens", 0, 100, "%"),
+            ("HUE",     "vis", "hue", 0, 360, "DEG"),
+            ("CHAOS",   "vis", "chaos", 0, 100, "%"),
+        ]
+
+    def get_val(self, kind, key):
+        if kind == "vis":
+            return {"kit": self.vis_kit, "intens": self.vis_intens, "hue": self.vis_hue, "chaos": self.vis_chaos}[key]
         if key == "drum_pat":
             return self.drum_pat
         if key == "rand_trig":
-            return 0
+            return self.ui["rand_count"] % 16
         return self.params[key] if kind == "p" else self.ui[key]
 
     def fmt_val(self, val, unit):
         iv = int(round(val))
-        if unit == "HZ":
-            return f"{val / 1000:.1f}K" if val >= 1000 else f"{iv}HZ"
-        if unit == "FT":
-            return FILTER_NAMES[iv & 3]
-        if unit == "RT":
-            return ROUTE_NAMES[iv % 3]
-        if unit == "EN":
-            return self.engines[iv % len(self.engines)][:7]
-        if unit == "V":
-            return f"{iv}V"
-        if unit == "K":
-            return f"K{iv + 1}"
-        if unit == "PT":
-            return f"P{iv + 1}"
-        if unit == "SL":
-            return f"X{iv + 1}"
-        if unit == "CH":
-            return f"CH{iv}"
-        if unit == "RK":
-            return ROOT_NAMES[iv % 12]
-        if unit == "SC":
-            return SCALE_NAMES[iv % len(SCALE_NAMES)]
-        if unit == "TH":
-            return THEME_NAMES[iv % len(THEME_NAMES)]
-        if unit == "VM":
-            return VOICE_MODES[iv % len(VOICE_MODES)]
-        if unit == "GS":
-            return GATE_SHAPES[iv % len(GATE_SHAPES)]
-        if unit == "GR":
-            return GATE_RATES[iv % len(GATE_RATES)]
-        if unit == "AM":
-            return ARP_MODES[iv % len(ARP_MODES)]
-        if unit == "AR":
-            return ARP_RATES[iv % len(ARP_RATES)]
-        if unit == "PR":
-            return PROG_NAMES[iv % len(PROG_NAMES)]
-        if unit == "OF":
-            return "ON" if iv else "OFF"
-        if unit == "OC":
-            return f"{iv} OCT"
-        if unit == "RN":
-            return "TURN!"
-        if unit == "ST":
-            return STYLE_NAMES[iv % len(STYLE_NAMES)] if self.page == "GLO" else f"{iv:+d}"
-        if unit == "DB":
-            return f"{iv:+d}DB"
-        if unit == "B":
-            return f"{iv}"
+        if unit == "HZ": return f"{val / 1000:.1f}K" if val >= 1000 else f"{iv}HZ"
+        if unit == "HF": return f"{val:.1f}HZ"
+        if unit == "DT": return f"{val / 100:.2f}S"
+        if unit == "MA": return _fmt_env_ms(val, 3000)
+        if unit == "MF": return _fmt_env_ms(val, 2500)
+        if unit == "MS": return f"{iv}MS"
+        if unit == "SR": return f"{val * 0.05:.1f}HZ"
+        if unit == "CT": return f"+{int(round(val * 0.78))}C"
+        if unit == "SM": return f"{iv:+d}ST"
+        if unit == "DB": return f"{val:+.1f}DB"
+        if unit == "TQ": return "FLAT" if iv == 0 else f"{iv:+d}"
+        if unit == "RO": return f"+{iv}"
+        if unit == "BPM": return f"{iv} BPM"
+        if unit == "DEG": return f"{iv}^"
+        if unit == "VK":
+            if iv >= len(self.vis_palettes):
+                return "AUTO"
+            return self.vis_palettes[iv].get("name", self.vis_palettes[iv].get("id", "KIT"))[:7]
+        if unit == "FT": return FILTER_NAMES[iv & 3][:7]
+        if unit == "RT": return ROUTE_NAMES[iv % 3]
+        if unit == "SE": return SPACE_ERAS[iv % len(SPACE_ERAS)]
+        if unit == "SA": return SAT_NAMES[iv % len(SAT_NAMES)]
+        if unit == "SW": return SUB_WAVES[iv % len(SUB_WAVES)]
+        if unit == "GS": return GATE_SHAPES[iv % len(GATE_SHAPES)]
+        if unit == "GR": return GATE_RATES[iv & 3]
+        if unit == "LT": return LFO_TARGETS[iv % len(LFO_TARGETS)]
+        if unit == "LW": return LFO_WAVES[iv & 3]
+        if unit == "AM": return ARP_MODES[iv % len(ARP_MODES)]
+        if unit == "AR": return ARP_RATES[iv % len(ARP_RATES)]
+        if unit == "PS": return PROG_STYLES[iv % len(PROG_STYLES)]
+        if unit == "PV": return PROG_VOICINGS[iv & 3]
+        if unit == "PM": return PROG_MODES[iv % 3]
+        if unit == "BR": return f"{iv} BAR"
+        if unit == "VB": return f"BAR {iv + 1}"
+        if unit == "DL": return DRUM_LOOPS[iv & 3]
+        if unit == "BV": return BAR_VIEWS[iv & 1]
+        if unit == "AF": return AUTO_FILLS[iv & 3]
+        if unit == "DS": return DUCK_SRCS[iv & 3]
+        if unit == "DBU": return DRUM_BUSES[iv & 3]
+        if unit == "PT": return f"P{iv + 1}"
+        if unit == "SL": return f"X{iv + 1}"
+        if unit == "AC": return SAVE_ACTIONS[iv % 3]
+        if unit == "BK": return self.banks[iv % len(self.banks)].get("id", "A")
+        if unit == "RK": return ROOT_NAMES[iv % 12]
+        if unit == "SC": return SCALE_NAMES[iv % len(SCALE_NAMES)]
+        if unit == "CR": return CHORD_NAMES[iv % len(CHORD_NAMES)]
+        if unit == "TH": return THEME_NAMES[iv & 3]
+        if unit == "VM": return VOICE_MODES[iv % 3]
+        if unit == "AT": return AT_DESTS[iv & 3]
+        if unit == "ST": return STYLE_NAMES[iv % len(STYLE_NAMES)]
+        if unit == "RN": return f"GEN #{self.ui['rand_count']}" if self.ui["rand_count"] else "TURN!"
+        if unit == "CH": return "OMNI" if iv == 0 else str(iv)
+        if unit == "CD": return "OFF" if iv == 0 else str(iv)
+        if unit == "BT": return BT_MODES[iv & 3]
+        if unit == "OM": return OUT_MODES[iv & 3]
+        if unit == "OF": return "ON" if iv else "OFF"
+        if unit == "OC": return f"{iv} OCT"
+        if unit == "V": return f"{iv}V"
+        if unit == "B": return str(iv)
         return f"{iv}{unit}"
 
     def on_knob(self, knob, delta):
@@ -929,46 +764,49 @@ class StarfishApp:
         if not steps:
             return
         self.knob_rest[knob] -= steps * KNOB_COUNTS_PER_DETENT
-        if knob < 4:
-            label, kind, key, lo, hi, unit = self.active_k14()[knob]
-            if key == "rand_trig":
-                self.randomize_patch()
-                return
-            if key == "drum_pat":
-                self.load_drum_pattern(self.drum_pat + (1 if steps > 0 else -1))
-                return
-            cur = self.get_spec_val(kind, key)
-            if unit == "HZ":
-                nv = cur * (1.035 ** steps)
-            elif unit in ("FT", "RT", "EN", "V", "K", "SL", "CH", "RK", "SC", "TH", "VM", "GS", "GR", "AM", "AR", "PR", "OF", "OC", "ST"):
-                nv = round(cur + (1 if steps > 0 else -1))
-            else:
-                nv = cur + steps * 1.5
-            nv = max(lo, min(hi, nv))
-            if kind == "p":
-                self.set_param(key, nv)
-                if key == P_BPM:
-                    self.bpm = int(nv)
-                elif key == P_DRUM_KIT:
-                    self.drum_kit = int(nv)
-            else:
-                self.ui[key] = nv
-                if key in ("euclid_hits", "euclid_rot"):
-                    hits = int(self.ui["euclid_hits"])
-                    rot = int(self.ui["euclid_rot"])
-                    for s in range(16):
-                        on = 1 if (((s + rot) % 16) * hits) % 16 < hits else 0
-                        self.lib.mp_set_drum_step(self.sel_drum, s, on)
-        else:
-            vk = knob - 4
-            if vk == 0:
-                self.vis_kit = (self.vis_kit + (1 if steps > 0 else -1)) % max(1, len(self.vis_palettes))
-            elif vk == 1:
+
+        specs = self.subpage_knobs(self.page, self.cur_sub()) if knob < 4 else self.active_k58()
+        label, kind, key, lo, hi, unit = specs[knob % 4]
+        if kind == "vis":
+            if key == "kit":
+                self.vis_kit = (self.vis_kit + (1 if steps > 0 else -1)) % (len(self.vis_palettes) + 1)
+                self.show_hud(f"VISUAL: {self.fmt_val(self.vis_kit, 'VK')}", 1.0)
+            elif key == "intens":
                 self.vis_intens = max(0, min(100, self.vis_intens + steps * 2))
-            elif vk == 2:
+            elif key == "hue":
                 self.vis_hue = (self.vis_hue + steps * 6) % 360
             else:
                 self.vis_chaos = max(0, min(100, self.vis_chaos + steps * 2))
+            return
+        if key == "rand_trig":
+            self.randomize_patch()
+            return
+        if key == "drum_pat":
+            self.load_drum_pattern(self.drum_pat + (1 if steps > 0 else -1))
+            return
+        cur = self.get_val(kind, key)
+        if unit == "HZ":
+            nv = cur * (1.035 ** steps)
+        elif unit in ("HF", "DB"):
+            nv = cur + steps * 0.25
+        elif unit in ("FT", "RT", "SE", "SA", "SW", "GS", "GR", "LT", "LW", "AM", "AR", "PS", "PV", "PM",
+                      "BR", "VB", "DL", "BV", "AF", "DS", "DBU", "SL", "AC", "BK", "RK", "SC", "CR",
+                      "TH", "VM", "AT", "ST", "CH", "CD", "BT", "OM", "OF", "OC", "V", "SM", "TQ", "RO", "BPM"):
+            nv = round(cur + (1 if steps > 0 else -1))
+        else:
+            nv = cur + steps * 1.5
+        nv = max(lo, min(hi, nv))
+        if kind == "p":
+            self.set_param(key, nv)
+            if key == P_BPM:
+                self.bpm = int(nv)
+        else:
+            self.ui[key] = nv
+            if key in ("euc_hits", "euc_rot"):
+                hits, rot = int(self.ui["euc_hits"]), int(self.ui["euc_rot"])
+                for s in range(16):
+                    on = 1 if (((s + rot) % 16) * hits) % 16 < hits else 0
+                    self.lib.mp_set_drum_step(self.sel_drum, s, on)
 
     def on_report(self, data, initial=False):
         if not data:
@@ -983,37 +821,37 @@ class StarfishApp:
                     self.log("ctrl bytes changed: " + ", ".join(f"{i}:0x{d[i]:02x}" for i in diff))
             self.prev_ctrl_bytes = bytes(d)
 
-            pressed_btns = set()
+            pressed = set()
             for btn, pg in self.button_map.items():
                 if _bit_set(d, btn):
-                    pressed_btns.add(pg)
+                    pressed.add(pg)
             for name in ("PAD_MODE", "KEYBOARD", "PLAY", "RECORD", "REC", "LEFT", "RIGHT"):
                 b = n.BUTTON_NUMBER.get(name)
                 if b is not None and _bit_set(d, b):
-                    pressed_btns.add(name)
+                    pressed.add(name)
 
             if not initial:
-                for ev in pressed_btns - self.btn_down:
+                for ev in pressed - self.btn_down:
                     self.boot_until = 0.0
-                    if ev in BUTTON_TO_PAGE.values():
+                    if ev in PAGE_IDS and ev not in ("HOME", "SAVE"):
                         if self.page == ev and not self.browser_open:
                             subs = self.subs_for(ev)
-                            self.sub_idx[ev] = (self.cur_sub() + 1) % max(1, len(subs))
+                            self.sub_idx[ev] = (self.cur_sub(ev) + 1) % max(1, len(subs))
                             self.show_hud(f"{ev} {self.sub_idx[ev] + 1}/{len(subs)} {subs[self.sub_idx[ev]]}", 1.1)
                         else:
                             self.page = ev
                             self.browser_open = False
                             subs = self.subs_for(ev)
-                            self.show_hud(f"{ev} {self.cur_sub() + 1}/{len(subs)} {subs[self.cur_sub()]}", 0.9)
+                            self.show_hud(f"{ev} {self.cur_sub(ev) + 1}/{len(subs)} {subs[self.cur_sub(ev)]}", 0.9)
                     elif ev == "PAD_MODE":
                         if self.page == "HOME" and not self.browser_open:
                             subs = self.subs_for("HOME")
-                            self.sub_idx["HOME"] = (self.cur_sub() + 1) % max(1, len(subs))
+                            self.sub_idx["HOME"] = (self.cur_sub("HOME") + 1) % max(1, len(subs))
                         else:
                             self.page = "HOME"
                             self.browser_open = False
                         subs = self.subs_for("HOME")
-                        self.show_hud(f"HOME {self.cur_sub() + 1}/{len(subs)} {subs[self.cur_sub()]}", 1.0)
+                        self.show_hud(f"HOME {self.cur_sub('HOME') + 1}/{len(subs)} {subs[self.cur_sub('HOME')]}", 1.0)
                     elif ev == "KEYBOARD":
                         self.page = "SAVE"
                         self.browser_open = False
@@ -1038,7 +876,7 @@ class StarfishApp:
                     elif ev == "RIGHT":
                         self.octave = min(7, self.octave + 1)
                         self.show_hud(f"OCTAVE {self.octave}", 0.8)
-            self.btn_down = pressed_btns
+            self.btn_down = pressed
 
             file_down = any(_bit_set(d, b) for b in self.file_bits)
             if file_down and self.file_since is None:
@@ -1071,8 +909,8 @@ class StarfishApp:
                         self.browser_open = not self.browser_open
                     elif ev in ("up", "down"):
                         cur = int(self.params[P_OSC_WAVE]) % 6
-                        pos_i = self.osc_order.index(cur) if cur in self.osc_order else 0
-                        nxt = self.osc_order[(pos_i + (1 if ev == "up" else -1)) % len(self.osc_order)]
+                        pi = self.osc_order.index(cur) if cur in self.osc_order else 0
+                        nxt = self.osc_order[(pi + (1 if ev == "up" else -1)) % len(self.osc_order)]
                         self.set_param(P_OSC_WAVE, nxt)
                         self.show_hud(f"ALGO > {self.engines[nxt]}")
                     elif ev in ("left", "right"):
@@ -1116,715 +954,137 @@ class StarfishApp:
 
     def update_leds(self, leds):
         n = self.n
-        c_white = getattr(n, "LED_WHITE", 0)
-        c_cyan = getattr(n, "LED_CYAN", c_white)
-        c_blue = getattr(n, "LED_BLUE", c_cyan)
-        c_play = getattr(n, "LED_GREEN", c_white)
-        c_step = getattr(n, "LED_ORANGE", c_cyan)
+        cw = getattr(n, "LED_WHITE", 0)
+        cc = getattr(n, "LED_CYAN", cw)
+        cb = getattr(n, "LED_BLUE", cc)
+        cp = getattr(n, "LED_GREEN", cw)
+        cs = getattr(n, "LED_ORANGE", cc)
         for btn, pg in self.button_map.items():
-            name = n.BUTTONS[btn]
-            led = n.LEDS.get(name)
-            if led is None:
-                continue
-            leds[led] = n.led_byte(c_white, n.BRIGHT if self.page == pg else n.DIM)
+            led = n.LEDS.get(n.BUTTONS[btn])
+            if led is not None:
+                leds[led] = n.led_byte(cw, n.BRIGHT if self.page == pg else n.DIM)
         play_led = n.LEDS.get("PLAY")
         if play_led is not None:
-            leds[play_led] = n.led_byte(c_play, n.BRIGHT if self.playing else n.DIM)
+            leds[play_led] = n.led_byte(cp, n.BRIGHT if self.playing else n.DIM)
         cur_step = self.lib.mp_get_cur_step()
         for pad in range(n.NUM_PADS):
             pnum = n.PAD_NUMBER[pad] - 1
             if self.page == "SEQ":
                 on = bool(self.lib.mp_get_drum_step(self.sel_drum, pnum))
                 if self.playing and pnum == cur_step:
-                    leds[n.LED_PAD + pad] = n.led_byte(c_white, n.BRIGHT)
+                    leds[n.LED_PAD + pad] = n.led_byte(cw, n.BRIGHT)
                 elif on:
-                    leds[n.LED_PAD + pad] = n.led_byte(c_step, n.BRIGHT)
+                    leds[n.LED_PAD + pad] = n.led_byte(cs, n.BRIGHT)
                 else:
-                    leds[n.LED_PAD + pad] = n.led_byte(c_blue, n.DIM)
+                    leds[n.LED_PAD + pad] = n.led_byte(cb, n.DIM)
             else:
-                leds[n.LED_PAD + pad] = n.led_byte(c_cyan, n.BRIGHT if self.pad_down[pad] else n.DIM)
+                leds[n.LED_PAD + pad] = n.led_byte(cc, n.BRIGHT if self.pad_down[pad] else n.DIM)
 
-    def _draw_boot_splash(self, c, t, title, jingle_name, pct):
-        act = self.boot_act % 6
-        pal_sets = [
-            ((54, 18, 8), (190, 74, 16), (8, 58, 78)),    # BEACH CHILLIN
-            ((4, 6, 22), (18, 16, 48), (10, 16, 28)),     # MOON EXPLORER
-            ((2, 12, 28), (6, 36, 64), (2, 10, 22)),      # SUB CAPTAIN
-            ((12, 8, 22), (42, 18, 28), (16, 10, 14)),    # CAMPFIRE JAM
-            ((16, 6, 38), (96, 20, 82), (8, 10, 32)),     # ROCKET SKATER
-            ((18, 10, 8), (62, 32, 16), (14, 8, 6)),      # STARFISH CHEF
-        ]
-        sky_t, sky_m, gnd = pal_sets[act]
-        scene_h = 204
-        c.vgrad(0, 0, W, 134, sky_t, sky_m, step=2)
-        c.vgrad(0, 134, W, scene_h - 134, sky_m, gnd, step=2)
-
-        for sx, sy, sr, ph in self.stars:
-            tw = 0.5 + 0.5 * math.sin(t * 2.8 + ph)
-            if tw > 0.3:
-                col = rgb(180 + 75 * tw, 220 + 35 * tw, 255) if act != 0 else rgb(255, 224, 140)
-                if act == 2:
-                    by = (sy - int(t * 22 + ph * 10)) % (scene_h - 16) + 8
-                    c.circle_outline(sx, by, sr + 1, 0xFF7DD3FC, 1.0)
-                else:
-                    c.rect(sx, sy, sr, sr, col)
-
-        cx, cy = W // 2, 112
-        if act == 2:
-            c.fill_ellipse(cx, cy + 4, 118, 56, 0xFFCA8A04)
-            c.fill_ellipse(cx, cy - 2, 110, 44, 0xFFFACC15)
-            c.rrect(cx - 26, cy - 64, 52, 22, 0xFFA16207, 4)
-            c.fill_circle(cx, cy + 2, 42, 0xFFFEF08A)
-            c.fill_circle(cx, cy + 2, 34, 0xFF06101E)
-            for rx in (-92, -68, 68, 92):
-                c.fill_circle(cx + rx, cy + 4, 3, 0xFF713F12)
-        elif act == 0:
-            c.glow_circle(cx, 128, 72, 0xFFF59E0B, 0.55)
-            c.fill_circle(cx, 128, 46, 0xFFFDE047)
-            for i in range(7):
-                ry = 140 + i * 9
-                rw = 148 - i * 15 + int(math.sin(t * 3.2 + i) * 16)
-                c.rect(cx - rw // 2, ry, rw, 2, 0xFFFDE68A)
-        elif act == 1:
-            c.glow_circle(386, 56, 36, 0xFF38BDF8, 0.5)
-            c.fill_circle(386, 56, 22, 0xFF2563EB)
-            c.fill_circle(382, 52, 11, 0xFF34D399)
-            c.fill_ellipse(cx, 206, 240, 62, 0xFF475569)
-            c.fill_ellipse(cx, 212, 232, 52, 0xFF64748B)
-        elif act == 4:
-            c.glow_circle(cx, 108, 68, 0xFFF43F5E, 0.5)
-            c.fill_circle(cx, 108, 44, 0xFFF43F5E)
-            c.fill_circle(cx, 102, 35, 0xFFFBBF24)
-            for yy in range(138, scene_h, 11):
-                c.rect(0, yy, W, 1, 0xFFE879F9)
-            for lx in range(-5, 6):
-                c.aa_line(cx + lx * 16, 134, cx + lx * 82, scene_h, 0xFF22D3EE, 0.85)
-        else:
-            c.glow_circle(cx, cy + 6, 76, 0xFFF59E0B, 0.5)
-            c.fill_circle(cx, cy + 6, 38, 0xFFFDE68A)
-
-        bob = int(math.sin(t * 3.8) * 4)
-        my = cy + 2 + bob
-        for i in range(5):
-            ang = -math.pi / 2 + i * (2.0 * math.pi / 5.0) + math.sin(t * 2.0) * 0.06
-            ax = cx + int(math.cos(ang) * 20)
-            ay = my + int(math.sin(ang) * 20)
-            c.fill_circle(ax, ay, 11, 0xFFD97706)
-            c.fill_circle(ax, ay, 9, 0xFFFBBF24)
-        c.fill_circle(cx, my, 17, 0xFFFCD34D)
-        c.rect(cx - 8, my - 4, 4, 3, 0xFF0F172A)
-        c.rect(cx + 4, my - 4, 4, 3, 0xFF0F172A)
-        c.rect(cx - 12, my + 1, 4, 2, 0xFFEA580C)
-        c.rect(cx + 8, my + 1, 4, 2, 0xFFEA580C)
-        c.rect(cx - 4, my + 4, 8, 2, 0xFF0F172A)
-        c.rect(cx - 2, my + 6, 4, 1, 0xFF0F172A)
-
-        c.rrect(cx - 68, 8, 136, 22, 0xFF040812, 4)
-        c.border(cx - 68, 8, 136, 22, 0xFF22D3EE, 1)
-        c.text(cx - 48, 12, "STARFISH", TEXT_PRI, 2)
-
-        c.rect(0, scene_h, W, H - scene_h, BG_MAIN)
-        c.rect(0, scene_h, W, 2, 0xFF22D3EE)
-        foot = f"STARFISH | {title}"
-        c.text(max(8, (W - len(foot) * 6) // 2), scene_h + 12, foot, 0xFF38BDF8, 1)
-        pname = self.presets[self.preset_idx].get("name", "INIT") if self.presets else "INIT"
-        sub_foot = f"{jingle_name} | {pname}"
-        c.text(max(8, (W - len(sub_foot) * 6) // 2), scene_h + 26, sub_foot[:46], TEXT_SEC, 1)
-        c.rrect(56, scene_h + 44, W - 112, 10, 0xFF0F1E30, 4)
-        pw = int((W - 112) * pct)
-        if pw > 4:
-            c.rrect(56, scene_h + 44, pw, 10, 0xFF06B6D4, 4)
-            c.rect(58, scene_h + 45, max(2, pw - 4), 3, 0xFFA5F3FC)
-            c.glow_circle(56 + pw, scene_h + 49, 10, 0xFF22D3EE, 0.7)
-
-    def _draw_kstrip(self, c, specs, accent, start_num):
-        kw = (W - 20) // 2
-        for i, (lbl, vt, pct) in enumerate(specs):
-            col = i // 2
-            row = i % 2
-            kx = 8 + col * (kw + 4)
-            ky = 204 + row * 32
-            c.rrect(kx, ky, kw, 28, BG_CARD, 3)
-            c.border(kx, ky, kw, 28, dim_col(accent, 0.75), 1)
-            c.text(kx + 7, ky + 6, f"K{start_num + i} {lbl}", accent, 1)
-            c.text(kx + kw - len(vt) * 6 - 7, ky + 6, vt, TEXT_PRI, 1)
-            tw = kw - 14
-            c.rect(kx + 7, ky + 19, tw, 4, BG_TRACK)
-            fw = int(tw * max(0.0, min(1.0, pct)))
-            if fw > 0:
-                c.rect(kx + 7, ky + 19, fw, 4, accent)
-                c.rect(kx + 7 + max(0, fw - 2), ky + 18, 2, 6, TEXT_PRI)
-
-    def _draw_fx_rack(self, c, x0, y0, pw, ph, t, peak):
-        """High-resolution animated 4-card FX visualizer (restores rich motion!)."""
-        cards = [
-            ("SHIMMER", int(self.ui["shimmer"]), 0xFFC084FC, "shimmer"),
-            ("CLOUD",   int(self.ui["cloud"]),   0xFF38BDF8, "cloud"),
-            ("DELAY",   int(self.params[P_DELAY_MIX]), 0xFF22D3EE, "delay"),
-            ("REVERB",  int(self.params[P_REVERB]),    0xFF34D399, "reverb"),
-        ]
-        cw = (pw - 30) // 4
-        for i, (lbl, val, col, kind) in enumerate(cards):
-            cx = x0 + 6 + i * (cw + 6)
-            cy = y0 + 10
-            ch = ph - 18
-            c.rrect(cx, cy, cw, ch, BG_CARD_ALT, 4)
-            c.border(cx, cy, cw, ch, dim_col(col, 0.8), 1)
-
-            mx = cx + cw // 2
-            my = cy + 44
-            vnorm = max(0.0, min(1.0, val / 100.0))
-
-            # Subtle dark dial ring track + active 270-degree arc
-            c.ring_arc(mx, my, 27, 135, 270, 0xFF152438, 2)
-            tip = c.ring_arc(mx, my, 27, 135, max(4, 270 * vnorm), col, 3)
-            if tip:
-                c.fill_circle(tip[0], tip[1], 2, TEXT_PRI)
-
-            # Live unique animation inside each dial!
-            if kind == "shimmer":
-                c.glow_circle(mx, my, 20 + int(peak * 10), col, 0.35 + vnorm * 0.35)
-                n_orb = 4 + int(vnorm * 6)
-                for oi in range(n_orb):
-                    ang = t * (1.8 + oi * 0.25) + oi * (6.283 / n_orb)
-                    rad = 9 + math.sin(t * 3.0 + oi) * 4 + vnorm * 8
-                    ox = mx + math.cos(ang) * rad
-                    oy = my + math.sin(ang) * rad
-                    c.fill_circle(ox, oy, 2 if oi % 2 == 0 else 1, TEXT_PRI if oi % 3 == 0 else col)
-            elif kind == "cloud":
-                c.glow_circle(mx, my, 20, col, 0.28 + vnorm * 0.3)
-                for li in range(3):
-                    prev = None
-                    amp = 3 + vnorm * 5 + peak * 4
-                    for s in range(-18, 19, 3):
-                        wx = mx + s
-                        wy = my - 6 + li * 6 + math.sin(s * 0.22 + t * (2.2 + li * 0.6)) * amp * (1.0 - abs(s) / 22.0)
-                        if prev:
-                            c.aa_line(prev[0], prev[1], wx, wy, col if li == 1 else TEXT_PRI, 0.9 if li == 1 else 0.55)
-                        prev = (wx, wy)
-            elif kind == "delay":
-                for ri in range(3):
-                    phase = (t * (0.9 + vnorm * 0.8) + ri / 3.0) % 1.0
-                    rad = 4 + phase * 19
-                    c.circle_outline(mx, my, rad, dim_col(col, 1.0 - phase * 0.75), 1.3)
-                px_dot = mx + int(math.sin(t * (2.8 + vnorm * 2.0)) * 14)
-                c.fill_circle(px_dot, my, 3, TEXT_PRI)
-                c.fill_circle(mx - (px_dot - mx), my, 2, col)
-            else:  # reverb
-                c.glow_circle(mx, my, 18 + int(vnorm * 10 + peak * 8), col, 0.35 + vnorm * 0.35)
-                for ri in range(4):
-                    ph_r = (t * 0.55 + ri * 0.25) % 1.0
-                    rad = 4 + ph_r * 21
-                    c.circle_outline(mx, my, rad, dim_col(col, (1.0 - ph_r) * (0.5 + vnorm * 0.5)), 1.0)
-                c.fill_circle(mx, my, 3 + int(peak * 4), TEXT_PRI)
-
-            c.text(cx + (cw - len(lbl) * 6) // 2, cy + 80, lbl, TEXT_PRI, 1)
-            vt = f"{val}%"
-            c.text(cx + (cw - len(vt) * 6) // 2, cy + 94, vt, col, 1)
-            bw_bar = cw - 16
-            c.rect(cx + 8, cy + ch - 12, bw_bar, 4, BG_TRACK)
-            c.rect(cx + 8, cy + ch - 12, int(bw_bar * vnorm), 4, col)
-
-    def _draw_delay_sat(self, c, x0, y0, pw, ph, t):
-        """FX 2/3: Animated 10-tap ping-pong delay comb + live tanh saturation curve."""
-        dly_mix = self.params[P_DELAY_MIX] / 100.0
-        dly_time = self.params[P_DELAY_TIME] / 100.0
-        fb = max(0.08, min(0.92, self.ui["feedback"] / 100.0))
-        drv = self.params[P_DRIVE] / 100.0
-
-        split = int(pw * 0.67)
-        c.text(x0 + 8, y0 + 6, f"ECHO TAPS  FB {int(fb * 100)}%", 0xFF22D3EE, 1)
-        c.text(x0 + split + 8, y0 + 6, f"SAT {int(drv * 100)}%", 0xFFFB923C, 1)
-        c.rect(x0 + split, y0 + 20, 1, ph - 28, BORDER_DIM)
-
-        # Animated multi-tap echo decay comb
-        base_y = y0 + ph - 14
-        c.rect(x0 + 8, base_y, split - 16, 1, BORDER_DIM)
-        spacing = 16 + dly_time * 26
-        pulse_pos = (t * (1.6 - dly_time * 0.8)) % 1.0
-        prev_top = None
-        for tap in range(10):
-            tx = x0 + 18 + int(tap * spacing)
-            if tx > x0 + split - 14:
-                break
-            decay = 1.0 if tap == 0 else (fb ** tap) * (0.4 + dly_mix * 0.6)
-            hit = 1.2 if abs(pulse_pos - tap / 9.0) < 0.085 else 1.0
-            bh = min(ph - 42, max(4, int(decay * (ph - 46) * hit)))
-            col = TEXT_PRI if tap == 0 else (0xFFFB923C if drv > 0.25 else 0xFFFBBF24)
-            c.rrect(tx - 4, base_y - bh, 8, bh, col if hit > 1.0 else dim_col(col, max(0.32, decay)), 2)
-            if hit > 1.0:
-                c.glow_circle(tx, base_y - bh, 9, col, 0.5)
-            top = (tx, base_y - bh)
-            if prev_top:
-                c.aa_line(prev_top[0], prev_top[1], top[0], top[1], 0xFF22D3EE, 0.45)
-            prev_top = top
-
-        # Right pane: tanh saturation curve + live traveling point
-        sx0 = x0 + split + 10
-        sw = pw - split - 20
-        sy0 = y0 + 28
-        sh = ph - 44
-        c.rect(sx0, sy0 + sh // 2, sw, 1, BORDER_DIM)
-        c.rect(sx0 + sw // 2, sy0, 1, sh, BORDER_DIM)
-        gain = 1.0 + drv * 4.5
-        prev = None
-        for i in range(48):
-            nx = (i / 47.0) * 2.0 - 1.0
-            ny = math.tanh(nx * gain)
-            px = sx0 + int((i / 47.0) * sw)
-            py = sy0 + sh // 2 - int(ny * (sh * 0.44))
-            if prev:
-                c.aa_line(prev[0], prev[1], px, py, 0xFFFB923C, 1.0)
-            prev = (px, py)
-        sig_x = math.sin(t * 3.8)
-        sig_y = math.tanh(sig_x * gain)
-        dx = sx0 + int((sig_x * 0.5 + 0.5) * sw)
-        dy = sy0 + sh // 2 - int(sig_y * (sh * 0.44))
-        c.glow_circle(dx, dy, 7, 0xFFFB923C, 0.7)
-        c.fill_circle(dx, dy, 3, TEXT_PRI)
-
-    def _draw_trance_gate(self, c, x0, y0, pw, ph, t):
-        """FX 3/3: Smooth animated 16-step Trance Gate with BPM playhead."""
-        gs = int(self.ui["gate_shape"])
-        gd = int(self.ui["gate_depth"])
-        sm = self.ui["gate_smooth"] / 100.0
-        c.text(x0 + 8, y0 + 6, f"TRANCE GATE: {GATE_SHAPES[gs]}", 0xFFE879F9, 1)
-        c.text(x0 + pw - 96, y0 + 6, f"{GATE_RATES[int(self.ui['gate_rate'])]}  {gd}%", 0xFFF5D0FE, 1)
-        gw = (pw - 24) // 16
-        play_f = (t * (self.bpm / 60.0) * 2.0) % 16.0
-        play_s = int(play_f)
-        pts = []
-        for s in range(16):
-            if gs == 0:
-                amp = 1.0
-            elif gs == 1:
-                amp = 0.15 if (s % 2 == 1) else 1.0
-            elif gs == 2:
-                amp = 1.0 if (s % 4 in (0, 2, 3)) else 0.12
-            elif gs == 3:
-                amp = 0.18 + 0.82 * ((s % 4) / 3.0)
-            elif gs == 4:
-                amp = 1.0 if s % 3 != 1 else 0.18
-            else:
-                amp = 0.2 + 0.8 * (0.5 + 0.5 * math.sin(s * 0.55))
-            eff = 1.0 - (1.0 - amp) * (gd / 100.0)
-            bh = max(8, int((ph - 44) * eff))
-            bx = x0 + 12 + s * gw
-            by = y0 + ph - 14 - bh
-            is_hd = (s == play_s)
-            col = 0xFFF5D0FE if is_hd else (0xFFD946EF if eff > 0.55 else 0xFF581C87)
-            c.rrect(bx, by, gw - 3, bh, col, 2)
-            pts.append((bx + (gw - 3) // 2, by))
-        # Smooth contour overlay
-        for i in range(len(pts) - 1):
-            c.aa_line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], 0xFFFDF4FF, 0.4 + sm * 0.6)
-        # Moving playhead line
-        phx = x0 + 12 + int(play_f * gw)
-        c.rect(phx, y0 + 22, 2, ph - 34, 0xFF22D3EE)
-
-    def _draw_dual_filter(self, c, x0, y0, pw, ph, scope, show_mod=False):
-        f1c, f1r, f1t = self.params[P_F1_CUTOFF], self.params[P_F1_RES], int(self.params[P_F1_TYPE]) & 3
-        f2c, f2r, f2t = self.params[P_F2_CUTOFF], self.params[P_F2_RES], int(self.params[P_F2_TYPE]) & 3
-        for fx in range(x0 + 54, x0 + pw - 20, 66):
-            c.rect(fx, y0 + 20, 1, ph - 30, 0xFF0E1D2F)
-        c.rect(x0 + 6, y0 + ph // 2 + 8, pw - 12, 1, 0xFF0E1D2F)
-
-        def resp(hz, fc, res, ftype):
-            r = hz / max(40.0, fc)
-            if ftype == 1:
-                mag = 1.0 / math.sqrt(1.0 + (r - 1.0 / max(0.04, r)) ** 2 * 2.4)
-            elif ftype == 2:
-                mag = (r * r) / math.sqrt(1.0 + r ** 4)
-            elif ftype == 3:
-                mag = min(1.0, abs(r - 1.0 / max(0.04, r)) * 0.9)
-            else:
-                mag = 1.0 / math.sqrt(1.0 + r ** 4)
-            pk = (res / 100.0) * 0.44 * math.exp(-((math.log(max(0.05, r))) ** 2) * 7.5)
-            return min(1.22, mag + pk)
-
-        bot = y0 + ph - 12
-        npts = 112
-        # F1 translucent gradient fill + bright AA stroke
-        prev = None
-        f1_peak = (0, bot)
-        for i in range(npts):
-            px = x0 + 6 + int(i * (pw - 12) / (npts - 1))
-            hz = 40.0 * ((12500.0 / 40.0) ** (i / float(npts - 1)))
-            py = int(bot - resp(hz, f1c, f1r, f1t) * (ph - 44))
-            if py < f1_peak[1]:
-                f1_peak = (px, py)
-            fill_h = max(0, bot - py)
-            if fill_h > 0:
-                c.rect(px, py, 2 if i < npts - 1 else 1, fill_h, 0xFF062535)
-                if fill_h > 10:
-                    c.rect(px, py, 2 if i < npts - 1 else 1, 10, 0xFF0C4A6E)
-            if prev:
-                c.aa_line(prev[0], prev[1], px, py, 0xFF22D3EE, 1.0)
-                c.aa_line(prev[0], prev[1] + 1, px, py + 1, 0xFF06B6D4, 0.7)
-            prev = (px, py)
-        # F2 dashed sky/amber stroke
-        prev = None
-        for i in range(npts):
-            px = x0 + 6 + int(i * (pw - 12) / (npts - 1))
-            hz = 40.0 * ((12500.0 / 40.0) ** (i / float(npts - 1)))
-            py = int(bot - resp(hz, f2c, f2r, f2t) * (ph - 44))
-            if prev and (i % 3 != 2):
-                c.aa_line(prev[0], prev[1], px, py, 0xFFFBBF24 if show_mod else 0xFF7DD3FC, 0.9)
-            prev = (px, py)
-        # Live scope overlay
-        if scope is not None:
-            for i in range(127):
-                sx0 = x0 + 6 + int(i * (pw - 12) / 127)
-                sx1 = x0 + 6 + int((i + 1) * (pw - 12) / 127)
-                sy0 = int(y0 + ph * 0.56 - max(-1.0, min(1.0, scope[i])) * 36)
-                sy1 = int(y0 + ph * 0.56 - max(-1.0, min(1.0, scope[i + 1])) * 36)
-                c.aa_line(sx0, sy0, sx1, sy1, 0xFFECFEFF, 0.8)
-        c.glow_circle(f1_peak[0], f1_peak[1], 8, 0xFF22D3EE, 0.6)
-        c.fill_circle(f1_peak[0], f1_peak[1], 2, TEXT_PRI)
-        c.text(x0 + 8, y0 + 6, f"F1 {FILTER_NAMES[f1t]} {self.fmt_val(f1c, 'HZ')}", 0xFF22D3EE, 1)
-        rt = ROUTE_NAMES[int(self.params[P_F_ROUTE]) % 3]
-        c.text(x0 + pw - 118, y0 + 6, f"F2 {FILTER_NAMES[f2t]} {rt}", 0xFFFDE68A if show_mod else 0xFF7DD3FC, 1)
-
-    def _draw_env_curve(self, c, x0, y0, pw, ph, t):
-        bot = y0 + ph - 12
-        top = y0 + 24
-        for gx in range(x0 + 60, x0 + pw - 16, 72):
-            c.rect(gx, top, 1, bot - top, 0xFF0E1D2F)
-        c.rect(x0 + 8, bot, pw - 16, 1, BORDER_DIM)
-
-        def eval_pts(a, d, s, r):
-            ax = x0 + 10 + int((a / 100.0) * (pw - 24) * 0.24)
-            dx = ax + 8 + int((d / 100.0) * (pw - 24) * 0.26)
-            sy = bot - int((s / 100.0) * (bot - top))
-            sx = max(dx + 22, x0 + int(pw * 0.72))
-            rx = min(x0 + pw - 10, sx + 10 + int((r / 100.0) * (pw - 24) * 0.24))
-            return [(x0 + 10, bot), (ax, top), (dx, sy), (sx, sy), (rx, bot)]
-
-        def draw_one(pts, col, fill_c):
-            # Subtle vertical fill under ADSR segments
-            for i in range(len(pts) - 1):
-                p0, p1 = pts[i], pts[i + 1]
-                span = max(1, p1[0] - p0[0])
-                for xx in range(p0[0], p1[0], 2):
-                    yy = int(p0[1] + (p1[1] - p0[1]) * ((xx - p0[0]) / float(span)))
-                    if bot > yy:
-                        c.rect(xx, yy, 2, bot - yy, fill_c)
-            for i in range(len(pts) - 1):
-                c.aa_line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], col, 1.0)
-                c.aa_line(pts[i][0], pts[i][1] + 1, pts[i + 1][0], pts[i + 1][1] + 1, col, 0.8)
-            for px, py in pts[1:4]:
-                c.glow_circle(px, py, 6, col, 0.5)
-                c.fill_circle(px, py, 3, TEXT_PRI)
-
-        fpts = eval_pts(self.params[P_F_ATK], self.params[P_F_DEC], self.params[P_F_SUS], self.params[P_F_REL])
-        apts = eval_pts(self.params[P_ATK], self.params[P_DEC], self.params[P_SUS], self.params[P_REL])
-        draw_one(fpts, 0xFFFBBF24, 0xFF281A04)
-        draw_one(apts, 0xFF22D3EE, 0xFF04222D)
-
-        # Animated traveling playhead dot along AMP curve
-        u = (t * 0.45) % 1.0
-        seg_idx = min(3, int(u * 4))
-        seg_f = u * 4 - seg_idx
-        p0, p1 = apts[seg_idx], apts[seg_idx + 1]
-        dx = p0[0] + (p1[0] - p0[0]) * seg_f
-        dy = p0[1] + (p1[1] - p0[1]) * seg_f
-        c.glow_circle(dx, dy, 8, 0xFF22D3EE, 0.75)
-        c.fill_circle(dx, dy, 3, TEXT_PRI)
-
-        c.text(x0 + 8, y0 + 6, "AMP ENV", 0xFF22D3EE, 1)
-        c.text(x0 + pw - 74, y0 + 6, "FILTER ENV", 0xFFFBBF24, 1)
-
-    def render_left(self, t, scope):
-        c = self.cv_a
-        c.clear(BG_MAIN)
-
-        if t < self.boot_until:
-            title = self.mascot_titles[self.boot_act % len(self.mascot_titles)]
-            jname = self.jingle_names[self.boot_jingle % len(self.jingle_names)]
-            pct = max(0.0, min(1.0, (t - self.boot_start) / BOOT_SPLASH_SECS))
-            self._draw_boot_splash(c, t, title, jname, pct)
-            return
-
-        ac_rgb = PAGE_COLORS.get(self.page, (34, 211, 238))
-        accent = rgb(*ac_rgb)
-        peak = float(self.lib.mp_get_peak())
-
-        # Top 4 button tabs (FX SEL ENV LFO)
-        bw = (W - 22) // 4
-        for i, pg in enumerate(PAGES[:4]):
-            bx = 8 + i * (bw + 2)
-            act = (self.page == pg)
-            pc = rgb(*PAGE_COLORS[pg])
-            c.rrect(bx, 6, bw, 18, pc if act else BG_CARD, 3)
-            c.border(bx, 6, bw, 18, TEXT_PRI if act else BORDER_DIM, 1)
-            c.text(bx + (bw - len(pg) * 6) // 2, 11, pg, 0xFF040812 if act else pc, 1)
-
+    def fill_gfx_state(self, now, scope_buf):
+        st = self.gfx_state
+        st.t = float(now)
+        st.peak = float(self.lib.mp_get_peak())
+        st.boot_pct = max(0.0, min(1.0, (now - self.boot_start) / BOOT_SPLASH_SECS)) if now < self.boot_until else -1.0
+        st.boot_act = self.boot_act % 6
+        st.page = PAGE_IDS.get(self.page, PG_HOME)
         subs = self.subs_for(self.page)
-        sub = self.cur_sub()
-        hdr = f"{self.page} {sub + 1}/{len(subs)}" if len(subs) > 1 else self.page
-        p_name = self.presets[self.preset_idx].get("name", "INIT PATCH") if self.presets else "STARFISH"
-        c.text(8, 31, hdr, accent, 1)
-        c.text(92, 31, p_name[:22], TEXT_PRI, 1)
-        c.text(392, 31, f"{int(self.params[P_BPM])} BPM", 0xFF4ADE80 if self.playing else 0xFF38BDF8, 1)
-        c.rect(8, 46, W - 16, 1, BORDER_DIM)
-
-        x0, y0, pw, ph = 8, 52, W - 16, 144
-        c.rrect(x0, y0, pw, ph, BG_CARD, 4)
-        c.border(x0, y0, pw, ph, BORDER_DIM, 1)
-
-        sub_title = subs[sub] if sub < len(subs) else self.page
-
-        if self.page == "SEQ":
-            cur = self.lib.mp_get_cur_step()
-            pw4 = (W - 36) // 4
-            ph4 = 29
-            rows = [[12, 13, 14, 15], [8, 9, 10, 11], [4, 5, 6, 7], [0, 1, 2, 3]]
-            dc = rgb(*DRUM_COLORS[self.sel_drum % 8])
-            c.text(14, 58, f"{self.drum_names[self.sel_drum % len(self.drum_names)]} - {sub_title}", dc, 1)
-            for ry, row in enumerate(rows):
-                for rx, sidx in enumerate(row):
-                    sx = 14 + rx * (pw4 + 4)
-                    sy = 70 + ry * (ph4 + 3)
-                    on = bool(self.lib.mp_get_drum_step(self.sel_drum, sidx))
-                    head = self.playing and sidx == cur
-                    c.rrect(sx, sy, pw4, ph4, dc if on else (0xFF0E1B2D if sidx % 4 == 0 else 0xFF070D17), 3)
-                    c.border(sx, sy, pw4, ph4, TEXT_PRI if head else (TEXT_PRI if on else BORDER_DIM), 1)
-                    c.text(sx + 6, sy + 10, str(sidx + 1), 0xFF040812 if on else TEXT_SEC, 1)
-        elif self.page == "FX" and sub == 0:
-            self._draw_fx_rack(c, x0, y0, pw, ph, t, peak)
-        elif self.page == "FX" and sub == 1:
-            self._draw_delay_sat(c, x0, y0, pw, ph, t)
-        elif self.page == "FX" and sub == 2:
-            self._draw_trance_gate(c, x0, y0, pw, ph, t)
-        elif self.page == "ENV":
-            self._draw_env_curve(c, x0, y0, pw, ph, t)
-        elif self.page == "LFO":
-            rate = self.params[P_LFO_RATE] if sub == 0 else (self.ui["lfo2_rate"] if sub == 1 else self.params[P_DETUNE])
-            dep = self.params[P_LFO_DEPTH] if sub == 0 else (self.ui["lfo2_depth"] if sub == 1 else self.ui["swarm"])
-            lbl_pair = f"RT {int(rate)} DP {int(dep)}%" if sub < 2 else f"DET {int(rate)} SW {int(dep)}%"
-            c.text(x0 + 8, y0 + 6, f"{sub_title}  {lbl_pair}", 0xFFFBBF24, 1)
-            mid_y = int(y0 + ph * 0.56)
-            c.rect(x0 + 8, mid_y, pw - 16, 1, BORDER_DIM)
-            voices = 3 if sub == 2 else (2 if sub == 1 else 1)
-            for vi in range(voices):
-                prev = None
-                col = 0xFFFBBF24 if vi == 0 else (0xFF22D3EE if vi == 1 else 0xFFF472B6)
-                phase_off = vi * 0.85
-                for i in range(112):
-                    lx = x0 + 8 + int(i * (pw - 16) / 111)
-                    ang = i * 0.19 + t * (1.4 + rate / 22.0 + vi * 0.3) + phase_off
-                    amp = (20 + dep * 0.34) * (1.0 - vi * 0.18)
-                    ly = int(mid_y - math.sin(ang) * amp)
-                    if vi == 0 and i % 2 == 0:
-                        if ly < mid_y:
-                            c.rect(lx, ly, 2, mid_y - ly, 0xFF221804)
-                        else:
-                            c.rect(lx, mid_y, 2, ly - mid_y, 0xFF221804)
-                    if prev:
-                        c.aa_line(prev[0], prev[1], lx, ly, col, 1.0 if vi == 0 else 0.7)
-                    prev = (lx, ly)
-            dot_i = int((t * (16 + rate * 0.45)) % 111)
-            dx = x0 + 8 + int(dot_i * (pw - 16) / 111)
-            dy = int(mid_y - math.sin(dot_i * 0.19 + t * (1.4 + rate / 22.0)) * (20 + dep * 0.34))
-            c.glow_circle(dx, dy, 9, 0xFFFBBF24, 0.75)
-            c.fill_circle(dx, dy, 3, TEXT_PRI)
-        elif self.page == "EDIT":
-            eng = int(self.params[P_OSC_WAVE]) % 6
-            uni = int(self.params[P_UNISON])
-            c.text(x0 + 8, y0 + 6, f"{self.engines[eng]}  {uni}V  {sub_title}", 0xFFF472B6, 1)
-            mid_y = int(y0 + ph * 0.56)
-            c.rect(x0 + 8, mid_y, pw - 16, 1, BORDER_DIM)
-            # Ghost unison voices + crisp center wave
-            for u in range(min(3, uni)):
-                prev = None
-                det_off = u * (self.params[P_DETUNE] / 100.0) * 0.14
-                col = 0xFFF472B6 if u == 0 else 0xFF701A75
-                for i in range(112):
-                    wx = x0 + 8 + int(i * (pw - 16) / 111)
-                    ph_i = (i / 26.0 + t * (0.4 + det_off)) % 1.0
-                    val = (ph_i * 2 - 1) if eng in (0, 1) else (0.8 if ph_i < self.params[P_PW] / 100.0 else -0.8) if eng == 2 else (1 - 4 * abs(ph_i - 0.5)) if eng == 3 else math.sin(ph_i * 6.283)
-                    wy = int(mid_y - val * (36 - u * 4))
-                    if prev:
-                        c.aa_line(prev[0], prev[1], wx, wy, col, 1.0 if u == 0 else 0.55)
-                    prev = (wx, wy)
-        elif self.page == "HOME" and sub == 2:
-            bars = [("SYNTH", self.params[P_SYNTH_LVL], 0xFF22D3EE), ("DRUMS", self.params[P_DRUM_LVL], 0xFFF59E0B),
-                    ("DELAY", self.params[P_DELAY_MIX], 0xFF38BDF8), ("REVERB", self.params[P_REVERB], 0xFFC084FC)]
-            bw_m = (pw - 40) // 4
-            for i, (lbl, val, col) in enumerate(bars):
-                mx = x0 + 14 + i * (bw_m + 6)
-                bh = max(4, int((ph - 44) * val / 100.0))
-                c.rrect(mx, y0 + 16, bw_m - 12, ph - 40, BG_TRACK, 3)
-                c.rrect(mx, y0 + ph - 24 - bh, bw_m - 12, bh, col, 3)
-                c.text(mx, y0 + ph - 16, lbl, TEXT_SEC, 1)
-        elif self.page in ("GLO", "ARP", "SAVE") or (self.page == "HOME" and sub == 1):
-            c.text(x0 + 10, y0 + 10, sub_title, accent, 2)
-            rows = self.active_k14()
-            for idx, (lbl, kind, key, lo, hi, unit) in enumerate(rows):
-                ry = y0 + 44 + idx * 24
-                vt = self.fmt_val(self.get_spec_val(kind, key), unit)
-                c.rrect(x0 + 10, ry, pw - 20, 20, BG_CARD_ALT, 3)
-                c.text(x0 + 18, ry + 6, f"K{idx + 1}  {lbl}", TEXT_SEC, 1)
-                c.text(x0 + pw - 22 - len(vt) * 6, ry + 6, vt, TEXT_PRI, 1)
-        else:
-            self._draw_dual_filter(c, x0, y0, pw, ph, scope, show_mod=(self.page == "SEL" and sub == 1))
+        st.sub_idx = self.cur_sub()
+        st.sub_count = len(subs)
+        st.playing = 1 if self.playing else 0
+        st.cur_step = int(self.lib.mp_get_cur_step())
+        st.sel_drum = int(self.sel_drum)
+        st.drum_kit = int(self.drum_kit)
+        st.bpm = int(self.bpm)
+        st.browser_open = 1 if self.browser_open else 0
+        st.preset_idx = int(self.preset_idx)
+        st.preset_count = len(self.presets)
+        st.pat_count = len(self.drum_patterns)
+        st.vis_kit = int(self.vis_kit)
+        st.vis_intens = int(self.vis_intens)
+        st.vis_hue = int(self.vis_hue)
+        st.vis_chaos = int(self.vis_chaos)
 
         if self.file_since is not None:
-            held = time.monotonic() - self.file_since
-            rem = max(0.0, FILE_HOLD_SECS - held)
-            pct = max(0.0, min(1.0, held / FILE_HOLD_SECS))
-            c.rrect(24, 96, W - 48, 48, 0xFF1A0F04, 5)
-            c.border(24, 96, W - 48, 48, 0xFFF59E0B, 2)
-            msg = f"HOLD FILE: EXIT IN {rem:.1f}S"
-            c.text((W - len(msg) * 6) // 2, 108, msg, 0xFFFDE68A, 1)
-            c.rect(40, 126, W - 80, 8, 0xFF451A03)
-            c.rect(40, 126, int((W - 80) * pct), 8, 0xFFF59E0B)
-        elif self.hud_text and t < self.hud_until:
-            wbox = len(self.hud_text) * 6 + 20
-            bx = max(12, (W - wbox) // 2)
-            c.rrect(bx, 170, wbox, 20, BG_MAIN, 3)
-            c.border(bx, 170, wbox, 20, accent, 1)
-            c.text(bx + 10, 176, self.hud_text, TEXT_PRI, 1)
+            held = now - self.file_since
+            st.file_active = 1
+            st.file_pct = max(0.0, min(1.0, held / FILE_HOLD_SECS))
+            st.file_rem = max(0.0, FILE_HOLD_SECS - held)
+        else:
+            st.file_active = 0
+        st.hud_active = 1 if (self.hud_text and now < self.hud_until) else 0
+        st.hud_text = _cstr(self.hud_text, 32)
 
-        kdisp = []
-        for lbl, kind, key, lo, hi, unit in self.active_k14():
-            val = self.get_spec_val(kind, key)
-            pct = (val - lo) / max(0.001, hi - lo)
-            kdisp.append((lbl, self.fmt_val(val, unit), pct))
-        self._draw_kstrip(c, kdisp, accent, 1)
+        st.osc_wave = int(self.params[P_OSC_WAVE]) % 6
+        st.unison = int(self.params[P_UNISON])
+        st.detune = float(self.params[P_DETUNE])
+        st.pw = float(self.params[P_PW])
+        st.f1_cut = float(self.params[P_F1_CUTOFF])
+        st.f1_res = float(self.params[P_F1_RES])
+        st.f1_type = int(self.params[P_F1_TYPE]) & 3
+        st.f2_cut = float(self.params[P_F2_CUTOFF])
+        st.f2_res = float(self.params[P_F2_RES])
+        st.f2_type = int(self.params[P_F2_TYPE]) & 3
+        st.f_route = int(self.params[P_F_ROUTE]) % 3
+        st.atk, st.dec, st.sus, st.rel = float(self.params[P_ATK]), float(self.params[P_DEC]), float(self.params[P_SUS]), float(self.params[P_REL])
+        st.fatk, st.fdec, st.fsus, st.frel = float(self.params[P_F_ATK]), float(self.params[P_F_DEC]), float(self.params[P_F_SUS]), float(self.params[P_F_REL])
+        st.lfo_rate, st.lfo_depth = float(self.params[P_LFO_RATE]), float(self.params[P_LFO_DEPTH])
+        st.lfo2_rate, st.lfo2_depth = float(self.ui["lfo2_rate"]), float(self.ui["lfo2_depth"])
+        st.swarm = float(self.ui["swarm_depth"])
+        st.shimmer, st.cloud = float(self.ui["shimmer"]), float(self.ui["cloud"])
+        st.dly_mix, st.dly_time = float(self.params[P_DELAY_MIX]), float(self.params[P_DELAY_TIME])
+        st.feedback, st.reverb, st.drive = float(self.ui["feedback"]), float(self.params[P_REVERB]), float(self.params[P_DRIVE])
+        st.sat_mode = int(self.ui["sat_mode"]) & 3
+        st.gate_shape = int(self.ui["gate_shape"]) % 12
+        st.gate_rate = int(self.ui["gate_rate"]) & 3
+        st.gate_depth, st.gate_smooth = float(self.ui["gate_depth"]), float(self.ui["gate_smooth"])
+        st.synth_lvl, st.prog_lvl = float(self.params[P_SYNTH_LVL]), float(self.ui["prog_lvl"])
+        st.arp_lvl, st.drum_lvl = float(self.ui["arp_lvl"]), float(self.params[P_DRUM_LVL])
 
-    def render_right(self, t, scope):
-        c = self.cv_b
-        c.clear(BG_MAIN)
-        pal = self.vis_palettes[self.vis_kit % len(self.vis_palettes)]
-        base_cols = [hex_to_rgb(x) for x in pal.get("colors", ["#F59E0B", "#D97706", "#7C2D12", "#FDE68A"])]
-        cols = [hue_rotate(bc, self.vis_hue) for bc in base_cols]
-        c0_t, c1_t, c2_t = cols[0], cols[1 % len(cols)], cols[2 % len(cols)]
-        c3_t = cols[3 % len(cols)]
-        c0, c1, c2, c3 = rgb(*c0_t), rgb(*c1_t), rgb(*c2_t), rgb(*c3_t)
+        # Pack K1-K4 and K5-K8 in exact Starfish order
+        k14 = self.subpage_knobs(self.page, st.sub_idx)
+        k58 = self.active_k58()
+        for i, (lbl, kind, key, lo, hi, unit) in enumerate(k14 + k58):
+            val = self.get_val(kind, key)
+            st.k_lbl[i].value = _cstr(lbl, 16)
+            st.k_val[i].value = _cstr(self.fmt_val(val, unit), 16)
+            st.k_pct[i] = max(0.0, min(1.0, (val - lo) / max(0.001, hi - lo)))
 
-        if t < self.boot_until:
-            c.vgrad(0, 0, W, H, (2, 6, 18), (6, 22, 42), step=2)
-            cx, cy = W // 2, 118
-            pulse = int(math.sin(t * 3.4) * 6)
-            c.glow_circle(cx, cy, 80 + pulse, 0xFF22D3EE, 0.45)
-            c.circle_outline(cx, cy, 62 + pulse, 0xFF0E7490, 2.0)
-            c.circle_outline(cx, cy, 44 + pulse // 2, 0xFF22D3EE, 2.0)
-            c.circle_outline(cx, cy, 26, 0xFFA5F3FC, 1.5)
-            title = "SYNTH STAGE"
-            c.text((W - len(title) * 12) // 2, 26, title, TEXT_PRI, 2)
-            sub_a = f"{len(self.presets)} ROM PRESETS | {len(self.drum_patterns)} PATTERNS"
-            c.text((W - len(sub_a) * 6) // 2, 206, sub_a, 0xFF38BDF8, 1)
-            sub_b = "HOLD FILE 1.5S TO EXIT"
-            c.text((W - len(sub_b) * 6) // 2, 224, sub_b, 0xFFFDE68A, 1)
-            return
+        ctypes.memmove(st.scope, scope_buf, ctypes.sizeof(st.scope))
+        if self.page == "SEQ":
+            for v in range(8):
+                for s in range(16):
+                    st.drum_grid[v * 16 + s] = 1 if self.lib.mp_get_drum_step(v, s) else 0
 
-        bw = (W - 22) // 4
-        for i, pg in enumerate(PAGES[4:8]):
-            bx = 8 + i * (bw + 2)
-            act = (self.page == pg)
-            pc = rgb(*PAGE_COLORS[pg])
-            c.rrect(bx, 6, bw, 18, pc if act else BG_CARD, 3)
-            c.border(bx, 6, bw, 18, TEXT_PRI if act else BORDER_DIM, 1)
-            c.text(bx + (bw - len(pg) * 6) // 2, 11, pg, 0xFF040812 if act else pc, 1)
+        pname = self.presets[self.preset_idx].get("name", "INIT PATCH") if self.presets else "STARFISH"
+        st.preset_name = _cstr(pname[:22], 32)
+        st.sub_title = _cstr(subs[st.sub_idx], 24)
+        st.boot_title = _cstr(self.mascot_titles[self.boot_act % len(self.mascot_titles)], 24)
+        st.boot_jingle = _cstr(self.jingle_names[self.boot_jingle % len(self.jingle_names)], 24)
+        st.eng_name = _cstr(self.engines[st.osc_wave], 12)
+        st.gate_name = _cstr(GATE_SHAPES[st.gate_shape], 12)
+        st.gate_rate_name = _cstr(GATE_RATES[st.gate_rate], 8)
+        for v in range(8):
+            st.drum_names[v].value = _cstr(self.drum_names[v % len(self.drum_names)][:2], 4)
 
         if self.browser_open and self.presets:
-            c.text(8, 31, f"PRESET BROWSER ({self.preset_idx + 1}/{len(self.presets)})", 0xFF22D3EE, 1)
-            c.rect(8, 45, W - 16, 1, BORDER_DIM)
             start = max(0, min(len(self.presets) - 8, self.preset_idx - 3))
-            for row in range(min(8, len(self.presets))):
-                idx = start + row
-                p = self.presets[idx]
-                ry = 52 + row * 26
-                sel = (idx == self.preset_idx)
-                c.rrect(8, ry, W - 16, 23, 0xFF0E7490 if sel else BG_CARD, 3)
-                c.border(8, ry, W - 16, 23, TEXT_PRI if sel else BORDER_DIM, 1)
-                c.text(14, ry + 8, f"{idx + 1:03d} {p.get('name', 'PATCH')[:28]}", TEXT_PRI if sel else TEXT_SEC, 1)
-            return
+            st.browser_start = start
+            st.browser_sel = self.preset_idx - start
+            for r in range(min(8, len(self.presets))):
+                idx = start + r
+                st.browser_names[r].value = _cstr(f"{idx + 1:03d} {self.presets[idx].get('name', 'PATCH')[:28]}", 36)
 
-        if self.page == "SEQ":
-            c.text(8, 31, f"8-TRACK DRUM GRID  {self.bpm} BPM  K{self.drum_kit + 1}", 0xFFF59E0B, 1)
-            c.rect(8, 45, W - 16, 1, BORDER_DIM)
-            cur = self.lib.mp_get_cur_step()
-            sw = (W - 44) // 16
-            for v in range(8):
-                ry = 51 + v * 26
-                vc = rgb(*DRUM_COLORS[v % 8])
-                sel = (v == self.sel_drum)
-                c.rrect(8, ry, 24, 22, vc if sel else BG_CARD_ALT, 2)
-                c.text(14, ry + 7, self.drum_names[v % len(self.drum_names)][:2], 0xFF040812 if sel else vc, 1)
-                for s in range(16):
-                    sx = 36 + s * sw
-                    on = bool(self.lib.mp_get_drum_step(v, s))
-                    head = self.playing and s == cur
-                    c.rrect(sx, ry, sw - 2, 22, vc if on else (0xFF102032 if s % 4 == 0 else BG_CARD), 2)
-                    if head:
-                        c.border(sx, ry, sw - 2, 22, TEXT_PRI, 1)
-            return
-
-        # High-Resolution Kaleidoscope / Landscape Music-Reactive Stage!
-        peak = float(self.lib.mp_get_peak())
-        c.text(8, 31, f"{self.vis_kit + 1}/{len(self.vis_palettes)} {pal.get('title', 'STAGE')[:18]}", c0, 1)
-        c.text(350, 31, f"I{self.vis_intens} H{self.vis_hue} C{self.vis_chaos}", TEXT_SEC, 1)
-
-        sx, sy, sw, sh = 8, 46, W - 16, 152
-        energy = 0.4 + (self.vis_intens / 100.0) * 0.95 + peak * 1.8
-        dark_sky = (int(c2_t[0] * 0.16), int(c2_t[1] * 0.16), int(c2_t[2] * 0.24))
-        mid_sky = (int(c1_t[0] * 0.42), int(c1_t[1] * 0.42), int(c1_t[2] * 0.48))
-        c.vgrad(sx, sy, sw, sh, dark_sky, mid_sky, step=2)
-
-        # Glowing central sun + rotating harmonic kaleidoscope petals
-        ox = W // 2 + int(math.sin(t * 0.42) * 32)
-        oy = sy + 64
-        r_outer = int(26 + peak * 24 + math.sin(t * 2.0) * 4 * energy)
-        c.glow_circle(ox, oy, r_outer + 34, c0, 0.45)
-        folds = 6 + int(self.vis_chaos * 0.06)
-        for f in range(folds):
-            ang = t * (0.35 + self.vis_intens / 180.0) + f * (6.283 / folds)
-            px = ox + math.cos(ang) * (r_outer + 18 + peak * 16)
-            py = oy + math.sin(ang) * (r_outer + 12 + peak * 12)
-            c.aa_line(ox, oy, px, py, c3 if f % 2 == 0 else c0, 0.7)
-            c.fill_circle(px, py, 2, c3)
-        c.fill_circle(ox, oy, r_outer, c0)
-        c.fill_circle(ox, oy, max(8, r_outer - 10), c3)
-
-        # Smooth 2px layered dune/wave ribbons (no coarse 8px stair-steps!)
-        strip_w = 4
-        for lidx, (lcol, base_off, spd, amp, freq) in enumerate((
-            (rgb(*lerp_rgb(c1_t, (4, 6, 14), 0.35)), 96, 0.9, 15, 0.022),
-            (rgb(*lerp_rgb(c2_t, c0_t, 0.30)), 118, -1.35, 17, 0.030),
-            (rgb(*lerp_rgb(dark_sky, c0_t, 0.16)), 136, 1.85, 11, 0.038),
-        )):
-            bot_y = sy + sh - 1
-            for px in range(sx, sx + sw, strip_w):
-                si = ((px - sx) // strip_w) & 127
-                s_mod = abs(scope[si]) * 28.0 if scope is not None else 0.0
-                wy = int(sy + base_off + math.sin(px * freq + t * spd) * amp * min(1.8, energy) * 0.62 - s_mod * 0.5)
-                wy = max(sy + 48, min(bot_y - 2, wy))
-                c.rect(px, wy, min(strip_w, sx + sw - px), bot_y - wy, lcol)
-                c.rect(px, wy, min(strip_w, sx + sw - px), 2, c0 if lidx == 2 else c3)
-
-        # Glowing drifting starlight particles
-        n_part = 10 + int(self.vis_chaos * 0.25)
-        for i in range(min(n_part, len(self.particles))):
-            px0, py0, spd, ph = self.particles[i]
-            px = sx + int(((px0 + t * 0.055 * spd * (1.0 + self.vis_chaos / 75.0)) % 1.0) * (sw - 8))
-            py = sy + 8 + int(((py0 + math.sin(t * spd + ph) * 0.09) % 0.86) * (sh - 20))
-            c.rect(px, py, 2 if i % 3 else 3, 2 if i % 3 else 3, c3 if (i & 1) else c0)
-
-        c.border(sx, sy, sw, sh, dim_col(c0, 0.85), 1)
-
-        vk_specs = [
-            ("ART KIT", pal.get("title", "KIT")[:11], self.vis_kit / max(1, len(self.vis_palettes) - 1)),
-            ("INTENS", f"{self.vis_intens}%", self.vis_intens / 100.0),
-            ("HUE", f"{self.vis_hue}", self.vis_hue / 360.0),
-            ("CHAOS", f"{self.vis_chaos}%", self.vis_chaos / 100.0),
-        ]
-        self._draw_kstrip(c, vk_specs, c0, 5)
+        pal_idx = (int(now / 12.0) % len(self.vis_palettes)) if self.vis_kit >= len(self.vis_palettes) else (self.vis_kit % len(self.vis_palettes))
+        pal = self.vis_palettes[pal_idx]
+        st.vis_title = _cstr(pal.get("title", "STAGE")[:15], 16)
+        cols = pal.get("colors", ["#F59E0B", "#D97706", "#7C2D12", "#FDE68A"])
+        for i in range(4):
+            st.vis_col[i] = pack_u32(hue_rotate(hex_to_rgb(cols[i % len(cols)]), self.vis_hue))
+        return st
 
 
 def main():
-    parser = argparse.ArgumentParser(description="STARFISH native runner on Maschine+")
+    parser = argparse.ArgumentParser(description="STARFISH native 60-FPS runner on Maschine+")
     parser.add_argument("--gain", type=float, default=1.6, help="Master output gain (default 1.6)")
     parser.add_argument("--stats", type=float, default=10.0, help="Stats log interval in seconds")
     parser.add_argument("--log", default=None, help="Optional log file path")
@@ -1844,6 +1104,10 @@ def main():
 
     nimh = load_demo()
     lib = ctypes.CDLL(so_path)
+    if not hasattr(lib, "mp_gfx_render_left"):
+        say("ERROR: libstarfish_dsp.so is outdated (missing native C99 renderer). Re-upload & rebuild via GitHub Actions.")
+        sys.exit(1)
+
     lib.mp_set_gain.argtypes = (ctypes.c_float,)
     lib.mp_set_param.argtypes = (ctypes.c_int, ctypes.c_float)
     lib.mp_note.argtypes = (ctypes.c_int, ctypes.c_int)
@@ -1856,10 +1120,12 @@ def main():
     lib.mp_get_peak.restype = ctypes.c_float
     lib.mp_get_scope.argtypes = (ctypes.POINTER(ctypes.c_float),)
     lib.mp_stats.argtypes = (ctypes.POINTER(ctypes.c_uint32),)
+    lib.mp_gfx_clear.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int)
+    lib.mp_gfx_render_left.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(StarfishGfxState))
+    lib.mp_gfx_render_right.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(StarfishGfxState))
 
     lib.mp_set_gain(args.gain)
     lib.mp_boot()
-
     data = load_presets()
     app = StarfishApp(nimh, lib, data, say)
     stop = threading.Event()
@@ -1876,11 +1142,10 @@ def main():
     try:
         hid = nimh.HidInterface()
         fb_l = nimh.Framebuffer("left")
-        say(f"fb_l: name={getattr(fb_l,'name','?')} w={getattr(fb_l,'width','?')} h={getattr(fb_l,'height','?')} stride={getattr(fb_l,'fb_stride','?')} x={getattr(fb_l,'fb_x','?')} y={getattr(fb_l,'fb_y','?')} mm={len(fb_l.mm)}")
-        fb_r = None
+        say(f"fb_l: name={getattr(fb_l,'name','?')} w={getattr(fb_l,'width','?')} h={getattr(fb_l,'height','?')} stride={getattr(fb_l,'fb_stride','?')} x={getattr(fb_l,'fb_x','?')} mm={len(fb_l.mm)}")
         try:
             fb_r = nimh.Framebuffer("right")
-            say(f"fb_r: name={getattr(fb_r,'name','?')} w={getattr(fb_r,'width','?')} h={getattr(fb_r,'height','?')} stride={getattr(fb_r,'fb_stride','?')} x={getattr(fb_r,'fb_x','?')} y={getattr(fb_r,'fb_y','?')} mm={len(fb_r.mm)}")
+            say(f"fb_r: name={getattr(fb_r,'name','?')} w={getattr(fb_r,'width','?')} h={getattr(fb_r,'height','?')} stride={getattr(fb_r,'fb_stride','?')} x={getattr(fb_r,'fb_x','?')} mm={len(fb_r.mm)}")
         except Exception as e:
             say(f"NI right display failed ({e}); trying raw /dev/fb1 fallback...")
             if os.path.exists("/dev/fb1"):
@@ -1890,7 +1155,7 @@ def main():
                 except Exception as e2:
                     say(f"Raw /dev/fb1 fallback failed: {e2}")
 
-        say(f"FILE bits={app.file_bits} mapped_pages={sorted(app.button_map.values())}")
+        say(f"button_map={ {nimh.BUTTONS.get(b,'?'): pg for b, pg in app.button_map.items()} } FILE_bits={app.file_bits}")
         hid.write_report(nimh.REPORT_COMMAND, nimh.STANDALONE_MODE)
         app.on_report(hid.get_input_report(nimh.REPORT_CONTROLS, nimh.CONTROLS_LENGTH), initial=True)
 
@@ -1926,13 +1191,22 @@ def main():
         sent = [None, None]
         scope_buf = (ctypes.c_float * 128)()
         stats_buf = (ctypes.c_uint32 * 5)()
+        lp = fb_ptr(fb_l)
+        ls, lx, ly, lm = int(getattr(fb_l, "fb_stride", W * 4)), int(getattr(fb_l, "fb_x", 0)), int(getattr(fb_l, "fb_y", 0)), len(fb_l.mm)
+        rp = fb_ptr(fb_r) if fb_r else None
+        rs = int(getattr(fb_r, "fb_stride", W * 4)) if fb_r else 0
+        rx = int(getattr(fb_r, "fb_x", 0)) if fb_r else 0
+        ry = int(getattr(fb_r, "fb_y", 0)) if fb_r else 0
+        rm = len(fb_r.mm) if fb_r else 0
+
         app.boot_start = time.monotonic()
         app.boot_until = app.boot_start + BOOT_SPLASH_SECS
         next_stats = app.boot_start + (args.stats or 1e9)
-        say("STARFISH running on Maschine+. Hold FILE 1.5s or Ctrl-C to quit.")
+        frame_dt = 1.0 / TARGET_FPS
+        say(f"STARFISH native 45-FPS running. Hold FILE 1.5s or Ctrl-C to quit.")
 
         while not stop.is_set():
-            deadline = time.monotonic() + 1.0 / 24.0
+            deadline = time.monotonic() + frame_dt
             while True:
                 try:
                     rep = reports.get(timeout=max(0.0, deadline - time.monotonic()))
@@ -1946,11 +1220,12 @@ def main():
                 break
             now = time.monotonic()
             lib.mp_get_scope(scope_buf)
-            app.render_left(now, scope_buf)
-            app.cv_a.blit_to(fb_l)
+            st = app.fill_gfx_state(now, scope_buf)
+            lib.mp_gfx_render_left(lp, ls, lx, ly, lm, ctypes.byref(st))
+            fb_l.flush()
             if fb_r:
-                app.render_right(now, scope_buf)
-                app.cv_b.blit_to(fb_r)
+                lib.mp_gfx_render_right(rp, rs, rx, ry, rm, ctypes.byref(st))
+                fb_r.flush()
             leds[:] = bytes(nimh.NUM_LEDS)
             app.update_leds(leds)
             for i, (rid, part) in enumerate(((nimh.REPORT_LEDS_1, bytes(leds[:nimh.LED_REPORT_SPLIT])),
@@ -1970,9 +1245,9 @@ def main():
         stop.set()
         lib.mp_audio_stop()
         if fb_l:
-            clear_hw_fb(fb_l)
+            clear_hw_fb(fb_l, lib)
         if fb_r:
-            clear_hw_fb(fb_r)
+            clear_hw_fb(fb_r, lib)
         try:
             if hid:
                 hid.write_report(nimh.REPORT_LEDS_1, bytes(nimh.LED_REPORT_SPLIT))

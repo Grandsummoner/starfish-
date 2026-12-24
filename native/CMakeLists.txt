@@ -5,7 +5,7 @@ set(CMAKE_C_STANDARD 99)
 find_package(ALSA REQUIRED)
 find_package(Threads REQUIRED)
 
-add_library(starfish_dsp SHARED starfish_dsp.c)
+add_library(starfish_dsp SHARED starfish_dsp.c starfish_gfx.c)
 target_compile_options(starfish_dsp PRIVATE -O3 -Wall -Wextra -fPIC)
 target_link_libraries(starfish_dsp PRIVATE ALSA::ALSA Threads::Threads m)
 
