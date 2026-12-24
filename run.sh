@@ -30,11 +30,31 @@ unbind_vtcon() {
   done
 }
 
+rebind_vtcon() {
+  for vt in /sys/class/vtconsole/vtcon*; do
+    if [ -f "$vt/name" ] && grep -q "frame buffer" "$vt/name"; then
+      echo 1 > "$vt/bind" 2>/dev/null || true
+    fi
+  done
+}
+
+clear_fbs() {
+  for fb in /dev/fb0 /dev/fb1; do
+    if [ -w "$fb" ]; then
+      dd if=/dev/zero of="$fb" bs=65536 count=16 >/dev/null 2>&1 || true
+    fi
+  done
+}
+
 restore_maschine() {
+  trap - EXIT INT TERM
   echo "[STARFISH] Restoring Maschine+ display services..."
+  clear_fbs
   if [ "$MODE" = "release" ]; then
+    rebind_vtcon
     ni-mh1071-display off || true
   else
+    rebind_vtcon
     systemctl start ni-mh1071-console ni-maschine-plus-demo 2>/dev/null || true
   fi
 }
@@ -45,9 +65,12 @@ if [ "$MODE" = "release" ]; then
   ni-mh1071-display on dual
 else
   systemctl stop ni-maschine-plus-demo ni-mh1071-console 2>/dev/null || true
+  sleep 0.25
 fi
 unbind_vtcon
+clear_fbs
 
 mkdir -p "$HERE/results"
-echo "[STARFISH] Starting dual-screen synth (hold FILE 2s or Ctrl-C to quit)..."
-exec python3 "$HERE/starfish_mplus.py" --stats 10 --log "$HERE/results/starfish-run.log" "$@"
+echo "[STARFISH] Starting dual-screen synth (hold FILE 1.5s or Ctrl-C to quit)..."
+# Do NOT use exec here — bash must stay alive so trap restore_maschine runs on exit!
+python3 "$HERE/starfish_mplus.py" --stats 10 --log "$HERE/results/starfish-run.log" "$@" || true
