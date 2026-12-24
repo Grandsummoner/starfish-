@@ -1,0 +1,43 @@
+name: Build Starfish Maschine+ Native Bundle
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-mplus:
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ALSA build dependencies
+        run: apt-get update && apt-get install -y --no-install-recommends build-essential libasound2-dev python3 ca-certificates git
+
+      - name: Compile libstarfish_dsp.so (x86_64 Linux)
+        run: make -C native MARCH=x86-64
+
+      - name: Smoke check Python runner and shared library
+        run: |
+          python3 -m py_compile starfish_mplus.py
+          chmod +x run.sh
+          nm -D libstarfish_dsp.so | grep -E "mp_boot|mp_audio_start|mp_note|mp_set_param|mp_gfx_render_left|mp_gfx_render_right"
+          objdump -T libstarfish_dsp.so | grep -oE "GLIBC_[0-9.]+" | sort -Vu | tail -n 5
+
+      - name: Package deployable kit
+        run: |
+          mkdir -p out/starfish-mplus-kit
+          cp libstarfish_dsp.so starfish_mplus.py starfish_presets.json run.sh out/starfish-mplus-kit/
+          chmod +x out/starfish-mplus-kit/run.sh
+
+      - name: Upload Maschine+ artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: starfish-mplus-kit
+          path: out/starfish-mplus-kit
+          if-no-files-found: error

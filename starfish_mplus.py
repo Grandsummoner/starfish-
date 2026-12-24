@@ -207,6 +207,47 @@ class StarfishGfxState(ctypes.Structure):
         ("gate_rate_name", ctypes.c_char * 8),
         ("vis_title", ctypes.c_char * 16),
         ("vis_col", ctypes.c_uint32 * 4),
+        # v4 live page-animation fields (EDIT, ARP, GLO, HOME, SAVE, SEL)
+        ("osc_bal", ctypes.c_float),
+        ("osc2_semi", ctypes.c_float),
+        ("spread", ctypes.c_float),
+        ("sub_lvl", ctypes.c_float),
+        ("noise_lvl", ctypes.c_float),
+        ("ring_mod", ctypes.c_float),
+        ("fm_amt", ctypes.c_float),
+        ("uni_pan", ctypes.c_float),
+        ("sub_wave", ctypes.c_int32),
+        ("osc_sync", ctypes.c_int32),
+        ("arp_on", ctypes.c_int32),
+        ("arp_latch", ctypes.c_int32),
+        ("arp_mode", ctypes.c_int32),
+        ("arp_rate", ctypes.c_int32),
+        ("arp_oct", ctypes.c_int32),
+        ("arp_density", ctypes.c_float),
+        ("arp_gate", ctypes.c_float),
+        ("arp_accent", ctypes.c_float),
+        ("prog_style", ctypes.c_int32),
+        ("prog_bars", ctypes.c_int32),
+        ("root", ctypes.c_int32),
+        ("scale", ctypes.c_int32),
+        ("voice_mode", ctypes.c_int32),
+        ("poly", ctypes.c_int32),
+        ("rand_chaos", ctypes.c_float),
+        ("save_slot", ctypes.c_int32),
+        ("save_action", ctypes.c_int32),
+        ("midi_synth_ch", ctypes.c_int32),
+        ("midi_drum_ch", ctypes.c_int32),
+        ("bt_mode", ctypes.c_int32),
+        ("out_mode", ctypes.c_int32),
+        ("gain_db", ctypes.c_float),
+        ("tilt", ctypes.c_float),
+        ("width", ctypes.c_float),
+        ("punch", ctypes.c_float),
+        ("f_balance", ctypes.c_float),
+        ("f_keyfollow", ctypes.c_float),
+        ("f_env_amt", ctypes.c_float),
+        ("f2_env", ctypes.c_float),
+        ("vel_sens", ctypes.c_float),
     ]
 
 
@@ -275,8 +316,8 @@ class RawLinuxFB:
         self.fb_x = 0
         self.fb_y = 0
         self.buf_len = max(self.fb_stride * self.height, W * H * 4)
-        self.buf = ctypes.create_string_buffer(self.buf_len)
-        self.mv = memoryview(self.buf)
+        self._cbuf = ctypes.create_string_buffer(self.buf_len)
+        self.mv = memoryview(self._cbuf)
         self.mm = None
         try:
             fcntl.ioctl(self.fd, 0x4611, 0)
@@ -310,12 +351,12 @@ class RawLinuxFB:
 
 
 def fb_len(fb):
-    return len(fb.buf) if hasattr(fb, "buf") else len(fb.mm)
+    return len(fb._cbuf) if isinstance(fb, RawLinuxFB) else len(fb.mm)
 
 
 def fb_ptr(fb):
-    if hasattr(fb, "buf"):
-        return ctypes.cast(ctypes.addressof(fb.buf), ctypes.c_void_p)
+    if isinstance(fb, RawLinuxFB):
+        return ctypes.cast(ctypes.addressof(fb._cbuf), ctypes.c_void_p)
     return ctypes.cast(ctypes.addressof(ctypes.c_char.from_buffer(fb.mm)), ctypes.c_void_p)
 
 
@@ -403,7 +444,7 @@ class StarfishApp:
         self.drum_kit = 0
         self.drum_pat = 0
         self.bpm = 120
-        self.vis_kit = 0   # 0..9 = 10 kits, 10 = AUTO
+        self.vis_kit = 0   # 0..29 = 30 kits, 30 = AUTO
         self.vis_intens = 68
         self.vis_hue = 0
         self.vis_chaos = 24
@@ -1135,6 +1176,46 @@ class StarfishApp:
         cols = pal.get("colors", ["#F59E0B", "#D97706", "#7C2D12", "#FDE68A"])
         for i in range(4):
             st.vis_col[i] = pack_u32(hue_rotate(hex_to_rgb(cols[i % len(cols)]), self.vis_hue))
+        st.osc_bal = float(self.ui["osc_bal"])
+        st.osc2_semi = float(self.ui["osc2_semi"])
+        st.spread = float(self.ui["spread"])
+        st.sub_lvl = float(self.params[P_SUB_LVL])
+        st.noise_lvl = float(self.params[P_NOISE_LVL])
+        st.ring_mod = float(self.ui["ring_mod"])
+        st.fm_amt = float(self.ui["fm_amt"])
+        st.uni_pan = float(self.ui["uni_pan"])
+        st.sub_wave = int(self.ui["sub_wave"]) % 3
+        st.osc_sync = 1 if self.ui["osc_sync"] else 0
+        st.arp_on = 1 if self.ui["arp_on"] else 0
+        st.arp_latch = 1 if self.ui["arp_latch"] else 0
+        st.arp_mode = int(self.ui["arp_mode"]) % 6
+        st.arp_rate = int(self.ui["arp_rate"]) & 7
+        st.arp_oct = int(self.ui["arp_oct"])
+        st.arp_density = float(self.ui["arp_density"])
+        st.arp_gate = float(self.ui["arp_gate"])
+        st.arp_accent = float(self.ui["arp_accent"])
+        st.prog_style = int(self.ui["prog_style"]) % max(1, len(PROG_STYLES))
+        st.prog_bars = int(self.ui["prog_bars"])
+        st.root = int(self.ui["root"]) % 12
+        st.scale = int(self.ui["scale"]) % 6
+        st.voice_mode = int(self.ui["voice_mode"]) % 3
+        st.poly = int(self.ui["poly"])
+        st.rand_chaos = float(self.ui["rand_chaos"])
+        st.save_slot = int(self.ui["save_slot"]) & 7
+        st.save_action = int(self.ui["save_action"]) % 3
+        st.midi_synth_ch = int(self.ui["midi_synth_ch"])
+        st.midi_drum_ch = int(self.ui["midi_drum_ch"])
+        st.bt_mode = int(self.ui["bt_mode"]) & 3
+        st.out_mode = int(self.ui["out_mode"]) & 3
+        st.gain_db = float(self.ui["gain_db"])
+        st.tilt = float(self.ui["tilt"])
+        st.width = float(self.ui["width"])
+        st.punch = float(self.ui["punch"])
+        st.f_balance = float(self.ui["f_balance"])
+        st.f_keyfollow = float(self.ui["f_keyfollow"])
+        st.f_env_amt = float(self.params[P_F_ENV_AMT])
+        st.f2_env = float(self.ui["f2_env"])
+        st.vel_sens = float(self.ui["vel_sens"])
         return st
 
 
@@ -1165,8 +1246,8 @@ def main():
 
     nimh = load_demo()
     lib = ctypes.CDLL(so_path)
-    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 3:
-        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v3). Re-upload & rebuild via GitHub Actions.")
+    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 4:
+        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v4). Re-upload & rebuild via GitHub Actions.")
         sys.exit(1)
 
     lib.mp_set_gain.argtypes = (ctypes.c_float,)
