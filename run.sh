@@ -67,8 +67,17 @@ else
   systemctl stop ni-maschine-plus-demo ni-mh1071-console getty@tty1 2>/dev/null || true
   sleep 0.25
 fi
+unblank_fbs() {
+  for b in /sys/class/graphics/fb0/blank /sys/class/graphics/fb1/blank; do
+    if [ -w "$b" ]; then
+      echo 0 > "$b" 2>/dev/null || true
+    fi
+  done
+}
+
 unbind_vtcon
 clear_fbs
+unblank_fbs
 
 mkdir -p "$HERE/results"
 echo "[STARFISH] Starting dual-screen synth (hold FILE 1.5s or Ctrl-C to quit)..."

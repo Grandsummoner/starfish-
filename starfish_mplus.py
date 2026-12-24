@@ -77,9 +77,9 @@ DEFAULT_PAGE_SUBS = {
 FILTER_NAMES = ["LOWPASS", "BANDPASS", "HIGHPASS", "NOTCH"]
 ROUTE_NAMES = ["SERIAL", "PARALLEL", "SPLIT"]
 SUB_WAVES = ["SQUARE", "SINE", "TRI"]
-SPACE_ERAS = ["PLATE", "HALL", "ROOM", "CLOUD", "SHIMMER"]
-SAT_NAMES = ["TAPE", "TUBE", "CRUSH", "OFF"]
-GATE_SHAPES = ["OFF", "TRNC 1", "TRNC 2", "PUMP", "STUT", "SWEEP", "GATE 7", "GATE 8", "GATE 9", "GATE 10", "GATE 11", "GATE 12"]
+SPACE_ERAS = ["PLATE", "HALL", "COSMOS", "ARENA", "FREEZE"]
+SAT_NAMES = ["SOFT", "TUBE", "HARD", "OFF"]
+GATE_SHAPES = ["OFF", "1/16 PMP", "TRANCE 1", "TRANCE 2", "SIDECHN", "STUTTER", "EURO", "TRIPLET", "OFFBEAT", "GALLOP", "SYNCOP", "HLD CHOP"]
 GATE_RATES = ["1/8", "1/16", "1/16T", "1/32"]
 LFO_WAVES = ["SINE", "TRI", "SAW", "S&H"]
 LFO_TARGETS = ["FLT1 CUT", "FLT2 CUT", "PITCH", "AMP", "PAN", "PW", "DETUNE", "RESO", "FX MIX", "DRIVE", "FM", "RING", "SUB", "NOISE", "SHIM", "SPREAD"]
@@ -166,7 +166,11 @@ class StarfishGfxState(ctypes.Structure):
         ("lfo_depth", ctypes.c_float),
         ("lfo2_rate", ctypes.c_float),
         ("lfo2_depth", ctypes.c_float),
+        ("lfo_wave", ctypes.c_int32),
+        ("lfo2_wave", ctypes.c_int32),
         ("swarm", ctypes.c_float),
+        ("swarm_rate", ctypes.c_float),
+        ("glide", ctypes.c_float),
         ("shimmer", ctypes.c_float),
         ("cloud", ctypes.c_float),
         ("dly_mix", ctypes.c_float),
@@ -174,6 +178,7 @@ class StarfishGfxState(ctypes.Structure):
         ("feedback", ctypes.c_float),
         ("reverb", ctypes.c_float),
         ("drive", ctypes.c_float),
+        ("space_era", ctypes.c_int32),
         ("sat_mode", ctypes.c_int32),
         ("gate_shape", ctypes.c_int32),
         ("gate_rate", ctypes.c_int32),
@@ -233,11 +238,32 @@ def pack_u32(c):
     return ((int(c[0]) & 0xFF) << 16) | ((int(c[1]) & 0xFF) << 8) | (int(c[2]) & 0xFF)
 
 
+def unblank_fb(path="/dev/fb1"):
+    """Ensure Linux fbdev device is unblanked via sysfs and FBIOBLANK ioctl."""
+    name = os.path.basename(path)
+    sysfs_blank = f"/sys/class/graphics/{name}/blank"
+    try:
+        if os.path.exists(sysfs_blank):
+            with open(sysfs_blank, "w") as f:
+                f.write("0\n")
+    except OSError:
+        pass
+    try:
+        fd = os.open(path, os.O_RDWR)
+        try:
+            fcntl.ioctl(fd, 0x4611, 0)  # FBIOBLANK = FB_BLANK_UNBLANK
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 class RawLinuxFB:
-    """Direct /dev/fb1 fallback if NI's Framebuffer('right') cannot be opened."""
-    def __init__(self, path="/dev/fb1", name="raw_right"):
+    """Direct /dev/fb1 writer using synchronous write() (exact path proven on hardware)."""
+    def __init__(self, path="/dev/fb1", name="fb1_direct"):
         self.path = path
         self.name = name
+        unblank_fb(path)
         self.fd = os.open(path, os.O_RDWR)
         finfo = bytearray(80)
         vinfo = bytearray(160)
@@ -248,24 +274,48 @@ class RawLinuxFB:
         self.fb_stride = struct.unpack_from("<I", finfo, 48)[0] or (self.width * 4)
         self.fb_x = 0
         self.fb_y = 0
-        self.mm = mmap.mmap(self.fd, max(self.fb_stride * self.height, W * H * 4), mmap.MAP_SHARED, mmap.PROT_WRITE | mmap.PROT_READ)
+        self.buf_len = max(self.fb_stride * self.height, W * H * 4)
+        self.buf = ctypes.create_string_buffer(self.buf_len)
+        self.mv = memoryview(self.buf)
+        self.mm = None
+        try:
+            fcntl.ioctl(self.fd, 0x4611, 0)
+        except OSError:
+            pass
 
     def flush(self):
         try:
-            vinfo = bytearray(160)
-            fcntl.ioctl(self.fd, 0x4600, vinfo, True)
-            fcntl.ioctl(self.fd, 0x4606, vinfo, False)
+            os.lseek(self.fd, 0, os.SEEK_SET)
+            view = self.mv
+            written = 0
+            total = self.buf_len
+            while written < total:
+                n = os.write(self.fd, view[written:])
+                if n <= 0:
+                    break
+                written += n
         except OSError:
             pass
 
     def close(self):
         try:
-            self.mm.close()
+            self.mv.release()
+        except Exception:
+            pass
+        try:
+            if self.mm is not None:
+                self.mm.close()
         finally:
             os.close(self.fd)
 
 
+def fb_len(fb):
+    return len(fb.buf) if hasattr(fb, "buf") else len(fb.mm)
+
+
 def fb_ptr(fb):
+    if hasattr(fb, "buf"):
+        return ctypes.cast(ctypes.addressof(fb.buf), ctypes.c_void_p)
     return ctypes.cast(ctypes.addressof(ctypes.c_char.from_buffer(fb.mm)), ctypes.c_void_p)
 
 
@@ -279,7 +329,7 @@ def clear_hw_fb(fb, lib):
         pass
     try:
         lib.mp_gfx_clear(fb_ptr(fb), int(getattr(fb, "fb_stride", W * 4)),
-                         int(getattr(fb, "fb_x", 0)), int(getattr(fb, "fb_y", 0)), len(fb.mm))
+                         int(getattr(fb, "fb_x", 0)), int(getattr(fb, "fb_y", 0)), fb_len(fb))
         fb.flush()
     except Exception:
         pass
@@ -1029,10 +1079,15 @@ class StarfishApp:
         st.fatk, st.fdec, st.fsus, st.frel = float(self.params[P_F_ATK]), float(self.params[P_F_DEC]), float(self.params[P_F_SUS]), float(self.params[P_F_REL])
         st.lfo_rate, st.lfo_depth = float(self.params[P_LFO_RATE]), float(self.params[P_LFO_DEPTH])
         st.lfo2_rate, st.lfo2_depth = float(self.ui["lfo2_rate"]), float(self.ui["lfo2_depth"])
+        st.lfo_wave = int(self.ui["lfo_wave"]) & 3
+        st.lfo2_wave = int(self.ui["lfo2_wave"]) & 3
         st.swarm = float(self.ui["swarm_depth"])
+        st.swarm_rate = float(self.ui["swarm_rate"])
+        st.glide = float(self.ui["glide"])
         st.shimmer, st.cloud = float(self.ui["shimmer"]), float(self.ui["cloud"])
         st.dly_mix, st.dly_time = float(self.params[P_DELAY_MIX]), float(self.params[P_DELAY_TIME])
         st.feedback, st.reverb, st.drive = float(self.ui["feedback"]), float(self.params[P_REVERB]), float(self.params[P_DRIVE])
+        st.space_era = int(self.ui["space_era"]) % 5
         st.sat_mode = int(self.ui["sat_mode"]) & 3
         st.gate_shape = int(self.ui["gate_shape"]) % 12
         st.gate_rate = int(self.ui["gate_rate"]) & 3
@@ -1090,12 +1145,18 @@ def main():
     parser.add_argument("--log", default=None, help="Optional log file path")
     args = parser.parse_args()
 
-    logfile = open(args.log, "a", buffering=1) if args.log else None
+    logfile = open(args.log, "w", buffering=1) if args.log else None
 
     def say(msg):
         if logfile:
-            logfile.write(msg + "\n")
-        print(msg, flush=True)
+            try:
+                logfile.write(msg + "\n")
+            except OSError:
+                pass
+        try:
+            print(msg, flush=True)
+        except (BrokenPipeError, OSError):
+            pass
 
     so_path = os.path.join(HERE, "libstarfish_dsp.so")
     if not os.path.isfile(so_path):
@@ -1104,8 +1165,8 @@ def main():
 
     nimh = load_demo()
     lib = ctypes.CDLL(so_path)
-    if not hasattr(lib, "mp_gfx_render_left"):
-        say("ERROR: libstarfish_dsp.so is outdated (missing native C99 renderer). Re-upload & rebuild via GitHub Actions.")
+    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 3:
+        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v3). Re-upload & rebuild via GitHub Actions.")
         sys.exit(1)
 
     lib.mp_set_gain.argtypes = (ctypes.c_float,)
@@ -1141,19 +1202,21 @@ def main():
     hid = fb_l = fb_r = None
     try:
         hid = nimh.HidInterface()
+        unblank_fb("/dev/fb0")
         fb_l = nimh.Framebuffer("left")
-        say(f"fb_l: name={getattr(fb_l,'name','?')} w={getattr(fb_l,'width','?')} h={getattr(fb_l,'height','?')} stride={getattr(fb_l,'fb_stride','?')} x={getattr(fb_l,'fb_x','?')} mm={len(fb_l.mm)}")
-        try:
-            fb_r = nimh.Framebuffer("right")
-            say(f"fb_r: name={getattr(fb_r,'name','?')} w={getattr(fb_r,'width','?')} h={getattr(fb_r,'height','?')} stride={getattr(fb_r,'fb_stride','?')} x={getattr(fb_r,'fb_x','?')} mm={len(fb_r.mm)}")
-        except Exception as e:
-            say(f"NI right display failed ({e}); trying raw /dev/fb1 fallback...")
-            if os.path.exists("/dev/fb1"):
-                try:
-                    fb_r = RawLinuxFB("/dev/fb1", "raw_right")
-                    say(f"fb_r fallback /dev/fb1: w={fb_r.width} h={fb_r.height} stride={fb_r.fb_stride} mm={len(fb_r.mm)}")
-                except Exception as e2:
-                    say(f"Raw /dev/fb1 fallback failed: {e2}")
+        say(f"fb_l: name={getattr(fb_l,'name','?')} w={getattr(fb_l,'width','?')} h={getattr(fb_l,'height','?')} stride={getattr(fb_l,'fb_stride','?')} x={getattr(fb_l,'fb_x','?')} mm={fb_len(fb_l)}")
+        if os.path.exists("/dev/fb1"):
+            try:
+                fb_r = RawLinuxFB("/dev/fb1", "fb1_direct")
+                say(f"fb_r: name={fb_r.name} path=/dev/fb1 w={fb_r.width} h={fb_r.height} stride={fb_r.fb_stride} buf={fb_len(fb_r)}")
+            except Exception as e:
+                say(f"Direct /dev/fb1 open failed ({e}); trying NI Framebuffer('right')...")
+        if fb_r is None:
+            try:
+                fb_r = nimh.Framebuffer("right")
+                say(f"fb_r: name={getattr(fb_r,'name','?')} w={getattr(fb_r,'width','?')} h={getattr(fb_r,'height','?')} stride={getattr(fb_r,'fb_stride','?')} x={getattr(fb_r,'fb_x','?')} mm={fb_len(fb_r)}")
+            except Exception as e2:
+                say(f"NI right display failed: {e2}")
 
         say(f"button_map={ {nimh.BUTTONS.get(b,'?'): pg for b, pg in app.button_map.items()} } FILE_bits={app.file_bits}")
         hid.write_report(nimh.REPORT_COMMAND, nimh.STANDALONE_MODE)
@@ -1192,12 +1255,12 @@ def main():
         scope_buf = (ctypes.c_float * 128)()
         stats_buf = (ctypes.c_uint32 * 5)()
         lp = fb_ptr(fb_l)
-        ls, lx, ly, lm = int(getattr(fb_l, "fb_stride", W * 4)), int(getattr(fb_l, "fb_x", 0)), int(getattr(fb_l, "fb_y", 0)), len(fb_l.mm)
+        ls, lx, ly, lm = int(getattr(fb_l, "fb_stride", W * 4)), int(getattr(fb_l, "fb_x", 0)), int(getattr(fb_l, "fb_y", 0)), fb_len(fb_l)
         rp = fb_ptr(fb_r) if fb_r else None
         rs = int(getattr(fb_r, "fb_stride", W * 4)) if fb_r else 0
         rx = int(getattr(fb_r, "fb_x", 0)) if fb_r else 0
         ry = int(getattr(fb_r, "fb_y", 0)) if fb_r else 0
-        rm = len(fb_r.mm) if fb_r else 0
+        rm = fb_len(fb_r) if fb_r else 0
 
         app.boot_start = time.monotonic()
         app.boot_until = app.boot_start + BOOT_SPLASH_SECS
