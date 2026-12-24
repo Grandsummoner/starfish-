@@ -55,7 +55,7 @@ restore_maschine() {
     ni-mh1071-display off || true
   else
     rebind_vtcon
-    systemctl start ni-mh1071-console ni-maschine-plus-demo 2>/dev/null || true
+    systemctl start ni-mh1071-console getty@tty1 ni-maschine-plus-demo 2>/dev/null || true
   fi
 }
 
@@ -64,7 +64,7 @@ trap restore_maschine EXIT INT TERM
 if [ "$MODE" = "release" ]; then
   ni-mh1071-display on dual
 else
-  systemctl stop ni-maschine-plus-demo ni-mh1071-console 2>/dev/null || true
+  systemctl stop ni-maschine-plus-demo ni-mh1071-console getty@tty1 2>/dev/null || true
   sleep 0.25
 fi
 unbind_vtcon
