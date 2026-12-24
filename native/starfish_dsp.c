@@ -76,14 +76,27 @@ enum {
     P_DRUM_LVL    = 29, /* 0..100 */
     P_DRUM_KIT    = 30, /* 0..11 */
     P_BPM         = 31, /* 60..200 */
-    P_COUNT       = 32
+    P_VOICE_MODE  = 32, /* 0=POLY 1=MONO 2=LEGATO */
+    P_GLIDE       = 33, /* 0..85 */
+    P_AT_DEST     = 34, /* 0=CUTOFF 1=VIBRATO 2=RESO 3=DRIVE 4=AMP 5=OFF */
+    P_POLY_MAX    = 35, /* 1..8 */
+    P_PROG_LVL    = 36, /* 0..100 */
+    P_ARP_LVL     = 37, /* 0..100 */
+    P_OSC_BAL     = 38, /* 0..100 (0=OSC1, 100=OSC2) */
+    P_OSC2_SEMI   = 39, /* -24..24 */
+    P_SPREAD      = 40, /* 0..100 */
+    P_COUNT       = 41
 };
 
 typedef struct {
     int active;
+    int held;
     int midi;
+    int track;       /* 0=SYNTH 1=ARP 2=PROG */
+    float cur_midi;  /* smoothed pitch for glide */
     float vel;
     float phase[5];
+    float phase2[5];
     float sync_phase;
     float sub_phase;
     float env;
@@ -134,6 +147,12 @@ static volatile int g_playing = 0;
 static volatile int g_cur_step = 0;
 static float g_step_accum = 0.0f;
 static float g_lfo_phase = 0.0f;
+static float g_vib_phase = 0.0f;
+static float g_aftertouch = 0.0f;
+static float g_at_smooth = 0.0f;
+static float g_last_midi = 60.0f;
+static int g_mono_stack[16];
+static int g_mono_top = 0;
 static uint32_t g_rng = 0x51A7F15Bu;
 
 static float g_delay_l[DELAY_MAX_SAMPLES];
@@ -236,6 +255,15 @@ static void init_default_params(void) {
     g_params[P_DRUM_LVL]   = 78.0f;
     g_params[P_DRUM_KIT]   = 0.0f;
     g_params[P_BPM]        = 120.0f;
+    g_params[P_VOICE_MODE] = 0.0f;
+    g_params[P_GLIDE]      = 0.0f;
+    g_params[P_AT_DEST]    = 0.0f;
+    g_params[P_POLY_MAX]   = 8.0f;
+    g_params[P_PROG_LVL]   = 72.0f;
+    g_params[P_ARP_LVL]    = 80.0f;
+    g_params[P_OSC_BAL]    = 35.0f;
+    g_params[P_OSC2_SEMI]  = 0.0f;
+    g_params[P_SPREAD]     = 45.0f;
 
     memset(g_drum_steps, 0, sizeof(g_drum_steps));
     memset(g_drum_mute, 0, sizeof(g_drum_mute));
@@ -306,7 +334,15 @@ static void render_block(float *out_lr, int frames) {
     float rev_mix = clampf(g_params[P_REVERB] / 100.0f, 0.0f, 0.85f);
     float drive = 1.0f + (g_params[P_DRIVE] / 100.0f) * 3.8f;
     float synth_lvl = clampf(g_params[P_SYNTH_LVL] / 100.0f, 0.0f, 1.0f);
-    float drum_lvl = clampf(g_params[P_DRUM_LVL] / 100.0f, 0.0f, 1.0f);
+    float prog_lvl  = clampf(g_params[P_PROG_LVL] / 100.0f, 0.0f, 1.0f);
+    float arp_lvl   = clampf(g_params[P_ARP_LVL] / 100.0f, 0.0f, 1.0f);
+    float drum_lvl  = clampf(g_params[P_DRUM_LVL] / 100.0f, 0.0f, 1.0f);
+    int at_dest     = ((int)g_params[P_AT_DEST]) % 6;
+    float glide_val = clampf(g_params[P_GLIDE] / 85.0f, 0.0f, 1.0f);
+    float glide_k   = (glide_val <= 0.01f) ? 1.0f : (1.0f - expf(-1.0f / ((0.004f + glide_val * glide_val * 0.42f) * SAMPLE_RATE)));
+    float osc_bal   = clampf(g_params[P_OSC_BAL] / 100.0f, 0.0f, 1.0f);
+    float osc2_ratio = powf(2.0f, clampf(g_params[P_OSC2_SEMI], -24.0f, 24.0f) / 12.0f);
+    float uni_spread = clampf(g_params[P_SPREAD] / 100.0f, 0.0f, 1.0f) * 0.46f;
     float bpm = clampf(g_params[P_BPM], 60.0f, 200.0f);
     float samples_per_step = (SAMPLE_RATE * 60.0f) / (bpm * 4.0f);
 
@@ -325,10 +361,22 @@ static void render_block(float *out_lr, int frames) {
             }
         }
 
-        /* LFO */
+        /* LFO + Aftertouch Vibrato */
         g_lfo_phase += lfo_hz / SAMPLE_RATE;
         if (g_lfo_phase >= 1.0f) g_lfo_phase -= 1.0f;
         float lfo = sinf(g_lfo_phase * 2.0f * (float)M_PI);
+
+        g_vib_phase += 5.4f / SAMPLE_RATE;
+        if (g_vib_phase >= 1.0f) g_vib_phase -= 1.0f;
+        float vib = sinf(g_vib_phase * 2.0f * (float)M_PI);
+
+        g_at_smooth += (g_aftertouch - g_at_smooth) * 0.008f;
+        float at_v = g_at_smooth;
+        float at_cut_oct = (at_dest == 0) ? at_v * 2.8f : 0.0f;
+        float at_vib_st  = (at_dest == 1) ? vib * at_v * 0.75f : 0.0f;
+        float at_res_add = (at_dest == 2) ? at_v * 48.0f : 0.0f;
+        float at_drv_add = (at_dest == 3) ? at_v * 3.5f : 0.0f;
+        float at_amp_mul = (at_dest == 4) ? (0.45f + at_v * 0.9f) : 1.0f;
 
         float sl = 0.0f, sr = 0.0f;
 
@@ -361,13 +409,18 @@ static void render_block(float *out_lr, int frames) {
                 if (v->fenv < 0.0f) v->fenv = 0.0f;
             }
 
-            float base_hz = midi_to_hz((float)v->midi);
+            /* Exponential glide toward target MIDI pitch */
+            if (glide_k >= 0.999f) v->cur_midi = (float)v->midi;
+            else v->cur_midi += ((float)v->midi - v->cur_midi) * glide_k;
+
+            float base_hz = midi_to_hz(v->cur_midi + at_vib_st);
             float osc_sum_l = 0.0f, osc_sum_r = 0.0f;
 
             for (int u = 0; u < uni; u++) {
                 float off = (uni == 1) ? 0.0f : ((float)u / (float)(uni - 1) - 0.5f) * 2.0f;
                 float cents = off * det * 26.0f;
-                float u_hz = base_hz * powf(2.0f, cents / 1200.0f);
+                float det_mul = powf(2.0f, cents / 1200.0f);
+                float u_hz = base_hz * det_mul;
                 v->phase[u] += u_hz / SAMPLE_RATE;
                 if (v->phase[u] >= 1.0f) v->phase[u] -= 1.0f;
                 float p = v->phase[u];
@@ -408,7 +461,14 @@ static void render_block(float *out_lr, int frames) {
                         break;
                     }
                 }
-                float pan = 0.5f + off * 0.38f;
+                /* Mix in OSC 2 pitch-shifted saw/tri blend when osc_bal > 0 */
+                if (osc_bal > 0.01f) {
+                    v->phase2[u] += (base_hz * osc2_ratio * det_mul) / SAMPLE_RATE;
+                    if (v->phase2[u] >= 1.0f) v->phase2[u] -= 1.0f;
+                    float s2 = v->phase2[u] * 2.0f - 1.0f;
+                    s = s * (1.0f - osc_bal * 0.65f) + s2 * (osc_bal * 0.72f);
+                }
+                float pan = 0.5f + off * uni_spread;
                 osc_sum_l += s * (1.0f - pan);
                 osc_sum_r += s * pan;
             }
@@ -420,29 +480,30 @@ static void render_block(float *out_lr, int frames) {
             if (v->sub_phase >= 1.0f) v->sub_phase -= 1.0f;
             float sub = (v->sub_phase < 0.5f ? 0.7f : -0.7f) * sub_lvl * 0.55f;
             float noi = frand() * noi_lvl * 0.25f;
-            mono = (mono + sub + noi) * drive;
+            mono = (mono + sub + noi) * (drive + at_drv_add);
 
-            /* Dual Filter with envelope & LFO modulation */
-            float mod_oct = f_env_amt * v->fenv * 3.2f + lfo * lfo_dep * 0.9f;
+            /* Dual Filter with envelope, LFO & Aftertouch modulation */
+            float mod_oct = f_env_amt * v->fenv * 3.2f + lfo * lfo_dep * 0.9f + at_cut_oct;
             float c1 = clampf(f1_cut * powf(2.0f, mod_oct), 40.0f, 13000.0f);
             float c2 = clampf(f2_cut * powf(2.0f, mod_oct * 0.65f), 40.0f, 13000.0f);
-            float o1 = svf_step(mono, c1, f1_res, f1_type, &v->f1_lp, &v->f1_bp);
+            float o1 = svf_step(mono, c1, clampf(f1_res + at_res_add, 0.0f, 96.0f), f1_type, &v->f1_lp, &v->f1_bp);
             float o2;
             if (f_route == 1) {
                 /* Serial */
-                o2 = svf_step(o1, c2, f2_res, f2_type, &v->f2_lp, &v->f2_bp);
+                o2 = svf_step(o1, c2, clampf(f2_res + at_res_add * 0.6f, 0.0f, 96.0f), f2_type, &v->f2_lp, &v->f2_bp);
                 mono = o2;
             } else if (f_route == 2) {
                 /* Dual split */
-                o2 = svf_step(mono, c2, f2_res, f2_type, &v->f2_lp, &v->f2_bp);
+                o2 = svf_step(mono, c2, clampf(f2_res + at_res_add * 0.6f, 0.0f, 96.0f), f2_type, &v->f2_lp, &v->f2_bp);
                 mono = 0.5f * (o1 + o2);
             } else {
                 /* Parallel */
-                o2 = svf_step(mono, c2, f2_res, f2_type, &v->f2_lp, &v->f2_bp);
+                o2 = svf_step(mono, c2, clampf(f2_res + at_res_add * 0.6f, 0.0f, 96.0f), f2_type, &v->f2_lp, &v->f2_bp);
                 mono = 0.55f * o1 + 0.45f * o2;
             }
 
-            float amp = v->env * v->vel * 0.26f * synth_lvl;
+            float trk_lvl = (v->track == 1) ? arp_lvl : ((v->track == 2) ? (prog_lvl * 0.62f) : synth_lvl);
+            float amp = v->env * v->vel * 0.26f * trk_lvl * ((v->track == 0) ? at_amp_mul : 1.0f);
             float spread = (vi & 1) ? 0.14f : -0.14f;
             sl += mono * amp * (1.0f - spread);
             sr += mono * amp * (1.0f + spread);
@@ -671,32 +732,101 @@ float mp_get_param(int idx) {
     return g_params[idx];
 }
 
-void mp_note(int midi, int vel) {
+void mp_aftertouch(int pressure) {
     pthread_mutex_lock(&g_lock);
+    g_aftertouch = clampf((float)pressure / 127.0f, 0.0f, 1.0f);
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void note_track_locked(int midi, int vel, int track) {
+    int vmode = (track == 0) ? (((int)g_params[P_VOICE_MODE]) % 3) : 0;
+    int max_poly = (int)clampf(g_params[P_POLY_MAX], 1.0f, (float)MAX_VOICES);
+
     if (vel > 0) {
+        if (track == 0 && (vmode == 1 || vmode == 2)) {
+            /* MONO / LEGATO on Synth track with note stack */
+            if (g_mono_top < 16) g_mono_stack[g_mono_top++] = midi;
+            Voice *v = &g_voices[0];
+            int already = (v->active && v->track == 0 && v->held && v->env_stage != 4);
+            if (!v->active || v->track != 0) {
+                memset(v, 0, sizeof(*v));
+                v->cur_midi = (g_params[P_GLIDE] > 0.5f) ? g_last_midi : (float)midi;
+            }
+            v->active = 1;
+            v->held = 1;
+            v->track = 0;
+            v->midi = midi;
+            v->vel = clampf((float)vel / 127.0f, 0.05f, 1.0f);
+            if (vmode == 1 || !already) {
+                v->env_stage = 1;
+                v->fenv_stage = 1;
+            }
+            v->age = g_voice_age++;
+            g_last_midi = (float)midi;
+            return;
+        }
         int slot = -1;
         uint32_t oldest = 0xFFFFFFFFu;
+        int limit = (track == 0) ? max_poly : MAX_VOICES;
+        if (limit < 1) limit = 1;
+        if (limit > MAX_VOICES) limit = MAX_VOICES;
         for (int i = 0; i < MAX_VOICES; i++) {
             if (!g_voices[i].active) { slot = i; break; }
-            if (g_voices[i].age < oldest) { oldest = g_voices[i].age; slot = i; }
+            if (i < limit || track != 0) {
+                if (g_voices[i].age < oldest) { oldest = g_voices[i].age; slot = i; }
+            }
         }
+        if (slot < 0) slot = 0;
         Voice *v = &g_voices[slot];
         memset(v, 0, sizeof(*v));
         v->active = 1;
+        v->held = 1;
+        v->track = track;
         v->midi = midi;
+        v->cur_midi = (g_params[P_GLIDE] > 0.5f && track == 0) ? g_last_midi : (float)midi;
         v->vel = clampf((float)vel / 127.0f, 0.05f, 1.0f);
         v->env_stage = 1;
         v->fenv_stage = 1;
         v->age = g_voice_age++;
+        if (track == 0) g_last_midi = (float)midi;
     } else {
+        if (track == 0 && (vmode == 1 || vmode == 2)) {
+            /* Remove released note from mono stack */
+            int w = 0;
+            for (int r = 0; r < g_mono_top; r++) {
+                if (g_mono_stack[r] != midi) g_mono_stack[w++] = g_mono_stack[r];
+            }
+            g_mono_top = w;
+            Voice *v = &g_voices[0];
+            if (g_mono_top > 0 && v->active && v->track == 0) {
+                v->midi = g_mono_stack[g_mono_top - 1];
+                if (vmode == 1) { v->env_stage = 1; v->fenv_stage = 1; }
+            } else if (v->active && v->track == 0 && v->env_stage != 4) {
+                v->held = 0;
+                v->env_stage = 4;
+                v->fenv_stage = 4;
+            }
+            return;
+        }
         for (int i = 0; i < MAX_VOICES; i++) {
-            if (g_voices[i].active && g_voices[i].midi == midi && g_voices[i].env_stage != 4) {
+            if (g_voices[i].active && g_voices[i].track == track && g_voices[i].midi == midi && g_voices[i].env_stage != 4) {
+                g_voices[i].held = 0;
                 g_voices[i].env_stage = 4;
                 g_voices[i].fenv_stage = 4;
             }
         }
     }
+}
+
+void mp_note_track(int midi, int vel, int track) {
+    if (track < 0 || track > 2) track = 0;
+    pthread_mutex_lock(&g_lock);
+    note_track_locked(midi, vel, track);
     pthread_mutex_unlock(&g_lock);
+}
+
+void mp_note(int midi, int vel) {
+    mp_note_track(midi, vel, 0);
 }
 
 void mp_set_playing(int playing) {
