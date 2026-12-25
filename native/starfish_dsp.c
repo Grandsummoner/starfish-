@@ -1,11 +1,11 @@
 /*
- * starfish_dsp.c — Real-time polyphonic synth + 8-track drum engine for Maschine+
- * Target: x86_64 Linux (Intel Atom E3940 / NativeOS), ALSA 48 kHz stereo -> plug 4ch/32-bit
+ * starfish_dsp.c — Real-time 8-voice 12-engine polysynth + 8-track drum & full FX DSP for Maschine+
+ * Target: x86_64 Linux (Intel Atom E3940 / NativeOS), ALSA 48 kHz stereo
  *
  * Build on Maschine+ or Ubuntu x86_64:
- *   gcc -O3 -Wall -fPIC -shared -o libstarfish_dsp.so starfish_dsp.c -lasound -lpthread -lm
+ *   gcc -O3 -Wall -fPIC -shared -o libstarfish_dsp.so starfish_dsp.c starfish_gfx.c -lasound -lpthread -lm
  * Optional syntax check without ALSA headers:
- *   gcc -O2 -Wall -DNO_ALSA -fPIC -shared -o /tmp/libstarfish_dsp_test.so starfish_dsp.c -lpthread -lm
+ *   gcc -O3 -Wall -Wextra -Werror -DNO_ALSA -fPIC -shared -o /tmp/libstarfish_test.so starfish_dsp.c starfish_gfx.c -lpthread -lm
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -25,29 +25,41 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define SAMPLE_RATE 48000.0f
-#define BLOCK_FRAMES 128
-#define MAX_VOICES 8
-#define DRUM_VOICES 8
-#define DRUM_STEPS 16
+#define SAMPLE_RATE       48000.0f
+#define BLOCK_FRAMES      128
+#define MAX_VOICES        8
+#define NUM_ENGINES       12
+#define NUM_LFOS          4
+#define NUM_LFO_TARGETS   24
+#define NUM_LFO_SHAPES    6
+#define DRUM_VOICES       8
+#define DRUM_STEPS        16
 #define DELAY_MAX_SAMPLES 48000  /* 1.0 s max stereo delay */
+#define KS_MAX_LEN        640    /* lowest pluck ~75 Hz+ */
+#define SHIM_BUF_LEN      8192
 
-/* Engine IDs matching STARFISH_ENGINES = [HYPERSAW, SAW, PWM, TRIANGLE, SYNC, WAVETABL] */
+/* Engine IDs: 0..5 match original Starfish presets; 6..11 add new synthesis engines */
 enum {
     ENG_HYPERSAW = 0,
     ENG_SAW      = 1,
     ENG_PWM      = 2,
     ENG_TRIANGLE = 3,
     ENG_SYNC     = 4,
-    ENG_WAVETABL = 5
+    ENG_WAVETABL = 5,
+    ENG_FM2OP    = 6,
+    ENG_WAVEFOLD = 7,
+    ENG_SUPERSQR = 8,
+    ENG_FORMANT  = 9,
+    ENG_CHORD    = 10,
+    ENG_PLUCK    = 11
 };
 
-/* Parameter indices for mp_set_param() */
+/* Parameter indices for mp_set_param() (0..40 unchanged for backward compatibility) */
 enum {
-    P_OSC_WAVE    = 0,  /* 0..5 */
-    P_UNISON      = 1,  /* 1..7 */
+    P_OSC_WAVE    = 0,  /* 0..11 */
+    P_UNISON      = 1,  /* 1..5 */
     P_DETUNE      = 2,  /* 0..100 */
-    P_PW          = 3,  /* 5..95 */
+    P_PW          = 3,  /* 0..100 (contextual engine param: PW / WT / FM IDX / FOLD / VOWEL / CHORD / DAMP) */
     P_SUB_LVL     = 4,  /* 0..100 */
     P_NOISE_LVL   = 5,  /* 0..100 */
     P_F1_CUTOFF   = 6,  /* Hz 40..12500 */
@@ -56,7 +68,7 @@ enum {
     P_F2_CUTOFF   = 9,  /* Hz 40..12500 */
     P_F2_RES      = 10, /* 0..100 */
     P_F2_TYPE     = 11, /* 0=LP 1=BP 2=HP 3=NOTCH */
-    P_F_ROUTE     = 12, /* 0=PAR 1=SER 2=DUAL */
+    P_F_ROUTE     = 12, /* 0=SER 1=PAR 2=SPLIT */
     P_F_ENV_AMT   = 13, /* -100..100 */
     P_ATK         = 14, /* 0..100 */
     P_DEC         = 15, /* 0..100 */
@@ -66,10 +78,10 @@ enum {
     P_F_DEC       = 19, /* 0..100 */
     P_F_SUS       = 20, /* 0..100 */
     P_F_REL       = 21, /* 0..100 */
-    P_LFO_RATE    = 22, /* 0..100 */
+    P_LFO_RATE    = 22, /* 0..100 mapped from 0.1..20 Hz */
     P_LFO_DEPTH   = 23, /* 0..100 */
     P_DELAY_MIX   = 24, /* 0..100 */
-    P_DELAY_TIME  = 25, /* 0..100 */
+    P_DELAY_TIME  = 25, /* 5..100 */
     P_REVERB      = 26, /* 0..100 */
     P_DRIVE       = 27, /* 0..100 */
     P_SYNTH_LVL   = 28, /* 0..100 */
@@ -82,10 +94,56 @@ enum {
     P_POLY_MAX    = 35, /* 1..8 */
     P_PROG_LVL    = 36, /* 0..100 */
     P_ARP_LVL     = 37, /* 0..100 */
-    P_OSC_BAL     = 38, /* 0..100 (0=OSC1, 100=OSC2) */
+    P_OSC_BAL     = 38, /* 0..100 */
     P_OSC2_SEMI   = 39, /* -24..24 */
     P_SPREAD      = 40, /* 0..100 */
-    P_COUNT       = 41
+    /* v9 FX & Master Stage */
+    P_SHIMMER     = 41, /* 0..100 */
+    P_CLOUD       = 42, /* 0..100 */
+    P_FEEDBACK    = 43, /* 0..95 */
+    P_SPACE_ERA   = 44, /* 0=PLATE 1=HALL 2=COSMOS 3=ARENA 4=FREEZE */
+    P_SAT_MODE    = 45, /* 0=SOFT 1=TUBE 2=HARD 3=OFF */
+    P_GATE_SHAPE  = 46, /* 0..11 */
+    P_GATE_DEPTH  = 47, /* 0..100 */
+    P_GATE_SMOOTH = 48, /* 0..90 */
+    P_GATE_RATE   = 49, /* 0=1/8 1=1/16 2=1/16T 3=1/32 */
+    P_TILT        = 50, /* -7..7 */
+    P_WIDTH       = 51, /* 0..200 */
+    P_PUNCH       = 52, /* 0..100 */
+    /* v9 Synth & Filter Extensions */
+    P_SUB_WAVE    = 53, /* 0=SQR 1=SIN 2=TRI */
+    P_RING_MOD    = 54, /* 0..100 */
+    P_OSC_SYNC    = 55, /* 0/1 */
+    P_FM_AMT      = 56, /* 0..100 */
+    P_UNI_PAN     = 57, /* 0..100 */
+    P_F_BALANCE   = 58, /* 0..100 */
+    P_F_KEYFOLLOW = 59, /* 0..100 */
+    P_F2_ENV      = 60, /* -100..100 */
+    P_VEL_SENS    = 61, /* 0..100 */
+    /* v9 4-LFO Matrix & Swarm */
+    P_LFO1_WAVE   = 62, /* 0..5 */
+    P_LFO1_TARGET = 63, /* 0..23 */
+    P_LFO2_RATE   = 64, /* 0.1..20 Hz */
+    P_LFO2_DEPTH  = 65, /* 0..100 */
+    P_LFO2_WAVE   = 66, /* 0..5 */
+    P_LFO2_TARGET = 67, /* 0..23 */
+    P_LFO3_RATE   = 68, /* 0.1..20 Hz */
+    P_LFO3_DEPTH  = 69, /* 0..100 */
+    P_LFO3_WAVE   = 70, /* 0..5 */
+    P_LFO3_TARGET = 71, /* 0..23 */
+    P_LFO4_RATE   = 72, /* 0.1..20 Hz */
+    P_LFO4_DEPTH  = 73, /* 0..100 */
+    P_LFO4_WAVE   = 74, /* 0..5 */
+    P_LFO4_TARGET = 75, /* 0..23 */
+    P_SWARM_DEPTH = 76, /* 0..100 */
+    P_SWARM_RATE  = 77, /* 1..80 */
+    /* v9 Groove, Sidechain & Drum Bus */
+    P_SWING       = 78, /* 50..75 */
+    P_DUCK_AMT    = 79, /* 0..100 */
+    P_DUCK_SRC    = 80, /* 0=BD 1=SD 2=CH 3=ALL */
+    P_DUCK_REL    = 81, /* 60..480 ms */
+    P_DRM_BUS     = 82, /* 0=CLEAN 1=WARM CON 2=PUNCH 3=CRUSH */
+    P_COUNT       = 83
 };
 
 typedef struct {
@@ -93,18 +151,27 @@ typedef struct {
     int held;
     int midi;
     int track;       /* 0=SYNTH 1=ARP 2=PROG */
-    float cur_midi;  /* smoothed pitch for glide */
+    float cur_midi;
     float vel;
     float phase[5];
     float phase2[5];
-    float sync_phase;
+    float chord_ph[4];
     float sub_phase;
+    float mod_phase;
+    float form_p1, form_p2;
+    float drift_seed;
     float env;
     int env_stage;   /* 0=idle 1=A 2=D 3=S 4=R */
     float fenv;
     int fenv_stage;
-    float f1_lp, f1_bp;
-    float f2_lp, f2_bp;
+    /* Stereo dual SVF states */
+    float f1_lp_l, f1_bp_l, f1_lp_r, f1_bp_r;
+    float f2_lp_l, f2_bp_l, f2_lp_r, f2_bp_r;
+    /* Karplus-Strong physical string buffer (PLUCK engine) */
+    float ks_buf[KS_MAX_LEN];
+    int ks_pos;
+    int ks_len;
+    float ks_prev;
     uint32_t age;
 } Voice;
 
@@ -112,21 +179,52 @@ typedef struct {
     int active;
     int voice_idx;
     float phase;
+    float phase2;
     float env;
     float pitch_env;
+    float click_env;
     float tone;
     float decay;
     float level;
+    float bp_s1, bp_s2;
 } DrumHit;
 
-/* Authentic Starfish boot chime notes (MIDI) matching J_NOTES[6][5] */
+/* Trance gate 16-step patterns matching Python GATE_SHAPES[12] */
+static const float GATE_PATS[12][16] = {
+    {1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1}, /* 0 OFF */
+    {0,0.35f,0.85f,1, 0,0.35f,0.85f,1, 0,0.35f,0.85f,1, 0,0.35f,0.85f,1}, /* 1 1/16 PMP */
+    {1,0,1,1, 0,1,1,0, 1,0,1,1, 0,1,0,1}, /* 2 TRANCE 1 */
+    {1,1,0,1, 0,1,0,1, 1,0,1,1, 0,1,1,0}, /* 3 TRANCE 2 */
+    {0.05f,0.4f,0.85f,1, 0.05f,0.4f,0.85f,1, 0.05f,0.4f,0.85f,1, 0.05f,0.4f,0.85f,1}, /* 4 SIDECHN */
+    {1,0,0,0, 1,0,1,0, 1,0,0,0, 1,1,0,1}, /* 5 STUTTER */
+    {1,0,1,0, 1,1,0,1, 1,0,1,0, 1,1,0,0}, /* 6 EURO */
+    {1,0,0,1, 0,0,1,0, 0,1,0,0, 1,0,1,0}, /* 7 TRIPLET */
+    {0,0,1,1, 0,0,1,1, 0,0,1,1, 0,0,1,1}, /* 8 OFFBEAT */
+    {1,0,1,0, 1,0,0,1, 1,0,1,0, 1,0,0,1}, /* 9 GALLOP */
+    {0,1,0,1, 1,0,1,0, 0,1,1,0, 1,0,1,1}, /* 10 SYNCOP */
+    {1,1,1,0, 1,0,1,1, 1,1,0,1, 1,0,0,0}  /* 11 HLD CHOP */
+};
+
+/* Chord interval tables (semitones above root) for ENG_CHORD */
+static const int8_t CHORD_TBL[8][4] = {
+    {0, 12, 24, 36}, /* 0 OCTAVE */
+    {0, 7, 12, 19},  /* 1 FIFTH */
+    {0, 3, 7, 12},   /* 2 MINOR */
+    {0, 4, 7, 12},   /* 3 MAJOR */
+    {0, 3, 7, 10},   /* 4 MIN 7 */
+    {0, 4, 7, 11},   /* 5 MAJ 7 */
+    {0, 2, 7, 12},   /* 6 SUS2 */
+    {0, 5, 7, 12}    /* 7 SUS4 */
+};
+
+/* Authentic Starfish boot chime notes (MIDI) */
 static const uint8_t BOOT_JINGLES[6][5] = {
-    {60, 64, 67, 71, 74}, /* CORAL MAJ9 */
-    {57, 60, 64, 67, 71}, /* TIDE MIN9 */
-    {62, 66, 69, 73, 76}, /* REEF LYDIAN */
-    {55, 62, 67, 71, 74}, /* KELP FIFTH */
-    {65, 69, 72, 76, 79}, /* PEARL ARP */
-    {60, 67, 72, 74, 79}  /* DRIFT SHELL */
+    {60, 64, 67, 71, 74},
+    {57, 60, 64, 67, 71},
+    {62, 66, 69, 73, 76},
+    {55, 62, 67, 71, 74},
+    {65, 69, 72, 76, 79},
+    {60, 67, 72, 74, 79}
 };
 
 static pthread_t g_audio_thread;
@@ -141,13 +239,22 @@ static uint32_t g_voice_age = 1;
 
 static uint8_t g_drum_steps[DRUM_VOICES][DRUM_STEPS];
 static uint8_t g_drum_mute[DRUM_VOICES];
-static float g_drum_vol[DRUM_VOICES];
+static float g_drum_tune[DRUM_VOICES];   /* semitones -12..12 */
+static float g_drum_decay[DRUM_VOICES];  /* pct 25..200 */
+static float g_drum_tone[DRUM_VOICES];   /* pct 0..100 */
+static float g_drum_vol[DRUM_VOICES];    /* linear 0..1 */
 static DrumHit g_drum_hits[DRUM_VOICES];
+
 static volatile int g_playing = 0;
 static volatile int g_cur_step = 0;
 static float g_step_accum = 0.0f;
-static float g_lfo_phase = 0.0f;
+static float g_lfo_phase[NUM_LFOS];
+static float g_lfo_sh[NUM_LFOS];
 static float g_vib_phase = 0.0f;
+static float g_swarm_phase = 0.0f;
+static float g_gate_phase = 0.0f;
+static float g_gate_env = 1.0f;
+static float g_duck_env = 0.0f;
 static float g_aftertouch = 0.0f;
 static float g_at_smooth = 0.0f;
 static float g_last_midi = 60.0f;
@@ -155,12 +262,32 @@ static int g_mono_stack[16];
 static int g_mono_top = 0;
 static uint32_t g_rng = 0x51A7F15Bu;
 
+/* Stereo ping-pong delay + LP tone damper */
 static float g_delay_l[DELAY_MAX_SAMPLES];
 static float g_delay_r[DELAY_MAX_SAMPLES];
 static int g_delay_pos = 0;
-static float g_rev_l[4800];
-static float g_rev_r[5300];
-static int g_rev_pos_l = 0, g_rev_pos_r = 0;
+static float g_dly_lp_l = 0.0f, g_dly_lp_r = 0.0f;
+
+/* Stereo 4-comb + 2-allpass reverb tank + shimmer octave buffer */
+#define COMB1_LEN 1559
+#define COMB2_LEN 1619
+#define COMB3_LEN 1493
+#define COMB4_LEN 1667
+#define AP1_LEN   557
+#define AP2_LEN   443
+static float g_c1_l[COMB1_LEN], g_c2_l[COMB2_LEN], g_c3_r[COMB3_LEN], g_c4_r[COMB4_LEN];
+static int g_c1_p = 0, g_c2_p = 0, g_c3_p = 0, g_c4_p = 0;
+static float g_c1_lp = 0.0f, g_c2_lp = 0.0f, g_c3_lp = 0.0f, g_c4_lp = 0.0f;
+static float g_ap1_l[AP1_LEN], g_ap2_r[AP2_LEN];
+static int g_ap1_p = 0, g_ap2_p = 0;
+static float g_shim_buf[SHIM_BUF_LEN];
+static int g_shim_w = 0;
+static float g_shim_r1 = 0.0f, g_shim_r2 = SHIM_BUF_LEN * 0.5f;
+
+/* Master Tilt EQ & Drum Crush state */
+static float g_tilt_lp_l = 0.0f, g_tilt_lp_r = 0.0f;
+static float g_crush_hold = 0.0f;
+static int g_crush_cnt = 0;
 
 /* Boot chime state */
 static int g_chime_idx = 0;
@@ -187,18 +314,70 @@ static inline float frand(void) {
     return ((float)((g_rng >> 8) & 0xFFFFFF) / 8388608.0f) - 1.0f;
 }
 
-static inline float midi_to_hz(float m) {
-    return 440.0f * powf(2.0f, (m - 69.0f) / 12.0f);
-}
-
 static inline float clampf(float x, float lo, float hi) {
     return x < lo ? lo : (x > hi ? hi : x);
 }
 
+static inline float midi_to_hz(float m) {
+    return 440.0f * powf(2.0f, (m - 69.0f) / 12.0f);
+}
+
 static inline float soft_clip(float x) {
-    if (x > 1.5f) return 0.96f;
-    if (x < -1.5f) return -0.96f;
+    if (x > 1.8f) return 0.96f;
+    if (x < -1.8f) return -0.96f;
     return tanhf(x);
+}
+
+/* PolyBLEP residual for anti-aliased saw/pulse/sync oscillators */
+static inline float poly_blep(float t, float dt) {
+    if (t < dt) {
+        t /= dt;
+        return t + t - t * t - 1.0f;
+    } else if (t > 1.0f - dt) {
+        t = (t - 1.0f) / dt;
+        return t * t + t + t + 1.0f;
+    }
+    return 0.0f;
+}
+
+static inline float blep_saw(float p, float dt) {
+    float s = 2.0f * p - 1.0f;
+    return s - poly_blep(p, dt);
+}
+
+static inline float blep_sqr(float p, float pw, float dt) {
+    float s = (p < pw) ? 1.0f : -1.0f;
+    s += poly_blep(p, dt);
+    float p2 = p - pw;
+    if (p2 < 0.0f) p2 += 1.0f;
+    s -= poly_blep(p2, dt);
+    return s * 0.85f;
+}
+
+/* Distinct saturation waveshaper matching SAT_NAMES = [SOFT, TUBE, HARD, OFF] */
+static inline float apply_sat(float x, int mode, float drive) {
+    if (mode == 3 || drive <= 1.01f) return x;
+    float xd = x * drive;
+    if (mode == 0) return tanhf(xd) / (0.65f + 0.35f * fminf(drive, 3.0f) * 0.45f);
+    if (mode == 1) {
+        /* Warm asymmetric tube curve */
+        float y = (xd >= 0.0f) ? tanhf(xd * 1.18f) : tanhf(xd * 0.82f);
+        return y * 0.92f;
+    }
+    /* HARD diode crunch */
+    float c = clampf(xd * 1.35f, -0.92f, 0.92f);
+    return c * 0.95f;
+}
+
+static inline float eval_lfo(int shape, float ph, float sh_val) {
+    switch (shape % NUM_LFO_SHAPES) {
+        case 1:  return 1.0f - 4.0f * fabsf(ph - 0.5f);         /* TRI */
+        case 2:  return ph * 2.0f - 1.0f;                        /* SAW UP */
+        case 3:  return (ph < 0.5f) ? 1.0f : -1.0f;              /* SQUARE */
+        case 4:  return 1.0f - ph * 2.0f;                        /* RMP DN */
+        case 5:  return sh_val;                                  /* S&H */
+        default: return sinf(ph * 2.0f * (float)M_PI);           /* SINE */
+    }
 }
 
 static inline float env_rate(float pct, float min_sec, float max_sec) {
@@ -208,72 +387,117 @@ static inline float env_rate(float pct, float min_sec, float max_sec) {
 }
 
 static float svf_step(float in, float cutoff_hz, float res_pct, int ftype, float *lp, float *bp) {
-    float fc = clampf(cutoff_hz, 40.0f, 14000.0f);
+    float fc = clampf(cutoff_hz, 40.0f, 14500.0f);
     float f = 2.0f * sinf((float)M_PI * fc / SAMPLE_RATE);
-    f = clampf(f, 0.002f, 0.85f);
+    f = clampf(f, 0.002f, 0.86f);
     float q = 1.0f - clampf(res_pct / 100.0f, 0.0f, 0.96f) * 0.92f;
     q = clampf(q, 0.06f, 1.0f);
     float hp = in - *lp - q * *bp;
     *bp += f * hp;
     *lp += f * *bp;
-    /* Guard denormals/NaNs */
     if (!isfinite(*lp)) *lp = 0.0f;
     if (!isfinite(*bp)) *bp = 0.0f;
     switch (ftype & 3) {
-        case 1: return *bp;          /* BP */
-        case 2: return hp;           /* HP */
-        case 3: return *lp + hp;     /* NOTCH */
-        default: return *lp;         /* LP */
+        case 1:  return *bp;        /* BP */
+        case 2:  return hp;         /* HP */
+        case 3:  return *lp + hp;   /* NOTCH */
+        default: return *lp;        /* LP */
     }
 }
 
 static void init_default_params(void) {
-    g_params[P_OSC_WAVE]   = 0.0f;
-    g_params[P_UNISON]     = 3.0f;
-    g_params[P_DETUNE]     = 28.0f;
-    g_params[P_PW]         = 50.0f;
-    g_params[P_SUB_LVL]    = 28.0f;
-    g_params[P_NOISE_LVL]  = 8.0f;
-    g_params[P_F1_CUTOFF]  = 1800.0f;
-    g_params[P_F1_RES]     = 24.0f;
-    g_params[P_F1_TYPE]    = 0.0f;
-    g_params[P_F2_CUTOFF]  = 4200.0f;
-    g_params[P_F2_RES]     = 14.0f;
-    g_params[P_F2_TYPE]    = 0.0f;
-    g_params[P_F_ROUTE]    = 0.0f;
-    g_params[P_F_ENV_AMT]  = 48.0f;
-    g_params[P_ATK]        = 12.0f;
-    g_params[P_DEC]        = 35.0f;
-    g_params[P_SUS]        = 72.0f;
-    g_params[P_REL]        = 40.0f;
-    g_params[P_F_ATK]      = 10.0f;
-    g_params[P_F_DEC]      = 32.0f;
-    g_params[P_F_SUS]      = 42.0f;
-    g_params[P_F_REL]      = 38.0f;
-    g_params[P_LFO_RATE]   = 28.0f;
-    g_params[P_LFO_DEPTH]  = 18.0f;
-    g_params[P_DELAY_MIX]  = 24.0f;
-    g_params[P_DELAY_TIME] = 42.0f;
-    g_params[P_REVERB]     = 34.0f;
-    g_params[P_DRIVE]      = 12.0f;
-    g_params[P_SYNTH_LVL]  = 82.0f;
-    g_params[P_DRUM_LVL]   = 78.0f;
-    g_params[P_DRUM_KIT]   = 0.0f;
-    g_params[P_BPM]        = 120.0f;
-    g_params[P_VOICE_MODE] = 0.0f;
-    g_params[P_GLIDE]      = 0.0f;
-    g_params[P_AT_DEST]    = 0.0f;
-    g_params[P_POLY_MAX]   = 8.0f;
-    g_params[P_PROG_LVL]   = 72.0f;
-    g_params[P_ARP_LVL]    = 80.0f;
-    g_params[P_OSC_BAL]    = 35.0f;
-    g_params[P_OSC2_SEMI]  = 0.0f;
-    g_params[P_SPREAD]     = 45.0f;
+    g_params[P_OSC_WAVE]    = 0.0f;
+    g_params[P_UNISON]      = 3.0f;
+    g_params[P_DETUNE]      = 28.0f;
+    g_params[P_PW]          = 50.0f;
+    g_params[P_SUB_LVL]     = 28.0f;
+    g_params[P_NOISE_LVL]   = 8.0f;
+    g_params[P_F1_CUTOFF]   = 1800.0f;
+    g_params[P_F1_RES]      = 24.0f;
+    g_params[P_F1_TYPE]     = 0.0f;
+    g_params[P_F2_CUTOFF]   = 4200.0f;
+    g_params[P_F2_RES]      = 14.0f;
+    g_params[P_F2_TYPE]     = 0.0f;
+    g_params[P_F_ROUTE]     = 0.0f;
+    g_params[P_F_ENV_AMT]   = 48.0f;
+    g_params[P_ATK]         = 12.0f;
+    g_params[P_DEC]         = 35.0f;
+    g_params[P_SUS]         = 72.0f;
+    g_params[P_REL]         = 40.0f;
+    g_params[P_F_ATK]       = 10.0f;
+    g_params[P_F_DEC]       = 32.0f;
+    g_params[P_F_SUS]       = 42.0f;
+    g_params[P_F_REL]       = 38.0f;
+    g_params[P_LFO_RATE]    = 11.0f;
+    g_params[P_LFO_DEPTH]   = 12.0f;
+    g_params[P_DELAY_MIX]   = 24.0f;
+    g_params[P_DELAY_TIME]  = 42.0f;
+    g_params[P_REVERB]      = 34.0f;
+    g_params[P_DRIVE]       = 12.0f;
+    g_params[P_SYNTH_LVL]   = 82.0f;
+    g_params[P_DRUM_LVL]    = 78.0f;
+    g_params[P_DRUM_KIT]    = 0.0f;
+    g_params[P_BPM]         = 120.0f;
+    g_params[P_VOICE_MODE]  = 0.0f;
+    g_params[P_GLIDE]       = 0.0f;
+    g_params[P_AT_DEST]     = 0.0f;
+    g_params[P_POLY_MAX]    = 8.0f;
+    g_params[P_PROG_LVL]    = 72.0f;
+    g_params[P_ARP_LVL]     = 80.0f;
+    g_params[P_OSC_BAL]     = 35.0f;
+    g_params[P_OSC2_SEMI]   = 0.0f;
+    g_params[P_SPREAD]      = 45.0f;
+    g_params[P_SHIMMER]     = 34.0f;
+    g_params[P_CLOUD]       = 40.0f;
+    g_params[P_FEEDBACK]    = 36.0f;
+    g_params[P_SPACE_ERA]   = 0.0f;
+    g_params[P_SAT_MODE]    = 3.0f;
+    g_params[P_GATE_SHAPE]  = 0.0f;
+    g_params[P_GATE_DEPTH]  = 80.0f;
+    g_params[P_GATE_SMOOTH] = 25.0f;
+    g_params[P_GATE_RATE]   = 1.0f;
+    g_params[P_TILT]        = 0.0f;
+    g_params[P_WIDTH]       = 100.0f;
+    g_params[P_PUNCH]       = 20.0f;
+    g_params[P_SUB_WAVE]    = 0.0f;
+    g_params[P_RING_MOD]    = 0.0f;
+    g_params[P_OSC_SYNC]    = 0.0f;
+    g_params[P_FM_AMT]      = 0.0f;
+    g_params[P_UNI_PAN]     = 65.0f;
+    g_params[P_F_BALANCE]   = 50.0f;
+    g_params[P_F_KEYFOLLOW] = 50.0f;
+    g_params[P_F2_ENV]      = 0.0f;
+    g_params[P_VEL_SENS]    = 50.0f;
+    g_params[P_LFO1_WAVE]   = 0.0f;
+    g_params[P_LFO1_TARGET] = 0.0f;
+    g_params[P_LFO2_RATE]   = 1.8f;
+    g_params[P_LFO2_DEPTH]  = 0.0f;
+    g_params[P_LFO2_WAVE]   = 0.0f;
+    g_params[P_LFO2_TARGET] = 4.0f;
+    g_params[P_LFO3_RATE]   = 0.6f;
+    g_params[P_LFO3_DEPTH]  = 0.0f;
+    g_params[P_LFO3_WAVE]   = 1.0f;
+    g_params[P_LFO3_TARGET] = 6.0f;
+    g_params[P_LFO4_RATE]   = 4.2f;
+    g_params[P_LFO4_DEPTH]  = 0.0f;
+    g_params[P_LFO4_WAVE]   = 5.0f;
+    g_params[P_LFO4_TARGET] = 1.0f;
+    g_params[P_SWARM_DEPTH] = 20.0f;
+    g_params[P_SWARM_RATE]  = 16.0f;
+    g_params[P_SWING]       = 50.0f;
+    g_params[P_DUCK_AMT]    = 45.0f;
+    g_params[P_DUCK_SRC]    = 0.0f;
+    g_params[P_DUCK_REL]    = 280.0f;
+    g_params[P_DRM_BUS]     = 1.0f;
 
     memset(g_drum_steps, 0, sizeof(g_drum_steps));
     memset(g_drum_mute, 0, sizeof(g_drum_mute));
-    for (int i = 0; i < DRUM_VOICES; i++) g_drum_vol[i] = 0.85f;
-    /* Starter four-on-the-floor house groove (BD, SD, CH, OH) */
+    for (int i = 0; i < DRUM_VOICES; i++) {
+        g_drum_tune[i] = 0.0f;
+        g_drum_decay[i] = 100.0f;
+        g_drum_tone[i] = 60.0f;
+        g_drum_vol[i] = 0.88f;
+    }
     g_drum_steps[0][0] = g_drum_steps[0][4] = g_drum_steps[0][8] = g_drum_steps[0][12] = 1;
     g_drum_steps[1][4] = g_drum_steps[1][12] = 1;
     for (int s = 0; s < 16; s += 2) g_drum_steps[2][s] = 1;
@@ -281,52 +505,94 @@ static void init_default_params(void) {
     g_drum_steps[6][6] = g_drum_steps[6][14] = 1;
 }
 
+static void ks_excite(Voice *v, int midi) {
+    float hz = clampf(midi_to_hz((float)midi), 80.0f, 3200.0f);
+    int len = (int)(SAMPLE_RATE / hz);
+    if (len < 16) len = 16;
+    if (len >= KS_MAX_LEN) len = KS_MAX_LEN - 1;
+    v->ks_len = len;
+    v->ks_pos = 0;
+    v->ks_prev = 0.0f;
+    for (int i = 0; i < len; i++) {
+        v->ks_buf[i] = frand() * 0.82f;
+    }
+}
+
 static void trigger_drum(int v, float vel) {
     if (v < 0 || v >= DRUM_VOICES || g_drum_mute[v]) return;
     int kit = ((int)g_params[P_DRUM_KIT]) % 12;
-    float kit_pitch = 0.85f + (float)(kit % 5) * 0.09f;
+    /* Distinct pitch & decay character across 12 EDM/techno/house/DnB kits */
+    static const float KIT_BASE[12] = {0.92f, 1.00f, 0.96f, 0.84f, 0.90f, 1.06f, 0.98f, 1.12f, 0.88f, 0.78f, 1.18f, 1.24f};
+    static const float KIT_DEC[12]  = {1.15f, 1.00f, 0.92f, 1.08f, 1.10f, 0.76f, 0.95f, 0.82f, 1.02f, 1.28f, 1.12f, 0.72f};
+    float kp = KIT_BASE[kit] * powf(2.0f, g_drum_tune[v] / 12.0f);
+    float kd = KIT_DEC[kit] * clampf(g_drum_decay[v] / 100.0f, 0.25f, 2.2f);
+    float kt = clampf(g_drum_tone[v] / 100.0f, 0.05f, 1.0f);
+
     DrumHit *h = &g_drum_hits[v];
     h->active = 1;
     h->voice_idx = v;
     h->phase = 0.0f;
+    h->phase2 = 0.0f;
     h->env = 1.0f;
     h->pitch_env = 1.0f;
+    h->click_env = 1.0f;
+    h->tone = kt;
     h->level = vel * g_drum_vol[v];
+    h->bp_s1 = 0.0f;
+    h->bp_s2 = 0.0f;
+
     if (vel > 0.05f) {
         float dp = clampf(vel, 0.2f, 1.0f);
         if (dp > g_drum_pulse) g_drum_pulse = dp;
         if (dp > g_drum_levels[v]) g_drum_levels[v] = dp;
         if (dp * 0.7f > g_peak_env) g_peak_env = dp * 0.7f;
+        /* Sidechain ducking trigger */
+        int dsrc = ((int)g_params[P_DUCK_SRC]) & 3;
+        if ((dsrc == 0 && v == 0) || (dsrc == 1 && v == 1) || (dsrc == 2 && v == 2) || dsrc == 3) {
+            if (dp > g_duck_env) g_duck_env = dp;
+        }
     }
+
     switch (v) {
-        case 0: h->tone = 52.0f * kit_pitch;  h->decay = 0.24f; break; /* BD */
-        case 1: h->tone = 185.0f * kit_pitch; h->decay = 0.16f; break; /* SD */
-        case 2: h->tone = 420.0f;             h->decay = 0.045f; break; /* CH */
-        case 3: h->tone = 380.0f;             h->decay = 0.22f; break; /* OH */
-        case 4: h->tone = 110.0f * kit_pitch; h->decay = 0.20f; break; /* LT */
-        case 5: h->tone = 175.0f * kit_pitch; h->decay = 0.16f; break; /* HT */
-        case 6: h->tone = 340.0f;             h->decay = 0.13f; break; /* CP */
-        default: h->tone = 820.0f * kit_pitch; h->decay = 0.055f; break; /* RS */
+        case 0: h->tone = 50.0f * kp;  h->decay = 0.26f * kd; break; /* BD */
+        case 1: h->tone = 188.0f * kp; h->decay = 0.17f * kd; break; /* SD */
+        case 2: h->tone = 440.0f * kp; h->decay = 0.048f * kd; break; /* CH */
+        case 3: h->tone = 390.0f * kp; h->decay = 0.24f * kd; break; /* OH */
+        case 4: h->tone = 112.0f * kp; h->decay = 0.22f * kd; break; /* LT */
+        case 5: h->tone = 180.0f * kp; h->decay = 0.17f * kd; break; /* HT */
+        case 6: h->tone = 340.0f * kp; h->decay = 0.15f * kd; break; /* CP */
+        default: h->tone = 780.0f * kp; h->decay = 0.062f * kd; break; /* RS */
     }
 }
 
 static void render_block(float *out_lr, int frames) {
     pthread_mutex_lock(&g_lock);
 
-    int eng = ((int)g_params[P_OSC_WAVE]) % 6;
+    int eng = ((int)g_params[P_OSC_WAVE]) % NUM_ENGINES;
+    if (eng < 0) eng += NUM_ENGINES;
     int uni = (int)clampf(g_params[P_UNISON], 1.0f, 5.0f);
-    float det = g_params[P_DETUNE] / 100.0f;
-    float pw = clampf(g_params[P_PW] / 100.0f, 0.08f, 0.92f);
-    float sub_lvl = g_params[P_SUB_LVL] / 100.0f;
-    float noi_lvl = g_params[P_NOISE_LVL] / 100.0f;
+    float det_base = g_params[P_DETUNE] / 100.0f;
+    float pw_base = clampf(g_params[P_PW] / 100.0f, 0.04f, 0.96f);
+    float sub_base = g_params[P_SUB_LVL] / 100.0f;
+    float noi_base = g_params[P_NOISE_LVL] / 100.0f;
+    int sub_wave = ((int)g_params[P_SUB_WAVE]) % 3;
+    float ring_base = clampf(g_params[P_RING_MOD] / 100.0f, 0.0f, 1.0f);
+    int osc_sync_on = (g_params[P_OSC_SYNC] > 0.5f) ? 1 : 0;
+    float fm_base = clampf(g_params[P_FM_AMT] / 100.0f, 0.0f, 1.0f);
+    float uni_pan = clampf(g_params[P_UNI_PAN] / 100.0f, 0.0f, 1.0f);
+
     float f1_cut = g_params[P_F1_CUTOFF];
-    float f1_res = g_params[P_F1_RES];
+    float f1_res_base = g_params[P_F1_RES];
     int f1_type = (int)g_params[P_F1_TYPE];
     float f2_cut = g_params[P_F2_CUTOFF];
-    float f2_res = g_params[P_F2_RES];
+    float f2_res_base = g_params[P_F2_RES];
     int f2_type = (int)g_params[P_F2_TYPE];
     int f_route = ((int)g_params[P_F_ROUTE]) % 3;
+    float f_bal_base = clampf(g_params[P_F_BALANCE] / 100.0f, 0.0f, 1.0f);
+    float f_kf = clampf(g_params[P_F_KEYFOLLOW] / 100.0f, 0.0f, 1.0f);
     float f_env_amt = g_params[P_F_ENV_AMT] / 100.0f;
+    float f2_env_amt = g_params[P_F2_ENV] / 100.0f;
+    float vel_sens = clampf(g_params[P_VEL_SENS] / 100.0f, 0.0f, 1.0f);
 
     float a_rate = env_rate(g_params[P_ATK], 0.003f, 2.2f);
     float d_rate = env_rate(g_params[P_DEC], 0.02f, 2.8f);
@@ -338,32 +604,94 @@ static void render_block(float *out_lr, int frames) {
     float fsus_lvl = clampf(g_params[P_F_SUS] / 100.0f, 0.0f, 1.0f);
     float fr_rate = env_rate(g_params[P_F_REL], 0.02f, 2.8f);
 
-    float lfo_hz = 0.08f + (g_params[P_LFO_RATE] / 100.0f) * 9.0f;
-    float lfo_dep = g_params[P_LFO_DEPTH] / 100.0f;
-    float dly_mix = clampf(g_params[P_DELAY_MIX] / 100.0f, 0.0f, 0.85f);
-    int dly_samp = (int)(clampf(g_params[P_DELAY_TIME] / 100.0f, 0.05f, 0.95f) * (DELAY_MAX_SAMPLES - 64));
-    float rev_mix = clampf(g_params[P_REVERB] / 100.0f, 0.0f, 0.85f);
-    float drive = 1.0f + (g_params[P_DRIVE] / 100.0f) * 3.8f;
+    /* 4 independent LFO configs */
+    float lfo_hz[NUM_LFOS] = {
+        clampf((g_params[P_LFO_RATE] / 100.0f) * 20.0f, 0.08f, 20.0f),
+        clampf(g_params[P_LFO2_RATE], 0.08f, 20.0f),
+        clampf(g_params[P_LFO3_RATE], 0.08f, 20.0f),
+        clampf(g_params[P_LFO4_RATE], 0.08f, 20.0f),
+    };
+    float lfo_dep[NUM_LFOS] = {
+        clampf(g_params[P_LFO_DEPTH] / 100.0f, 0.0f, 1.0f),
+        clampf(g_params[P_LFO2_DEPTH] / 100.0f, 0.0f, 1.0f),
+        clampf(g_params[P_LFO3_DEPTH] / 100.0f, 0.0f, 1.0f),
+        clampf(g_params[P_LFO4_DEPTH] / 100.0f, 0.0f, 1.0f),
+    };
+    int lfo_wav[NUM_LFOS] = {
+        ((int)g_params[P_LFO1_WAVE]) % NUM_LFO_SHAPES,
+        ((int)g_params[P_LFO2_WAVE]) % NUM_LFO_SHAPES,
+        ((int)g_params[P_LFO3_WAVE]) % NUM_LFO_SHAPES,
+        ((int)g_params[P_LFO4_WAVE]) % NUM_LFO_SHAPES,
+    };
+    int lfo_tgt[NUM_LFOS] = {
+        ((int)g_params[P_LFO1_TARGET]) % NUM_LFO_TARGETS,
+        ((int)g_params[P_LFO2_TARGET]) % NUM_LFO_TARGETS,
+        ((int)g_params[P_LFO3_TARGET]) % NUM_LFO_TARGETS,
+        ((int)g_params[P_LFO4_TARGET]) % NUM_LFO_TARGETS,
+    };
+    float swarm_dep = clampf(g_params[P_SWARM_DEPTH] / 100.0f, 0.0f, 1.0f);
+    float swarm_hz = clampf(g_params[P_SWARM_RATE] * 0.05f, 0.05f, 4.0f);
+
+    float dly_mix_base = clampf(g_params[P_DELAY_MIX] / 100.0f, 0.0f, 0.88f);
+    float dly_time_base = clampf(g_params[P_DELAY_TIME] / 100.0f, 0.05f, 0.95f);
+    float dly_fb = clampf(g_params[P_FEEDBACK] / 100.0f, 0.0f, 0.93f);
+    float rev_mix_base = clampf(g_params[P_REVERB] / 100.0f, 0.0f, 0.90f);
+    float shim_base = clampf(g_params[P_SHIMMER] / 100.0f, 0.0f, 1.0f);
+    float cloud_base = clampf(g_params[P_CLOUD] / 100.0f, 0.0f, 1.0f);
+    int space_era = ((int)g_params[P_SPACE_ERA]) % 5;
+    int sat_mode = ((int)g_params[P_SAT_MODE]) & 3;
+    float drive_base = 1.0f + (g_params[P_DRIVE] / 100.0f) * 3.8f;
+
+    int gate_shape = ((int)g_params[P_GATE_SHAPE]) % 12;
+    float gate_dep_base = clampf(g_params[P_GATE_DEPTH] / 100.0f, 0.0f, 1.0f);
+    float gate_smooth = clampf(g_params[P_GATE_SMOOTH] / 90.0f, 0.0f, 1.0f);
+    int gate_rate = ((int)g_params[P_GATE_RATE]) & 3;
+
     float synth_lvl = clampf(g_params[P_SYNTH_LVL] / 100.0f, 0.0f, 1.0f);
     float prog_lvl  = clampf(g_params[P_PROG_LVL] / 100.0f, 0.0f, 1.0f);
     float arp_lvl   = clampf(g_params[P_ARP_LVL] / 100.0f, 0.0f, 1.0f);
     float drum_lvl  = clampf(g_params[P_DRUM_LVL] / 100.0f, 0.0f, 1.0f);
+    int drm_bus     = ((int)g_params[P_DRM_BUS]) & 3;
+    float duck_amt  = clampf(g_params[P_DUCK_AMT] / 100.0f, 0.0f, 1.0f);
+    float duck_rel_s = clampf(g_params[P_DUCK_REL] / 1000.0f, 0.06f, 0.48f);
+    float duck_coef = expf(-1.0f / (duck_rel_s * SAMPLE_RATE));
+
+    float tilt_amt = clampf(g_params[P_TILT] / 7.0f, -1.0f, 1.0f);
+    float width_base = clampf(g_params[P_WIDTH] / 100.0f, 0.0f, 2.0f);
+    float punch_amt = clampf(g_params[P_PUNCH] / 100.0f, 0.0f, 1.0f);
+
     int at_dest     = ((int)g_params[P_AT_DEST]) % 6;
     float glide_val = clampf(g_params[P_GLIDE] / 85.0f, 0.0f, 1.0f);
     float glide_k   = (glide_val <= 0.01f) ? 1.0f : (1.0f - expf(-1.0f / ((0.004f + glide_val * glide_val * 0.42f) * SAMPLE_RATE)));
-    float osc_bal   = clampf(g_params[P_OSC_BAL] / 100.0f, 0.0f, 1.0f);
-    float osc2_ratio = powf(2.0f, clampf(g_params[P_OSC2_SEMI], -24.0f, 24.0f) / 12.0f);
-    float uni_spread = clampf(g_params[P_SPREAD] / 100.0f, 0.0f, 1.0f) * 0.46f;
+    float osc_bal_base = clampf(g_params[P_OSC_BAL] / 100.0f, 0.0f, 1.0f);
+    float osc2_semi_base = clampf(g_params[P_OSC2_SEMI], -24.0f, 24.0f);
+    float uni_spread_base = clampf(g_params[P_SPREAD] / 100.0f, 0.0f, 1.0f);
     float bpm = clampf(g_params[P_BPM], 60.0f, 200.0f);
-    float samples_per_step = (SAMPLE_RATE * 60.0f) / (bpm * 4.0f);
+    float swing = clampf(g_params[P_SWING] / 100.0f, 0.50f, 0.75f);
+    float base_step_samples = (SAMPLE_RATE * 60.0f) / (bpm * 4.0f);
+
+    /* Gate step frequency synced to BPM (1/8, 1/16, 1/16T, 1/32) */
+    static const float GATE_MULT[4] = {0.5f, 1.0f, 1.5f, 2.0f};
+    float gate_step_hz = (bpm / 60.0f) * 4.0f * GATE_MULT[gate_rate];
+    float gate_slew = 1.0f - expf(-1.0f / ((0.0015f + gate_smooth * 0.045f) * SAMPLE_RATE));
+
+    /* Reverb tank feedback & damping from SPACE mode + CLOUD */
+    float rev_fb, rev_damp;
+    if (space_era == 4) { rev_fb = 0.985f; rev_damp = 0.06f; }       /* FREEZE */
+    else if (space_era == 3) { rev_fb = 0.88f; rev_damp = 0.25f; }   /* ARENA */
+    else if (space_era == 2) { rev_fb = 0.84f; rev_damp = 0.18f; }   /* COSMOS */
+    else if (space_era == 1) { rev_fb = 0.76f; rev_damp = 0.34f; }   /* HALL */
+    else { rev_fb = 0.64f; rev_damp = 0.42f; }                       /* PLATE */
+    rev_fb = clampf(rev_fb + (cloud_base - 0.4f) * 0.16f, 0.25f, space_era == 4 ? 0.990f : 0.92f);
 
     float peak = 0.0f;
     for (int i = 0; i < frames; i++) {
-        /* Sequencer clock */
+        /* Sequencer clock with true swing on odd 16th steps */
         if (g_playing) {
+            float cur_len = base_step_samples * ((g_cur_step & 1) ? (2.0f - 2.0f * swing) : (2.0f * swing));
             g_step_accum += 1.0f;
-            if (g_step_accum >= samples_per_step) {
-                g_step_accum -= samples_per_step;
+            if (g_step_accum >= cur_len) {
+                g_step_accum -= cur_len;
                 int s = (g_cur_step + 1) & 15;
                 g_cur_step = s;
                 for (int dv = 0; dv < DRUM_VOICES; dv++) {
@@ -372,10 +700,23 @@ static void render_block(float *out_lr, int frames) {
             }
         }
 
-        /* LFO + Aftertouch Vibrato */
-        g_lfo_phase += lfo_hz / SAMPLE_RATE;
-        if (g_lfo_phase >= 1.0f) g_lfo_phase -= 1.0f;
-        float lfo = sinf(g_lfo_phase * 2.0f * (float)M_PI);
+        /* Advance 4 independent LFOs + accumulate 24 modulation targets */
+        float mod[NUM_LFO_TARGETS];
+        memset(mod, 0, sizeof(mod));
+        for (int li = 0; li < NUM_LFOS; li++) {
+            g_lfo_phase[li] += lfo_hz[li] / SAMPLE_RATE;
+            if (g_lfo_phase[li] >= 1.0f) {
+                g_lfo_phase[li] -= 1.0f;
+                g_lfo_sh[li] = frand();
+            }
+            if (lfo_dep[li] > 0.001f) {
+                mod[lfo_tgt[li]] += eval_lfo(lfo_wav[li], g_lfo_phase[li], g_lfo_sh[li]) * lfo_dep[li];
+            }
+        }
+
+        g_swarm_phase += swarm_hz / SAMPLE_RATE;
+        if (g_swarm_phase >= 1.0f) g_swarm_phase -= 1.0f;
+        float swarm_v = sinf(g_swarm_phase * 2.0f * (float)M_PI) * swarm_dep;
 
         g_vib_phase += 5.4f / SAMPLE_RATE;
         if (g_vib_phase >= 1.0f) g_vib_phase -= 1.0f;
@@ -389,14 +730,28 @@ static void render_block(float *out_lr, int frames) {
         float at_drv_add = (at_dest == 3) ? at_v * 3.5f : 0.0f;
         float at_amp_mul = (at_dest == 4) ? (0.45f + at_v * 0.9f) : 1.0f;
 
+        /* Resolved per-sample modulated parameters */
+        float det = clampf(det_base + mod[6] * 0.45f, 0.0f, 1.0f);
+        float pw = clampf(pw_base + mod[5] * 0.30f, 0.04f, 0.96f);
+        float sub_lvl = clampf(sub_base + mod[12] * 0.5f, 0.0f, 1.0f);
+        float noi_lvl = clampf(noi_base + mod[13] * 0.5f, 0.0f, 1.0f);
+        float fm_amt = clampf(fm_base + mod[10] * 0.55f, 0.0f, 1.0f);
+        float ring_amt = clampf(ring_base + mod[11] * 0.55f, 0.0f, 1.0f);
+        float osc_bal = clampf(osc_bal_base + mod[16] * 0.5f, 0.0f, 1.0f);
+        float osc2_ratio = powf(2.0f, clampf(osc2_semi_base + mod[17] * 12.0f, -24.0f, 24.0f) / 12.0f);
+        float uni_spread = clampf(uni_spread_base + mod[15] * 0.45f, 0.0f, 1.0f) * uni_pan * 0.48f;
+        float f_bal = clampf(f_bal_base + mod[18] * 0.5f, 0.0f, 1.0f);
+        float drv = clampf(drive_base + mod[9] * 2.5f + at_drv_add, 1.0f, 7.5f);
+        float lfo_amp_mul = clampf(1.0f + mod[3] * 0.55f, 0.0f, 1.6f);
+        float lfo_pan = clampf(mod[4] * 0.45f, -0.48f, 0.48f);
+
         float sl = 0.0f, sr = 0.0f;
 
-        /* Polyphonic synth voices */
+        /* Polyphonic 8-voice synth engine (true stereo unison -> stereo dual SVF!) */
         for (int vi = 0; vi < MAX_VOICES; vi++) {
             Voice *v = &g_voices[vi];
             if (!v->active) continue;
 
-            /* Amp envelope */
             if (v->env_stage == 1) {
                 v->env += a_rate;
                 if (v->env >= 1.0f) { v->env = 1.0f; v->env_stage = 2; }
@@ -408,7 +763,6 @@ static void render_block(float *out_lr, int frames) {
                 if (v->env <= 0.0005f) { v->env = 0.0f; v->env_stage = 0; v->active = 0; continue; }
             }
 
-            /* Filter envelope */
             if (v->fenv_stage == 1) {
                 v->fenv += fa_rate;
                 if (v->fenv >= 1.0f) { v->fenv = 1.0f; v->fenv_stage = 2; }
@@ -420,135 +774,295 @@ static void render_block(float *out_lr, int frames) {
                 if (v->fenv < 0.0f) v->fenv = 0.0f;
             }
 
-            /* Exponential glide toward target MIDI pitch */
             if (glide_k >= 0.999f) v->cur_midi = (float)v->midi;
             else v->cur_midi += ((float)v->midi - v->cur_midi) * glide_k;
 
-            float base_hz = midi_to_hz(v->cur_midi + at_vib_st);
-            float osc_sum_l = 0.0f, osc_sum_r = 0.0f;
+            float pitch_mod = at_vib_st + mod[2] * 2.0f + swarm_v * v->drift_seed * 0.22f;
+            float base_hz = midi_to_hz(v->cur_midi + pitch_mod);
+            float osc_l = 0.0f, osc_r = 0.0f;
 
-            for (int u = 0; u < uni; u++) {
-                float off = (uni == 1) ? 0.0f : ((float)u / (float)(uni - 1) - 0.5f) * 2.0f;
-                float cents = off * det * 26.0f;
-                float det_mul = powf(2.0f, cents / 1200.0f);
-                float u_hz = base_hz * det_mul;
-                v->phase[u] += u_hz / SAMPLE_RATE;
-                if (v->phase[u] >= 1.0f) v->phase[u] -= 1.0f;
-                float p = v->phase[u];
-                float s = 0.0f;
-
-                switch (eng) {
-                    case ENG_HYPERSAW: {
-                        float saw1 = p * 2.0f - 1.0f;
-                        float p2 = p + 0.37f; if (p2 >= 1.0f) p2 -= 1.0f;
-                        float saw2 = p2 * 2.0f - 1.0f;
-                        s = (saw1 + 0.72f * saw2) * 0.58f;
-                        break;
-                    }
-                    case ENG_SAW:
-                        s = p * 2.0f - 1.0f;
-                        break;
-                    case ENG_PWM: {
-                        float pmod = clampf(pw + lfo * lfo_dep * 0.25f, 0.06f, 0.94f);
-                        s = (p < pmod) ? 0.85f : -0.85f;
-                        break;
-                    }
-                    case ENG_TRIANGLE:
-                        s = 1.0f - 4.0f * fabsf(p - 0.5f);
-                        break;
-                    case ENG_SYNC: {
-                        float slave = p * (1.8f + det * 3.8f + v->fenv * 1.4f);
-                        slave -= floorf(slave);
-                        s = (slave * 2.0f - 1.0f) * 0.9f;
-                        break;
-                    }
-                    case ENG_WAVETABL: {
-                        float wt = det + lfo * lfo_dep * 0.35f;
-                        float a = p * 2.0f * (float)M_PI;
-                        s = sinf(a) * (1.0f - 0.4f * wt)
-                          + sinf(a * 2.0f) * 0.42f
-                          + sinf(a * 3.0f) * (0.28f * (0.3f + wt))
-                          + sinf(a * 5.0f) * (0.18f * wt);
-                        break;
-                    }
+            if (eng == ENG_PLUCK) {
+                /* Karplus-Strong physical-modeling string */
+                int len = v->ks_len > 15 ? v->ks_len : 100;
+                int p_idx = v->ks_pos % len;
+                float cur_s = v->ks_buf[p_idx];
+                float damp = 0.42f + (1.0f - pw) * 0.45f; /* K3 DAMPING */
+                float flt = cur_s * damp + v->ks_prev * (1.0f - damp);
+                v->ks_prev = flt;
+                v->ks_buf[p_idx] = flt * (0.986f + (1.0f - pw) * 0.011f);
+                v->ks_pos = (p_idx + 1) % len;
+                float pl = cur_s * 1.45f;
+                osc_l = pl * (1.0f - uni_spread * 0.5f);
+                osc_r = pl * (1.0f + uni_spread * 0.5f);
+                /* Allow OSC2 blend for hybrid plucked synth layers */
+                if (osc_bal > 0.02f) {
+                    v->phase2[0] += (base_hz * osc2_ratio) / SAMPLE_RATE;
+                    if (v->phase2[0] >= 1.0f) v->phase2[0] -= 1.0f;
+                    float s2 = blep_saw(v->phase2[0], (base_hz * osc2_ratio) / SAMPLE_RATE);
+                    osc_l = osc_l * (1.0f - osc_bal * 0.55f) + s2 * osc_bal * 0.65f;
+                    osc_r = osc_r * (1.0f - osc_bal * 0.55f) + s2 * osc_bal * 0.65f;
                 }
-                /* Mix in OSC 2 pitch-shifted saw/tri blend when osc_bal > 0 */
-                if (osc_bal > 0.01f) {
-                    v->phase2[u] += (base_hz * osc2_ratio * det_mul) / SAMPLE_RATE;
+            } else {
+                for (int u = 0; u < uni; u++) {
+                    float off = (uni == 1) ? 0.0f : ((float)u / (float)(uni - 1) - 0.5f) * 2.0f;
+                    float swarm_u = swarm_v * sinf(g_swarm_phase * 2.0f * (float)M_PI + u * 1.7f) * 14.0f;
+                    float analog_d = (eng == ENG_SAW) ? (v->drift_seed * 4.2f) : 0.0f;
+                    float cents = off * det * 28.0f + swarm_u + analog_d;
+                    float det_mul = powf(2.0f, cents / 1200.0f);
+                    float u_hz = base_hz * det_mul;
+                    float dt = clampf(u_hz / SAMPLE_RATE, 0.0001f, 0.45f);
+                    v->phase[u] += dt;
+                    if (v->phase[u] >= 1.0f) v->phase[u] -= 1.0f;
+                    float p = v->phase[u];
+                    float s = 0.0f;
+
+                    switch (eng) {
+                        case ENG_HYPERSAW: {
+                            float p2 = p + 0.37f; if (p2 >= 1.0f) p2 -= 1.0f;
+                            float p3 = p + 0.71f; if (p3 >= 1.0f) p3 -= 1.0f;
+                            s = (blep_saw(p, dt) + 0.70f * blep_saw(p2, dt) + 0.48f * blep_saw(p3, dt)) * 0.46f;
+                            break;
+                        }
+                        case ENG_SAW:
+                            s = blep_saw(p, dt);
+                            break;
+                        case ENG_PWM:
+                            s = blep_sqr(p, clampf(pw, 0.08f, 0.92f), dt);
+                            break;
+                        case ENG_TRIANGLE: {
+                            float tr = 1.0f - 4.0f * fabsf(p - 0.5f);
+                            s = tr * 0.92f + 0.08f * sinf(p * 2.0f * (float)M_PI);
+                            break;
+                        }
+                        case ENG_SYNC: {
+                            float ratio = 1.7f + det * 3.8f + v->fenv * 1.6f;
+                            float sp = p * ratio;
+                            float s_dt = clampf(dt * ratio, 0.0002f, 0.45f);
+                            sp -= floorf(sp);
+                            s = blep_saw(sp, s_dt) * 0.92f;
+                            break;
+                        }
+                        case ENG_WAVETABL: {
+                            float a = p * 2.0f * (float)M_PI;
+                            float wt = pw; /* K3 WT POS */
+                            s = sinf(a) * (1.0f - 0.45f * wt)
+                              + sinf(a * 2.0f) * (0.45f * (0.3f + 0.7f * sinf(wt * 3.14f)))
+                              + sinf(a * 3.0f) * (0.34f * wt)
+                              + sinf(a * 4.0f) * (0.24f * wt * wt)
+                              + sinf(a * 5.0f) * (0.20f * wt);
+                            break;
+                        }
+                        case ENG_FM2OP: {
+                            float mod_ratio = powf(2.0f, roundf(osc2_semi_base / 12.0f));
+                            if (mod_ratio < 0.5f) mod_ratio = 0.5f;
+                            if (mod_ratio > 8.0f) mod_ratio = 8.0f;
+                            float idx = (pw * 4.2f + fm_amt * 3.5f) * (0.35f + 0.65f * v->fenv);
+                            float m = sinf(p * mod_ratio * 2.0f * (float)M_PI);
+                            s = sinf(p * 2.0f * (float)M_PI + m * idx);
+                            break;
+                        }
+                        case ENG_WAVEFOLD: {
+                            float fold_g = 1.0f + pw * 5.5f + v->fenv * 1.6f;
+                            float raw = sinf(p * 2.0f * (float)M_PI) * fold_g;
+                            s = sinf(raw * 1.5708f);
+                            break;
+                        }
+                        case ENG_SUPERSQR: {
+                            float p2 = p + 0.27f; if (p2 >= 1.0f) p2 -= 1.0f;
+                            s = (blep_sqr(p, 0.5f, dt) + 0.78f * blep_sqr(p2, 0.42f, dt)) * 0.55f;
+                            break;
+                        }
+                        case ENG_FORMANT: {
+                            /* Dual vowel formant peaks morphing A-E-I-O-U via K3 VOWEL (pw) */
+                            static const float VF1[5] = {730.0f, 530.0f, 270.0f, 570.0f, 300.0f};
+                            static const float VF2[5] = {1090.0f, 1840.0f, 2290.0f, 840.0f, 870.0f};
+                            float vf = pw * 4.0f;
+                            int v0 = (int)vf; if (v0 > 3) v0 = 3;
+                            float frac = vf - (float)v0;
+                            float f1m = VF1[v0] + (VF1[v0 + 1] - VF1[v0]) * frac;
+                            float f2m = VF2[v0] + (VF2[v0 + 1] - VF2[v0]) * frac;
+                            float exc = blep_saw(p, dt) * 0.55f;
+                            s = svf_step(exc, f1m, 72.0f, 1, &v->form_p1, &v->form_p2) * 1.4f
+                              + sinf(p * 2.0f * (float)M_PI) * 0.32f
+                              + sinf(p * (f2m / fmaxf(50.0f, u_hz)) * 2.0f * (float)M_PI) * 0.22f * (1.0f - p);
+                            break;
+                        }
+                        case ENG_CHORD: {
+                            if (u == 0) {
+                                int ct = ((int)(pw * 7.99f)) & 7;
+                                float cs = 0.0f;
+                                for (int ci = 0; ci < 4; ci++) {
+                                    float ch_hz = base_hz * powf(2.0f, (float)CHORD_TBL[ct][ci] / 12.0f);
+                                    float cdt = clampf(ch_hz / SAMPLE_RATE, 0.0001f, 0.45f);
+                                    v->chord_ph[ci] += cdt;
+                                    if (v->chord_ph[ci] >= 1.0f) v->chord_ph[ci] -= 1.0f;
+                                    cs += blep_saw(v->chord_ph[ci], cdt) * 0.28f;
+                                }
+                                s = cs;
+                            } else {
+                                s = blep_saw(p, dt) * 0.32f;
+                            }
+                            break;
+                        }
+                        default:
+                            s = blep_saw(p, dt);
+                            break;
+                    }
+
+                    /* Hard SYNC toggle on EDIT 3/3 enhances any osc with aggressive slave reset */
+                    if (osc_sync_on && eng != ENG_SYNC) {
+                        float sp = p * (1.5f + osc_bal * 3.0f);
+                        sp -= floorf(sp);
+                        s = 0.55f * s + 0.45f * blep_saw(sp, clampf(dt * 2.2f, 0.0002f, 0.45f));
+                    }
+
+                    /* OSC 2 + FM AMT + RING MOD blend */
+                    float dt2 = clampf((base_hz * osc2_ratio * det_mul) / SAMPLE_RATE, 0.0001f, 0.45f);
+                    v->phase2[u] += dt2;
                     if (v->phase2[u] >= 1.0f) v->phase2[u] -= 1.0f;
-                    float s2 = v->phase2[u] * 2.0f - 1.0f;
-                    s = s * (1.0f - osc_bal * 0.65f) + s2 * (osc_bal * 0.72f);
-                }
-                float pan = 0.5f + off * uni_spread;
-                osc_sum_l += s * (1.0f - pan);
-                osc_sum_r += s * pan;
-            }
-            float norm = 1.0f / sqrtf((float)uni);
-            float mono = (osc_sum_l + osc_sum_r) * norm;
+                    float s2 = blep_saw(v->phase2[u], dt2);
+                    if (fm_amt > 0.01f && eng != ENG_FM2OP) {
+                        s = sinf(p * 2.0f * (float)M_PI + s2 * fm_amt * 3.2f) * 0.65f + s * 0.35f;
+                    }
+                    if (ring_amt > 0.01f) {
+                        s = s * (1.0f - ring_amt * 0.72f) + (s * s2) * (ring_amt * 1.15f);
+                    }
+                    if (osc_bal > 0.01f && eng != ENG_FM2OP) {
+                        s = s * (1.0f - osc_bal * 0.62f) + s2 * (osc_bal * 0.68f);
+                    }
 
-            /* Sub + Noise */
+                    /* TRUE stereo unison panning */
+                    float pan = clampf(0.5f + off * uni_spread + lfo_pan, 0.02f, 0.98f);
+                    osc_l += s * (1.0f - pan);
+                    osc_r += s * pan;
+                }
+                float norm = 1.0f / sqrtf((float)uni);
+                osc_l *= norm * 1.35f;
+                osc_r *= norm * 1.35f;
+            }
+
+            /* Sub (3 shapes: SQR / SIN / TRI) + Noise */
             v->sub_phase += (base_hz * 0.5f) / SAMPLE_RATE;
             if (v->sub_phase >= 1.0f) v->sub_phase -= 1.0f;
-            float sub = (v->sub_phase < 0.5f ? 0.7f : -0.7f) * sub_lvl * 0.55f;
-            float noi = frand() * noi_lvl * 0.25f;
-            mono = (mono + sub + noi) * (drive + at_drv_add);
+            float sub_s;
+            if (sub_wave == 1) sub_s = sinf(v->sub_phase * 2.0f * (float)M_PI);
+            else if (sub_wave == 2) sub_s = 1.0f - 4.0f * fabsf(v->sub_phase - 0.5f);
+            else sub_s = (v->sub_phase < 0.5f ? 0.8f : -0.8f);
+            float sub = sub_s * sub_lvl * 0.48f;
+            float noi = frand() * noi_lvl * 0.24f;
+            float xl = apply_sat(osc_l + sub + noi, sat_mode, drv);
+            float xr = apply_sat(osc_r + sub + noi, sat_mode, drv);
 
-            /* Dual Filter with envelope, LFO & Aftertouch modulation */
-            float mod_oct = f_env_amt * v->fenv * 3.2f + lfo * lfo_dep * 0.9f + at_cut_oct;
-            float c1 = clampf(f1_cut * powf(2.0f, mod_oct), 40.0f, 13000.0f);
-            float c2 = clampf(f2_cut * powf(2.0f, mod_oct * 0.65f), 40.0f, 13000.0f);
-            float o1 = svf_step(mono, c1, clampf(f1_res + at_res_add, 0.0f, 96.0f), f1_type, &v->f1_lp, &v->f1_bp);
-            float o2;
-            if (f_route == 1) {
-                /* Serial */
-                o2 = svf_step(o1, c2, clampf(f2_res + at_res_add * 0.6f, 0.0f, 96.0f), f2_type, &v->f2_lp, &v->f2_bp);
-                mono = o2;
-            } else if (f_route == 2) {
-                /* Dual split */
-                o2 = svf_step(mono, c2, clampf(f2_res + at_res_add * 0.6f, 0.0f, 96.0f), f2_type, &v->f2_lp, &v->f2_bp);
-                mono = 0.5f * (o1 + o2);
-            } else {
-                /* Parallel */
-                o2 = svf_step(mono, c2, clampf(f2_res + at_res_add * 0.6f, 0.0f, 96.0f), f2_type, &v->f2_lp, &v->f2_bp);
-                mono = 0.55f * o1 + 0.45f * o2;
+            /* Dual Stereo SVF Filters with F KEYFOLLOW, F BALANCE, F2 ENV & LFOs */
+            float kf_oct = ((v->cur_midi - 60.0f) / 12.0f) * f_kf;
+            float mod_oct1 = f_env_amt * v->fenv * 3.2f + mod[0] * 2.2f + kf_oct + at_cut_oct;
+            float mod_oct2 = (f2_env_amt != 0.0f ? f2_env_amt : f_env_amt * 0.65f) * v->fenv * 3.2f + mod[1] * 2.2f + kf_oct + at_cut_oct * 0.7f;
+            float c1 = clampf(f1_cut * powf(2.0f, mod_oct1), 40.0f, 14000.0f);
+            float c2 = clampf(f2_cut * powf(2.0f, mod_oct2), 40.0f, 14000.0f);
+            float r1 = clampf(f1_res_base + mod[7] * 35.0f + at_res_add, 0.0f, 96.0f);
+            float r2 = clampf(f2_res_base + (mod[7] + mod[19]) * 35.0f + at_res_add * 0.6f, 0.0f, 96.0f);
+
+            float o1l = svf_step(xl, c1, r1, f1_type, &v->f1_lp_l, &v->f1_bp_l);
+            float o1r = svf_step(xr, c1, r1, f1_type, &v->f1_lp_r, &v->f1_bp_r);
+            float o2l, o2r;
+            if (f_route == 0) { /* SERIAL */
+                o2l = svf_step(o1l, c2, r2, f2_type, &v->f2_lp_l, &v->f2_bp_l);
+                o2r = svf_step(o1r, c2, r2, f2_type, &v->f2_lp_r, &v->f2_bp_r);
+                xl = o1l * (1.0f - f_bal * 0.8f) + o2l * (0.2f + f_bal * 0.8f);
+                xr = o1r * (1.0f - f_bal * 0.8f) + o2r * (0.2f + f_bal * 0.8f);
+            } else if (f_route == 1) { /* PARALLEL */
+                o2l = svf_step(xl, c2, r2, f2_type, &v->f2_lp_l, &v->f2_bp_l);
+                o2r = svf_step(xr, c2, r2, f2_type, &v->f2_lp_r, &v->f2_bp_r);
+                xl = o1l * (1.0f - f_bal) + o2l * f_bal;
+                xr = o1r * (1.0f - f_bal) + o2r * f_bal;
+            } else { /* SPLIT (L=F1, R=F2) */
+                o2l = svf_step(xl, c2, r2, f2_type, &v->f2_lp_l, &v->f2_bp_l);
+                o2r = svf_step(xr, c2, r2, f2_type, &v->f2_lp_r, &v->f2_bp_r);
+                xl = o1l * (1.0f - f_bal * 0.35f) + o2l * (f_bal * 0.35f);
+                xr = o2r * (0.65f + f_bal * 0.35f) + o1r * ((1.0f - f_bal) * 0.35f);
             }
 
+            float vel_m = (1.0f - vel_sens) + vel_sens * v->vel;
             float trk_lvl = (v->track == 1) ? arp_lvl : ((v->track == 2) ? (prog_lvl * 0.62f) : synth_lvl);
-            float amp = v->env * v->vel * 0.26f * trk_lvl * ((v->track == 0) ? at_amp_mul : 1.0f);
-            float spread = (vi & 1) ? 0.14f : -0.14f;
-            sl += mono * amp * (1.0f - spread);
-            sr += mono * amp * (1.0f + spread);
+            float amp = v->env * vel_m * 0.25f * trk_lvl * lfo_amp_mul * ((v->track == 0) ? at_amp_mul : 1.0f);
+            sl += xl * amp;
+            sr += xr * amp;
         }
 
-        /* Synthesized 8-track drum voices */
+        /* BPM-synced 12-shape Trance Gate applied to synth/arp/prog bus */
+        if (gate_shape > 0) {
+            g_gate_phase += gate_step_hz / SAMPLE_RATE;
+            if (g_gate_phase >= 16.0f) g_gate_phase -= 16.0f;
+            float gt = GATE_PATS[gate_shape][(int)g_gate_phase & 15];
+            g_gate_env += (gt - g_gate_env) * gate_slew;
+            float eff_dep = clampf(gate_dep_base + mod[21] * 0.5f, 0.0f, 1.0f);
+            float gmul = 1.0f - eff_dep * (1.0f - g_gate_env);
+            sl *= gmul;
+            sr *= gmul;
+        }
+
+        /* Real Sidechain Ducking on synth bus */
+        if (g_duck_env > 0.001f) {
+            float dm = 1.0f - duck_amt * 0.85f * g_duck_env;
+            sl *= dm;
+            sr *= dm;
+            g_duck_env *= duck_coef;
+        }
+
+        /* Improved synthesized 8-track drum voices + per-voice TUNE / DECAY / TONE / LEVEL */
         float dsum = 0.0f;
         for (int dv = 0; dv < DRUM_VOICES; dv++) {
             DrumHit *h = &g_drum_hits[dv];
             if (!h->active) continue;
-            h->env *= expf(-1.0f / (h->decay * SAMPLE_RATE));
-            h->pitch_env *= 0.9985f;
-            if (h->env < 0.002f) { h->active = 0; continue; }
-            float hz = h->tone * (1.0f + (dv == 0 ? 3.2f : 1.0f) * h->pitch_env);
+            h->env *= expf(-1.0f / (fmaxf(0.015f, h->decay) * SAMPLE_RATE));
+            h->pitch_env *= 0.9983f;
+            h->click_env *= 0.985f;
+            if (h->env < 0.0015f) { h->active = 0; continue; }
+            float hz = h->tone * (1.0f + (dv == 0 ? 3.8f : (dv == 4 || dv == 5 ? 1.4f : 0.6f)) * h->pitch_env);
             h->phase += hz / SAMPLE_RATE;
             if (h->phase >= 1.0f) h->phase -= 1.0f;
+            float kt = clampf(g_drum_tone[dv] / 100.0f, 0.05f, 1.0f);
             float s = 0.0f;
-            if (dv == 0 || dv == 4 || dv == 5) {
-                s = sinf(h->phase * 2.0f * (float)M_PI);
+            if (dv == 0) {
+                /* Punchy kick: sub sine + warm click transient */
+                s = sinf(h->phase * 2.0f * (float)M_PI) * (0.95f + 0.35f * h->pitch_env)
+                  + frand() * h->click_env * (0.18f + 0.28f * kt);
+                s = tanhf(s * 1.25f);
             } else if (dv == 1) {
-                s = sinf(h->phase * 2.0f * (float)M_PI) * 0.45f + frand() * 0.65f;
+                /* Snare: tuned shell + snappy noise */
+                s = sinf(h->phase * 2.0f * (float)M_PI) * 0.48f + frand() * (0.45f + 0.45f * kt);
             } else if (dv == 2 || dv == 3) {
-                s = frand() * 0.65f;
+                /* Metallic hi-hat (inharmonic pulse bank + filtered noise) */
+                h->phase2 += (hz * 1.4142f) / SAMPLE_RATE;
+                if (h->phase2 >= 1.0f) h->phase2 -= 1.0f;
+                float met = ((h->phase < 0.5f) ? 0.5f : -0.5f) * ((h->phase2 < 0.5f) ? 0.5f : -0.5f);
+                s = met * 0.42f + frand() * (0.35f + 0.45f * kt);
+            } else if (dv == 4 || dv == 5) {
+                /* Toms with woody body */
+                s = sinf(h->phase * 2.0f * (float)M_PI) * (0.9f + 0.25f * kt * sinf(h->phase * 4.0f * (float)M_PI));
             } else if (dv == 6) {
-                s = frand() * 0.7f * (0.5f + 0.5f * sinf(h->phase * 18.0f));
+                /* Multi-burst layered Clap */
+                float burst = (h->env > 0.72f) ? (0.4f + 0.6f * fabsf(sinf(h->phase * 24.0f))) : 1.0f;
+                s = frand() * (0.6f + 0.35f * kt) * burst;
             } else {
-                s = sinf(h->phase * 2.0f * (float)M_PI) * 0.5f + frand() * 0.35f;
+                /* Crisp Cowbell / Rimshot */
+                h->phase2 += (hz * 1.504f) / SAMPLE_RATE;
+                if (h->phase2 >= 1.0f) h->phase2 -= 1.0f;
+                s = ((h->phase < 0.5f ? 0.5f : -0.5f) + (h->phase2 < 0.5f ? 0.4f : -0.4f)) * 0.55f + frand() * 0.22f * kt;
             }
-            dsum += s * h->env * h->level * 0.34f;
+            dsum += s * h->env * h->level * 0.36f;
+        }
+        /* DRM BUS coloring (CLEAN / WARM CON / PUNCH / CRUSH) */
+        if (drm_bus == 1) dsum = tanhf(dsum * 1.45f) * 0.92f;
+        else if (drm_bus == 2) dsum = tanhf(dsum * 1.95f) * 0.96f;
+        else if (drm_bus == 3) {
+            if (++g_crush_cnt >= 3) { g_crush_cnt = 0; g_crush_hold = floorf(dsum * 14.0f) / 14.0f; }
+            dsum = g_crush_hold * 0.95f;
         }
         sl += dsum * drum_lvl;
         sr += dsum * drum_lvl;
 
-        /* Startup boot chime (plays 5 lush notes in chord) */
+        /* Startup boot chime */
         if (g_chime_pos >= 0) {
             int step_len = (int)(0.115f * SAMPLE_RATE);
             int total_len = (int)(1.8f * SAMPLE_RATE);
@@ -572,29 +1086,92 @@ static void render_block(float *out_lr, int frames) {
             if (g_chime_pos > total_len) g_chime_pos = -1;
         }
 
-        /* Stereo ping-pong delay */
+        /* Stereo ping-pong delay with real FEEDBACK, warm LP damping & LFO time chorus */
+        float dly_t = clampf(dly_time_base + mod[20] * 0.04f, 0.02f, 0.96f);
+        int dly_samp = (int)(dly_t * (DELAY_MAX_SAMPLES - 64));
+        if (dly_samp < 32) dly_samp = 32;
         int rp = g_delay_pos - dly_samp;
         if (rp < 0) rp += DELAY_MAX_SAMPLES;
         float dl = g_delay_l[rp];
         float dr = g_delay_r[rp];
-        g_delay_l[g_delay_pos] = soft_clip(sl + dr * 0.42f);
-        g_delay_r[g_delay_pos] = soft_clip(sr + dl * 0.42f);
+        g_dly_lp_l += (dl - g_dly_lp_l) * 0.34f;
+        g_dly_lp_r += (dr - g_dly_lp_r) * 0.34f;
+        g_delay_l[g_delay_pos] = soft_clip(sl + g_dly_lp_r * dly_fb);
+        g_delay_r[g_delay_pos] = soft_clip(sr + g_dly_lp_l * dly_fb);
         g_delay_pos++;
         if (g_delay_pos >= DELAY_MAX_SAMPLES) g_delay_pos = 0;
-        sl = sl * (1.0f - dly_mix * 0.4f) + dl * dly_mix;
-        sr = sr * (1.0f - dly_mix * 0.4f) + dr * dly_mix;
+        float dly_mix = clampf(dly_mix_base + mod[8] * 0.35f, 0.0f, 0.90f);
+        sl = sl * (1.0f - dly_mix * 0.38f) + dl * dly_mix;
+        sr = sr * (1.0f - dly_mix * 0.38f) + dr * dly_mix;
 
-        /* Compact stereo shimmer tail */
-        float rl = g_rev_l[g_rev_pos_l];
-        float rr = g_rev_r[g_rev_pos_r];
-        g_rev_l[g_rev_pos_l] = soft_clip(sl * 0.65f + rr * 0.52f);
-        g_rev_r[g_rev_pos_r] = soft_clip(sr * 0.65f + rl * 0.52f);
-        g_rev_pos_l++; if (g_rev_pos_l >= (int)(sizeof(g_rev_l) / sizeof(float))) g_rev_pos_l = 0;
-        g_rev_pos_r++; if (g_rev_pos_r >= (int)(sizeof(g_rev_r) / sizeof(float))) g_rev_pos_r = 0;
-        sl += rl * rev_mix * 0.55f;
-        sr += rr * rev_mix * 0.55f;
+        /* Rich Stereo 4-Comb + 2-Allpass Reverb Tank with CLOUD, SHIMMER octave glow & FREEZE */
+        float eff_rev = clampf(rev_mix_base + mod[8] * 0.35f + mod[22] * 0.25f, 0.0f, 0.92f);
+        float eff_shim = clampf(shim_base + mod[14] * 0.45f, 0.0f, 1.0f);
+        float rev_in_l = (space_era == 4) ? 0.22f * sl : (sl * 0.48f);
+        float rev_in_r = (space_era == 4) ? 0.22f * sr : (sr * 0.48f);
 
-        /* Master soft limiter */
+        /* Octave-up dual-head granular shimmer feed */
+        g_shim_buf[g_shim_w] = 0.5f * (g_c1_lp + g_c3_lp);
+        g_shim_w = (g_shim_w + 1) & (SHIM_BUF_LEN - 1);
+        g_shim_r1 += 2.0f; if (g_shim_r1 >= (float)SHIM_BUF_LEN) g_shim_r1 -= (float)SHIM_BUF_LEN;
+        g_shim_r2 += 2.0f; if (g_shim_r2 >= (float)SHIM_BUF_LEN) g_shim_r2 -= (float)SHIM_BUF_LEN;
+        float w1 = 0.5f - 0.5f * cosf((g_shim_r1 / (float)SHIM_BUF_LEN) * 2.0f * (float)M_PI);
+        float w2 = 1.0f - w1;
+        float shim_s = (g_shim_buf[(int)g_shim_r1 & (SHIM_BUF_LEN - 1)] * w1
+                      + g_shim_buf[(int)g_shim_r2 & (SHIM_BUF_LEN - 1)] * w2) * eff_shim * 0.36f;
+
+        float c1 = g_c1_l[g_c1_p]; g_c1_lp += (c1 - g_c1_lp) * (1.0f - rev_damp);
+        g_c1_l[g_c1_p] = soft_clip(rev_in_l + shim_s + g_c1_lp * rev_fb);
+        if (++g_c1_p >= COMB1_LEN) g_c1_p = 0;
+
+        float c2 = g_c2_l[g_c2_p]; g_c2_lp += (c2 - g_c2_lp) * (1.0f - rev_damp);
+        g_c2_l[g_c2_p] = soft_clip(rev_in_l + shim_s + g_c2_lp * rev_fb);
+        if (++g_c2_p >= COMB2_LEN) g_c2_p = 0;
+
+        float c3 = g_c3_r[g_c3_p]; g_c3_lp += (c3 - g_c3_lp) * (1.0f - rev_damp);
+        g_c3_r[g_c3_p] = soft_clip(rev_in_r + shim_s + g_c3_lp * rev_fb);
+        if (++g_c3_p >= COMB3_LEN) g_c3_p = 0;
+
+        float c4 = g_c4_r[g_c4_p]; g_c4_lp += (c4 - g_c4_lp) * (1.0f - rev_damp);
+        g_c4_r[g_c4_p] = soft_clip(rev_in_r + shim_s + g_c4_lp * rev_fb);
+        if (++g_c4_p >= COMB4_LEN) g_c4_p = 0;
+
+        float ap_in_l = 0.5f * (c1 + c2);
+        float ap_in_r = 0.5f * (c3 + c4);
+        float ap1_b = g_ap1_l[g_ap1_p];
+        float rl = -0.52f * ap_in_l + ap1_b;
+        g_ap1_l[g_ap1_p] = ap_in_l + 0.52f * ap1_b;
+        if (++g_ap1_p >= AP1_LEN) g_ap1_p = 0;
+
+        float ap2_b = g_ap2_r[g_ap2_p];
+        float rr = -0.52f * ap_in_r + ap2_b;
+        g_ap2_r[g_ap2_p] = ap_in_r + 0.52f * ap2_b;
+        if (++g_ap2_p >= AP2_LEN) g_ap2_p = 0;
+
+        float cloud_g = 0.45f + cloud_base * 0.50f;
+        sl += rl * eff_rev * cloud_g;
+        sr += rr * eff_rev * cloud_g;
+
+        /* HOME 2/2 Master Stage: TILT EQ + M/S WIDTH + PUNCH */
+        if (fabsf(tilt_amt) > 0.01f) {
+            g_tilt_lp_l += (sl - g_tilt_lp_l) * 0.085f;
+            g_tilt_lp_r += (sr - g_tilt_lp_r) * 0.085f;
+            float hi_l = sl - g_tilt_lp_l, hi_r = sr - g_tilt_lp_r;
+            sl = g_tilt_lp_l * (1.0f - tilt_amt * 0.35f) + hi_l * (1.0f + tilt_amt * 0.45f);
+            sr = g_tilt_lp_r * (1.0f - tilt_amt * 0.35f) + hi_r * (1.0f + tilt_amt * 0.45f);
+        }
+        float w_eff = clampf(width_base + mod[23] * 0.65f, 0.0f, 2.2f);
+        float mid = 0.5f * (sl + sr);
+        float side = 0.5f * (sl - sr) * w_eff;
+        sl = mid + side;
+        sr = mid - side;
+        if (punch_amt > 0.01f) {
+            float p_drv = 1.0f + punch_amt * 0.95f;
+            sl = tanhf(sl * p_drv) * (1.0f / (0.78f + 0.22f * p_drv));
+            sr = tanhf(sr * p_drv) * (1.0f / (0.78f + 0.22f * p_drv));
+        }
+
+        /* Master gain + soft limiter */
         float ml = soft_clip(sl * g_gain);
         float mr = soft_clip(sr * g_gain);
         out_lr[i * 2]     = ml;
@@ -608,8 +1185,8 @@ static void render_block(float *out_lr, int frames) {
             g_scope_pos = sp + 1;
         }
     }
+
     g_peak_lvl = peak;
-    /* Smooth envelope follower (~180 ms release) so 45 FPS visuals catch every transient */
     if (peak > g_peak_env) g_peak_env = peak;
     else g_peak_env *= 0.962f;
     if (g_peak_env < 0.002f) g_peak_env = 0.0f;
@@ -712,8 +1289,20 @@ void mp_boot(void) {
     memset(g_drum_hits, 0, sizeof(g_drum_hits));
     memset(g_delay_l, 0, sizeof(g_delay_l));
     memset(g_delay_r, 0, sizeof(g_delay_r));
-    memset(g_rev_l, 0, sizeof(g_rev_l));
-    memset(g_rev_r, 0, sizeof(g_rev_r));
+    memset(g_c1_l, 0, sizeof(g_c1_l));
+    memset(g_c2_l, 0, sizeof(g_c2_l));
+    memset(g_c3_r, 0, sizeof(g_c3_r));
+    memset(g_c4_r, 0, sizeof(g_c4_r));
+    memset(g_ap1_l, 0, sizeof(g_ap1_l));
+    memset(g_ap2_r, 0, sizeof(g_ap2_r));
+    memset(g_shim_buf, 0, sizeof(g_shim_buf));
+    memset(g_lfo_phase, 0, sizeof(g_lfo_phase));
+    memset(g_lfo_sh, 0, sizeof(g_lfo_sh));
+    g_dly_lp_l = g_dly_lp_r = 0.0f;
+    g_c1_lp = g_c2_lp = g_c3_lp = g_c4_lp = 0.0f;
+    g_tilt_lp_l = g_tilt_lp_r = 0.0f;
+    g_gate_env = 1.0f;
+    g_duck_env = 0.0f;
     g_chime_idx = (int)(now_us() % 6);
     g_chime_pos = 0;
     g_chime_note = 0;
@@ -755,6 +1344,16 @@ float mp_get_param(int idx) {
     return g_params[idx];
 }
 
+void mp_set_drum_voice_param(int voice, int kind, float value) {
+    if (voice < 0 || voice >= DRUM_VOICES) return;
+    pthread_mutex_lock(&g_lock);
+    if (kind == 0) g_drum_tune[voice] = clampf(value, -12.0f, 12.0f);
+    else if (kind == 1) g_drum_decay[voice] = clampf(value, 25.0f, 200.0f);
+    else if (kind == 2) g_drum_tone[voice] = clampf(value, 0.0f, 100.0f);
+    else if (kind == 3) g_drum_vol[voice] = clampf(value / 100.0f, 0.0f, 1.0f);
+    pthread_mutex_unlock(&g_lock);
+}
+
 void mp_aftertouch(int pressure) {
     pthread_mutex_lock(&g_lock);
     g_aftertouch = clampf((float)pressure / 127.0f, 0.0f, 1.0f);
@@ -767,13 +1366,13 @@ static void note_track_locked(int midi, int vel, int track) {
 
     if (vel > 0) {
         if (track == 0 && (vmode == 1 || vmode == 2)) {
-            /* MONO / LEGATO on Synth track with note stack */
             if (g_mono_top < 16) g_mono_stack[g_mono_top++] = midi;
             Voice *v = &g_voices[0];
             int already = (v->active && v->track == 0 && v->held && v->env_stage != 4);
             if (!v->active || v->track != 0) {
                 memset(v, 0, sizeof(*v));
                 v->cur_midi = (g_params[P_GLIDE] > 0.5f) ? g_last_midi : (float)midi;
+                v->drift_seed = frand();
             }
             v->active = 1;
             v->held = 1;
@@ -783,6 +1382,7 @@ static void note_track_locked(int midi, int vel, int track) {
             if (vmode == 1 || !already) {
                 v->env_stage = 1;
                 v->fenv_stage = 1;
+                ks_excite(v, midi);
             }
             v->age = g_voice_age++;
             g_last_midi = (float)midi;
@@ -810,17 +1410,18 @@ static void note_track_locked(int midi, int vel, int track) {
         v->track = track;
         v->midi = midi;
         v->cur_midi = (g_params[P_GLIDE] > 0.5f && track == 0) ? g_last_midi : (float)midi;
+        v->drift_seed = frand();
         v->vel = clampf((float)vel / 127.0f, 0.05f, 1.0f);
         v->env_stage = 1;
         v->fenv_stage = 1;
         v->age = g_voice_age++;
+        ks_excite(v, midi);
         if (track == 0) g_last_midi = (float)midi;
         g_last_note_midi = midi;
         float np = clampf((float)vel / 127.0f, 0.25f, 1.0f);
         if (np > g_note_pulse) g_note_pulse = np;
     } else {
         if (track == 0 && (vmode == 1 || vmode == 2)) {
-            /* Remove released note from mono stack */
             int w = 0;
             for (int r = 0; r < g_mono_top; r++) {
                 if (g_mono_stack[r] != midi) g_mono_stack[w++] = g_mono_stack[r];
@@ -861,7 +1462,7 @@ void mp_note(int midi, int vel) {
 void mp_set_playing(int playing) {
     pthread_mutex_lock(&g_lock);
     g_playing = playing ? 1 : 0;
-    if (playing) { g_cur_step = 15; g_step_accum = 999999.0f; }
+    if (playing) { g_cur_step = 15; g_step_accum = 999999.0f; g_gate_phase = 0.0f; }
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -901,9 +1502,7 @@ void mp_get_reactive(float *out_4) {
 
 void mp_get_drum_levels(float *out_8) {
     if (!out_8) return;
-    for (int i = 0; i < DRUM_VOICES; i++) {
-        out_8[i] = g_drum_levels[i];
-    }
+    for (int i = 0; i < DRUM_VOICES; i++) out_8[i] = g_drum_levels[i];
 }
 
 void mp_all_notes_off(void) {
@@ -924,9 +1523,7 @@ void mp_all_notes_off(void) {
 void mp_get_scope(float *out_128) {
     if (!out_128) return;
     uint32_t head = g_scope_pos;
-    for (int i = 0; i < 128; i++) {
-        out_128[i] = g_scope[(head + i) & 127];
-    }
+    for (int i = 0; i < 128; i++) out_128[i] = g_scope[(head + i) & 127];
 }
 
 void mp_stats(uint32_t *out_5) {
@@ -938,3 +1535,10 @@ void mp_stats(uint32_t *out_5) {
     out_5[4] = (uint32_t)(g_peak_lvl * 100.0f);
     g_worst_us = 0;
 }
+
+#ifdef NO_ALSA
+/* Test helper for automated offline audio verification */
+void mp_test_render(float *out_lr, int frames) {
+    render_block(out_lr, frames);
+}
+#endif

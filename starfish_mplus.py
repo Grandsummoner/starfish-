@@ -56,8 +56,20 @@ P_DELAY_MIX, P_DELAY_TIME, P_REVERB, P_DRIVE = 24, 25, 26, 27
 P_SYNTH_LVL, P_DRUM_LVL, P_DRUM_KIT, P_BPM = 28, 29, 30, 31
 P_VOICE_MODE, P_GLIDE, P_AT_DEST, P_POLY_MAX = 32, 33, 34, 35
 P_PROG_LVL, P_ARP_LVL, P_OSC_BAL, P_OSC2_SEMI, P_SPREAD = 36, 37, 38, 39, 40
+# v9: FX, Master Stage, Synth/Filter extensions, 4 LFOs, Swarm, Swing, Sidechain, Drum Bus
+P_SHIMMER, P_CLOUD, P_FEEDBACK, P_SPACE_ERA, P_SAT_MODE = 41, 42, 43, 44, 45
+P_GATE_SHAPE, P_GATE_DEPTH, P_GATE_SMOOTH, P_GATE_RATE = 46, 47, 48, 49
+P_TILT, P_WIDTH, P_PUNCH = 50, 51, 52
+P_SUB_WAVE, P_RING_MOD, P_OSC_SYNC, P_FM_AMT, P_UNI_PAN = 53, 54, 55, 56, 57
+P_F_BALANCE, P_F_KEYFOLLOW, P_F2_ENV, P_VEL_SENS = 58, 59, 60, 61
+P_LFO1_WAVE, P_LFO1_TARGET = 62, 63
+P_LFO2_RATE, P_LFO2_DEPTH, P_LFO2_WAVE, P_LFO2_TARGET = 64, 65, 66, 67
+P_LFO3_RATE, P_LFO3_DEPTH, P_LFO3_WAVE, P_LFO3_TARGET = 68, 69, 70, 71
+P_LFO4_RATE, P_LFO4_DEPTH, P_LFO4_WAVE, P_LFO4_TARGET = 72, 73, 74, 75
+P_SWARM_DEPTH, P_SWARM_RATE = 76, 77
+P_SWING, P_DUCK_AMT, P_DUCK_SRC, P_DUCK_REL, P_DRM_BUS = 78, 79, 80, 81, 82
 
-# Page IDs matching native/starfish_gfx.c (v5)
+# Page IDs matching native/starfish_gfx.c (v9)
 PG_HOME, PG_FX, PG_SEL, PG_ENV, PG_LFO, PG_EDIT, PG_GLO, PG_ARP, PG_SEQ, PG_SAVE, PG_LOCK = range(11)
 PAGE_IDS = {
     "HOME": PG_HOME, "FX": PG_FX, "SEL": PG_SEL, "ENV": PG_ENV, "LFO": PG_LFO,
@@ -66,18 +78,23 @@ PAGE_IDS = {
 }
 
 DEFAULT_PAGE_SUBS = {
-    "HOME": ["PATCH PERF", "PATCH STAGE", "GLOBAL MIX"],
+    "HOME": ["PATCH PERF", "PATCH STAGE"],
     "FX":   ["FX RACK", "DLY & SAT", "TRANCE GATE"],
     "SEL":  ["FILTER ARCH", "FILTER MOD"],
     "ENV":  ["AMP ENV", "FILTER ENV"],
-    "LFO":  ["LFO 1 MATRIX", "LFO 2 MATRIX", "SWARM & DET"],
+    "LFO":  ["LFO 1 MATRIX", "LFO 2 MATRIX", "LFO 3 MATRIX", "LFO 4 MATRIX", "SWARM & DET"],
     "EDIT": ["OSC & UNI", "SUB & NOI", "SYNC & DRV"],
     "GLO":  ["SCALE & TEMPO", "UI & VOICE", "RANDOM", "MIDI & BT I/O"],
     "ARP":  ["ARP SETUP", "ARP GROOVE", "PROGRESSIONS"],
     "SEQ":  ["DRUM VOX", "EUCLID & GRV", "DRUM LOOP", "SIDECHAIN"],
-    "SAVE": ["BANK X 128"],
     "LOCK": ["LIVE MEMORY"],
 }
+DEFAULT_ENGINES = [
+    "HYPERSAW", "SAW", "PWM", "TRIANGLE", "SYNC", "WAVETABL",
+    "2-OP FM", "WAVEFOLD", "SUPERSQR", "FORMANT", "CHORD", "PLUCK",
+]
+CHORD_ENG_NAMES = ["OCTAVE", "FIFTH", "MINOR", "MAJOR", "MIN 7", "MAJ 7", "SUS2", "SUS4"]
+VOWEL_NAMES = ["A", "E", "I", "O", "U"]
 FILTER_NAMES = ["LOWPASS", "BANDPASS", "HIGHPASS", "NOTCH"]
 ROUTE_NAMES = ["SERIAL", "PARALLEL", "SPLIT"]
 SUB_WAVES = ["SQUARE", "SINE", "TRI"]
@@ -85,8 +102,12 @@ SPACE_ERAS = ["PLATE", "HALL", "COSMOS", "ARENA", "FREEZE"]
 SAT_NAMES = ["SOFT", "TUBE", "HARD", "OFF"]
 GATE_SHAPES = ["OFF", "1/16 PMP", "TRANCE 1", "TRANCE 2", "SIDECHN", "STUTTER", "EURO", "TRIPLET", "OFFBEAT", "GALLOP", "SYNCOP", "HLD CHOP"]
 GATE_RATES = ["1/8", "1/16", "1/16T", "1/32"]
-LFO_WAVES = ["SINE", "TRI", "SAW", "S&H"]
-LFO_TARGETS = ["FLT1 CUT", "FLT2 CUT", "PITCH", "AMP", "PAN", "PW", "DETUNE", "RESO", "FX MIX", "DRIVE", "FM", "RING", "SUB", "NOISE", "SHIM", "SPREAD"]
+LFO_WAVES = ["SINE", "TRI", "SAW", "SQR", "RMP DN", "S&H"]
+LFO_TARGETS = [
+    "FLT1 CUT", "FLT2 CUT", "PITCH", "AMP", "PAN", "PW", "DETUNE", "RESO",
+    "FX MIX", "DRIVE", "FM", "RING", "SUB", "NOISE", "SHIM", "SPREAD",
+    "OSC BAL", "OSC2 PT", "F BAL", "F2 RESO", "DLY TIME", "GATE DEP", "CLOUD", "WIDTH",
+]
 # Exact OG Grandsummoner/starfish enums
 ARP_MODES = ["UP", "DOWN", "UP/DN", "RAND", "RND WLK", "ORDER", "ROTATE(S)", "ROTATE(M)", "ROTATE(F)"]
 ARP_RATES = ["1/4", "1/4T", "1/8", "1/8D", "1/8T", "1/16", "1/16D", "1/16T", "1/32", "1/32T"]
@@ -161,14 +182,20 @@ BUTTON_TO_PAGE = {
     "BUTTON_5": "EDIT", "BUTTON_6": "GLO", "BUTTON_7": "ARP", "BUTTON_8": "SEQ",
     "STEP": "SEQ",  # Hardware STEP button also opens SEQ Drum Grid mode
 }
-# 8 Group / vertical buttons mapped directly to drum voices 0..7
+# 8 Group / vertical buttons mapped directly to drum voices 0..7 (broad NI alias matching)
 GROUP_TO_DRUM = {
     "GROUP_A": 0, "GROUP_B": 1, "GROUP_C": 2, "GROUP_D": 3,
     "GROUP_E": 4, "GROUP_F": 5, "GROUP_G": 6, "GROUP_H": 7,
+    "GROUPA": 0, "GROUPB": 1, "GROUPC": 2, "GROUPD": 3,
+    "GROUPE": 4, "GROUPF": 5, "GROUPG": 6, "GROUPH": 7,
+    "GRP_A": 0, "GRP_B": 1, "GRP_C": 2, "GRP_D": 3,
+    "GRP_E": 4, "GRP_F": 5, "GRP_G": 6, "GRP_H": 7,
     "GROUP_1": 0, "GROUP_2": 1, "GROUP_3": 2, "GROUP_4": 3,
     "GROUP_5": 4, "GROUP_6": 5, "GROUP_7": 6, "GROUP_8": 7,
     "A": 0, "B": 1, "C": 2, "D": 3, "E": 4, "F": 5, "G": 6, "H": 7,
 }
+FIXED_VEL_ALIASES = ("FIXED_VEL", "FIXED_VELOCITY", "FIX_VEL", "FIX_VELOCITY", "FIXEDVEL", "FIXED")
+MIXER_ALIASES = ("MIXER", "MIX", "CHANNEL_MIX", "MIXER_VIEW")
 # Distinct NI LED colour attribute names for the 16 LOCK slots
 LOCK_LED_NAMES = [
     "LED_CYAN", "LED_TEAL", "LED_GREEN", "LED_LIME",
@@ -422,6 +449,17 @@ class StarfishGfxState(ctypes.Structure):
         # v7: per-voice drum levels for animated SEQ band & smooth vis_phase
         ("drum_hits", ctypes.c_float * 8),
         ("vis_phase", ctypes.c_float),
+        # v8: dedicated MIXER overlay & FIXED VEL indicator
+        ("mixer_open", ctypes.c_int32),
+        ("fixed_vel", ctypes.c_int32),
+        # v9: 4 independent LFOs + 24 target names
+        ("lfo3_rate", ctypes.c_float),
+        ("lfo3_depth", ctypes.c_float),
+        ("lfo4_rate", ctypes.c_float),
+        ("lfo4_depth", ctypes.c_float),
+        ("lfo3_wave", ctypes.c_int32),
+        ("lfo4_wave", ctypes.c_int32),
+        ("lfo_tgt_name", ctypes.c_char * 12),
     ]
 
 
@@ -596,8 +634,12 @@ class StarfishApp:
         self.lib = lib
         self.data = data
         self.log = log
-        self.engines = data.get("engines", ["HYPERSAW", "SAW", "PWM", "TRIANGLE", "SYNC", "WAVETABL"])
-        self.osc_order = data.get("oscOrder", [0, 1, 2, 5, 4, 3])
+        self.engines = list(data.get("engines", DEFAULT_ENGINES))
+        if len(self.engines) < len(DEFAULT_ENGINES):
+            self.engines = list(DEFAULT_ENGINES)
+        self.osc_order = list(data.get("oscOrder", list(range(len(self.engines)))))
+        if len(self.osc_order) < len(self.engines):
+            self.osc_order = list(range(len(self.engines)))
         self.banks = data.get("banks", [{"id": "A"}])
         self.presets = data.get("presets", [])
         self.page_names = data.get("pageNames", DEFAULT_PAGE_SUBS)
@@ -612,12 +654,30 @@ class StarfishApp:
         self.sub_idx = {k: 0 for k in DEFAULT_PAGE_SUBS}
         self.preset_idx = 0
         self.browser_open = False
-        self.octave = 4
+        self.mixer_open = False
+        self.fixed_vel = False
+        self.save_flash_until = 0.0
+        self.base_gain = 1.6
+        self.octave = 0  # v9: -3 to +3 (0 = C4)
         self.playing = False
         self.sel_drum = 0
+        self.drum_params = [{"tune": 0, "decay": 100.0, "tone": 60.0, "level": 90.0} for _ in range(8)]
         self.drum_kit = 0
         self.drum_pat = 0
         self.bpm = 120
+        # Build ordered populated banks (e.g., A..I) for fast 4D encoder LEFT/RIGHT bank jumping
+        self.bank_list = []
+        seen_banks = set()
+        for pi, pr in enumerate(self.presets):
+            bid = str(pr.get("bank", "A")).upper()
+            if bid not in seen_banks:
+                seen_banks.add(bid)
+                bname = bid
+                for bobj in self.banks:
+                    if str(bobj.get("id", "")).upper() == bid:
+                        bname = str(bobj.get("name", bid))
+                        break
+                self.bank_list.append((bid, bname, pi))
         self.vis_kit = 0   # 0..29 = 30 kits, 30 = AUTO
         self.vis_intens = 48  # K2: SPEED (0% almost static -> 100% lively)
         self.vis_hue = 0      # K3: COLOR (0..360 deg palette rotation)
@@ -645,16 +705,28 @@ class StarfishApp:
         self.knob_time = [0.0] * 8
         self.knob_speed = [0.0] * 8
         self.btn_down = set()
+        btn_upper = {k.upper(): v for k, v in nimh.BUTTON_NUMBER.items()}
         self.button_map = {}
         for k, v in BUTTON_TO_PAGE.items():
-            if k in nimh.BUTTON_NUMBER:
-                self.button_map[nimh.BUTTON_NUMBER[k]] = v
+            b = btn_upper.get(k.upper())
+            if b is not None:
+                self.button_map[b] = v
         self.group_map = {}
         for k, v in GROUP_TO_DRUM.items():
-            b = nimh.BUTTON_NUMBER.get(k)
-            if b is not None and b not in self.group_map:
+            b = btn_upper.get(k.upper())
+            if b is not None and b not in self.button_map and b not in self.group_map:
                 self.group_map[b] = v
-        self.file_bits = [b for b in (getattr(nimh, "FILE", None), nimh.BUTTON_NUMBER.get("FILE")) if b is not None]
+        self.fixed_vel_bits = []
+        for k in FIXED_VEL_ALIASES:
+            b = btn_upper.get(k)
+            if b is not None and b not in self.fixed_vel_bits:
+                self.fixed_vel_bits.append(b)
+        self.mixer_bits = []
+        for k in MIXER_ALIASES:
+            b = btn_upper.get(k)
+            if b is not None and b not in self.mixer_bits:
+                self.mixer_bits.append(b)
+        self.file_bits = [b for b in (getattr(nimh, "FILE", None), btn_upper.get("FILE")) if b is not None]
         self.unknown_btn_logs = 0
 
         self.params = {
@@ -680,6 +752,8 @@ class StarfishApp:
             "sub_wave": 0, "ring_mod": 0.0, "osc_sync": 0, "fm_amt": 0.0, "uni_pan": 65.0,
             "lfo_target": 0, "lfo_wave": 0,
             "lfo2_rate": 1.8, "lfo2_depth": 0.0, "lfo2_target": 4, "lfo2_wave": 0,
+            "lfo3_rate": 0.6, "lfo3_depth": 0.0, "lfo3_target": 6, "lfo3_wave": 1,
+            "lfo4_rate": 4.2, "lfo4_depth": 0.0, "lfo4_target": 1, "lfo4_wave": 5,
             "swarm_depth": 20.0, "swarm_rate": 16.0, "glide": 8.0,
             "arp_on": 0, "arp_latch": 0, "arp_mode": 2, "arp_rate": 5,
             "arp_oct": 2, "arp_density": 100.0, "arp_gate": 72.0, "arp_accent": 35.0,
@@ -687,7 +761,7 @@ class StarfishApp:
             "drum_tune": 0, "drum_decay": 100.0, "drum_tone": 60.0, "drum_level": 90.0,
             "euc_hits": 4, "euc_rot": 0, "swing": 50.0,
             "view_bar": 0, "drm_loop": 3, "bar_view": 0, "auto_fill": 0,
-            "duck_amt": 87.0, "duck_src": 0, "duck_rel": 320.0, "drm_bus": 1,
+            "duck_amt": 45.0, "duck_src": 0, "duck_rel": 220.0, "drm_bus": 1,
             "root": 0, "scale": 2, "chord": 0,
             "theme": 1, "voice_mode": 0, "poly": 8, "at_dest": 0,
             "rand_style": 0, "rand_count": 0, "rand_chaos": 60.0, "save_slot": 0,
@@ -782,7 +856,8 @@ class StarfishApp:
             self.ui["arp_on"] = 1
         self.bpm = int(snap.get("bpm", self.bpm))
         self.set_param(P_BPM, float(self.bpm))
-        self.octave = max(1, min(7, int(snap.get("octave", self.octave))))
+        raw_oct = int(snap.get("octave", self.octave))
+        self.octave = max(-3, min(3, raw_oct))
         self.preset_idx = int(snap.get("preset_idx", self.preset_idx)) % max(1, len(self.presets))
         if "vis_kit" in snap:
             self.vis_kit = int(snap["vis_kit"]) % (len(self.vis_palettes) + 1)
@@ -794,6 +869,29 @@ class StarfishApp:
                     self.lib.mp_set_drum_step(v, s, 1 if row[s] else 0)
         self._sync_extra_dsp()
 
+    def apply_master_gain(self):
+        db = max(-12.0, min(12.0, float(self.ui.get("gain_db", 0.0))))
+        lin = max(0.05, min(4.0, float(self.base_gain) * (10.0 ** (db / 20.0))))
+        self.lib.mp_set_gain(ctypes.c_float(lin))
+
+    def _sync_drum_ui_from_voice(self):
+        dp = self.drum_params[self.sel_drum & 7]
+        self.ui["drum_tune"] = dp["tune"]
+        self.ui["drum_decay"] = dp["decay"]
+        self.ui["drum_tone"] = dp["tone"]
+        self.ui["drum_level"] = dp["level"]
+
+    def _push_drum_voice_params(self, voice=None):
+        if not hasattr(self.lib, "mp_set_drum_voice_param"):
+            return
+        vs = range(8) if voice is None else [voice & 7]
+        for v in vs:
+            dp = self.drum_params[v]
+            self.lib.mp_set_drum_voice_param(v, 0, ctypes.c_float(float(dp["tune"])))
+            self.lib.mp_set_drum_voice_param(v, 1, ctypes.c_float(float(dp["decay"])))
+            self.lib.mp_set_drum_voice_param(v, 2, ctypes.c_float(float(dp["tone"])))
+            self.lib.mp_set_drum_voice_param(v, 3, ctypes.c_float(float(dp["level"])))
+
     def _sync_extra_dsp(self):
         self.set_param(P_VOICE_MODE, int(self.ui["voice_mode"]) % 3)
         self.set_param(P_GLIDE, float(self.ui["glide"]))
@@ -804,15 +902,80 @@ class StarfishApp:
         self.set_param(P_OSC_BAL, float(self.ui["osc_bal"]))
         self.set_param(P_OSC2_SEMI, float(self.ui["osc2_semi"]))
         self.set_param(P_SPREAD, float(self.ui["spread"]))
+        # v9 FX & Master Stage
+        self.set_param(P_SHIMMER, float(self.ui["shimmer"]))
+        self.set_param(P_CLOUD, float(self.ui["cloud"]))
+        self.set_param(P_FEEDBACK, float(self.ui["feedback"]))
+        self.set_param(P_SPACE_ERA, float(int(self.ui["space_era"]) % len(SPACE_ERAS)))
+        self.set_param(P_SAT_MODE, float(int(self.ui["sat_mode"]) & 3))
+        self.set_param(P_GATE_SHAPE, float(int(self.ui["gate_shape"]) % len(GATE_SHAPES)))
+        self.set_param(P_GATE_DEPTH, float(self.ui["gate_depth"]))
+        self.set_param(P_GATE_SMOOTH, float(self.ui["gate_smooth"]))
+        self.set_param(P_GATE_RATE, float(int(self.ui["gate_rate"]) & 3))
+        self.set_param(P_TILT, float(self.ui["tilt"]))
+        self.set_param(P_WIDTH, float(self.ui["width"]))
+        self.set_param(P_PUNCH, float(self.ui["punch"]))
+        # v9 Synth & Filter extensions
+        self.set_param(P_SUB_WAVE, float(int(self.ui["sub_wave"]) % 3))
+        self.set_param(P_RING_MOD, float(self.ui["ring_mod"]))
+        self.set_param(P_OSC_SYNC, float(1 if self.ui["osc_sync"] else 0))
+        self.set_param(P_FM_AMT, float(self.ui["fm_amt"]))
+        self.set_param(P_UNI_PAN, float(self.ui["uni_pan"]))
+        self.set_param(P_F_BALANCE, float(self.ui["f_balance"]))
+        self.set_param(P_F_KEYFOLLOW, float(self.ui["f_keyfollow"]))
+        self.set_param(P_F2_ENV, float(self.ui["f2_env"]))
+        self.set_param(P_VEL_SENS, float(self.ui["vel_sens"]))
+        # v9 4-LFO matrix & Swarm
+        self.set_param(P_LFO1_WAVE, float(int(self.ui["lfo_wave"]) % len(LFO_WAVES)))
+        self.set_param(P_LFO1_TARGET, float(int(self.ui["lfo_target"]) % len(LFO_TARGETS)))
+        self.set_param(P_LFO2_RATE, float(self.ui["lfo2_rate"]))
+        self.set_param(P_LFO2_DEPTH, float(self.ui["lfo2_depth"]))
+        self.set_param(P_LFO2_WAVE, float(int(self.ui["lfo2_wave"]) % len(LFO_WAVES)))
+        self.set_param(P_LFO2_TARGET, float(int(self.ui["lfo2_target"]) % len(LFO_TARGETS)))
+        self.set_param(P_LFO3_RATE, float(self.ui["lfo3_rate"]))
+        self.set_param(P_LFO3_DEPTH, float(self.ui["lfo3_depth"]))
+        self.set_param(P_LFO3_WAVE, float(int(self.ui["lfo3_wave"]) % len(LFO_WAVES)))
+        self.set_param(P_LFO3_TARGET, float(int(self.ui["lfo3_target"]) % len(LFO_TARGETS)))
+        self.set_param(P_LFO4_RATE, float(self.ui["lfo4_rate"]))
+        self.set_param(P_LFO4_DEPTH, float(self.ui["lfo4_depth"]))
+        self.set_param(P_LFO4_WAVE, float(int(self.ui["lfo4_wave"]) % len(LFO_WAVES)))
+        self.set_param(P_LFO4_TARGET, float(int(self.ui["lfo4_target"]) % len(LFO_TARGETS)))
+        self.set_param(P_SWARM_DEPTH, float(self.ui["swarm_depth"]))
+        self.set_param(P_SWARM_RATE, float(self.ui["swarm_rate"]))
+        # v9 Drums / Swing / Sidechain / Drum Bus
+        self.set_param(P_SWING, float(self.ui["swing"]))
+        self.set_param(P_DUCK_AMT, float(self.ui["duck_amt"]))
+        self.set_param(P_DUCK_SRC, float(int(self.ui["duck_src"]) & 3))
+        self.set_param(P_DUCK_REL, float(self.ui["duck_rel"]))
+        self.set_param(P_DRM_BUS, float(int(self.ui["drm_bus"]) & 3))
+        self._push_drum_voice_params()
+        self.apply_master_gain()
+
+    def jump_bank(self, step):
+        if not self.bank_list:
+            return
+        cur_bid = str(self.presets[self.preset_idx].get("bank", "A")).upper() if self.presets else "A"
+        cur_bi = 0
+        for i, (bid, _, _) in enumerate(self.bank_list):
+            if bid == cur_bid:
+                cur_bi = i
+                break
+        nxt_bi = (cur_bi + (1 if step > 0 else -1)) % len(self.bank_list)
+        bid, bname, first_idx = self.bank_list[nxt_bi]
+        self.ui["bank_idx"] = nxt_bi
+        self.apply_preset(first_idx, silent=True)
+        self.show_hud(f"BANK {bid}: {bname[:16]}", 1.2)
 
     def save_bank_x_slot(self, slot):
         slot = max(0, min(BANK_X_SLOTS - 1, int(slot)))
         snap = self.capture_snapshot()
         self.bank_x[str(slot)] = snap
         self._save_json_dict(BANK_X_PATH, self.bank_x)
+        self.save_flash_until = time.monotonic() + 0.6
         self.show_hud(f"SAVED BANK X{slot:03d}", 1.3)
 
     def memorise_or_recall(self):
+        self.save_flash_until = time.monotonic() + 0.6
         if self.mem_snap is None:
             self.mem_snap = self.capture_snapshot()
             self.show_hud("MEMORISED | HOME+SAVE", 1.3)
@@ -1026,7 +1189,10 @@ class StarfishApp:
         self.arp_step_idx += 1
 
     def subs_for(self, page):
-        return self.page_names.get(page, DEFAULT_PAGE_SUBS.get(page, [page]))
+        subs = self.page_names.get(page, DEFAULT_PAGE_SUBS.get(page, [page]))
+        if page == "HOME" and len(subs) > 2:
+            return subs[:2]
+        return subs
 
     def cur_sub(self, page=None):
         pg = page or self.page
@@ -1079,6 +1245,8 @@ class StarfishApp:
             ("glide", "glide"), ("patchGainDb", "gain_db"),
             ("tiltEq", "tilt"), ("msWidth", "width"), ("punch", "punch"),
         )
+        self.ui["lfo3_depth"] = 0.0
+        self.ui["lfo4_depth"] = 0.0
         for pk, uk in ui_map:
             if pk in p and p[pk] is not None:
                 self.ui[uk] = p[pk]
@@ -1157,12 +1325,26 @@ class StarfishApp:
                         ("FM AMT", "ui", "fm_amt", 0, 100, "%"),
                         ("UNI PAN", "ui", "uni_pan", 0, 100, "%"),
                         ("DRIVE", "p", P_DRIVE, 0, 100, "%")]
-            ow = int(self.params[P_OSC_WAVE]) % 6
-            lbl3 = "WT POS" if ow == 5 else ("PULSE W" if ow == 2 else "SPREAD")
-            key3 = ("p", P_PW) if ow in (2, 5) else ("ui", "spread")
+            ow = int(self.params[P_OSC_WAVE]) % len(self.engines)
+            if ow == 2:
+                k3 = ("PULSE W", "p", P_PW, 5, 95, "%")
+            elif ow == 5:
+                k3 = ("WT POS", "p", P_PW, 0, 100, "%")
+            elif ow == 6:
+                k3 = ("FM INDEX", "p", P_PW, 0, 100, "%")
+            elif ow == 7:
+                k3 = ("FOLD AMT", "p", P_PW, 0, 100, "%")
+            elif ow == 9:
+                k3 = ("VOWEL", "p", P_PW, 0, 100, "VW")
+            elif ow == 10:
+                k3 = ("CHORD TP", "p", P_PW, 0, 100, "CTY")
+            elif ow == 11:
+                k3 = ("DAMPING", "p", P_PW, 0, 100, "%")
+            else:
+                k3 = ("SPREAD", "ui", "spread", 0, 100, "%")
             return [("OSC BAL", "ui", "osc_bal", 0, 100, "%"),
                     ("OSC2 PITCH", "ui", "osc2_semi", -24, 24, "SM"),
-                    (lbl3, key3[0], key3[1], 0, 100, "%"),
+                    k3,
                     ("UNISON", "p", P_UNISON, 1, 5, "V")]
         if page == "ENV":
             if sub == 1:
@@ -1175,20 +1357,32 @@ class StarfishApp:
                     ("SUSTAIN", "p", P_SUS, 0, 100, "%"),
                     ("RELEASE", "p", P_REL, 0, 100, "MA")]
         if page == "LFO":
+            max_lt = len(LFO_TARGETS) - 1
+            max_lw = len(LFO_WAVES) - 1
             if sub == 1:
                 return [("RATE", "ui", "lfo2_rate", 0.1, 20.0, "HF"),
                         ("DEPTH", "ui", "lfo2_depth", 0, 100, "%"),
-                        ("DEST", "ui", "lfo2_target", 0, 15, "LT"),
-                        ("SHAPE", "ui", "lfo2_wave", 0, 3, "LW")]
+                        ("DEST", "ui", "lfo2_target", 0, max_lt, "LT"),
+                        ("SHAPE", "ui", "lfo2_wave", 0, max_lw, "LW")]
             if sub == 2:
+                return [("RATE", "ui", "lfo3_rate", 0.1, 20.0, "HF"),
+                        ("DEPTH", "ui", "lfo3_depth", 0, 100, "%"),
+                        ("DEST", "ui", "lfo3_target", 0, max_lt, "LT"),
+                        ("SHAPE", "ui", "lfo3_wave", 0, max_lw, "LW")]
+            if sub == 3:
+                return [("RATE", "ui", "lfo4_rate", 0.1, 20.0, "HF"),
+                        ("DEPTH", "ui", "lfo4_depth", 0, 100, "%"),
+                        ("DEST", "ui", "lfo4_target", 0, max_lt, "LT"),
+                        ("SHAPE", "ui", "lfo4_wave", 0, max_lw, "LW")]
+            if sub == 4:
                 return [("SWARM", "ui", "swarm_depth", 0, 100, "%"),
                         ("SWM RATE", "ui", "swarm_rate", 1, 80, "SR"),
                         ("GLIDE", "ui", "glide", 0, 85, "B"),
                         ("DETUNE", "p", P_DETUNE, 0, 100, "CT")]
             return [("RATE", "p", P_LFO_RATE, 0.1, 20.0, "HF"),
                     ("DEPTH", "p", P_LFO_DEPTH, 0, 100, "%"),
-                    ("DEST", "ui", "lfo_target", 0, 15, "LT"),
-                    ("SHAPE", "ui", "lfo_wave", 0, 3, "LW")]
+                    ("DEST", "ui", "lfo_target", 0, max_lt, "LT"),
+                    ("SHAPE", "ui", "lfo_wave", 0, max_lw, "LW")]
         if page == "ARP":
             if sub == 1:
                 return [("OCTAVES", "ui", "arp_oct", 1, 4, "OC"),
@@ -1244,27 +1438,23 @@ class StarfishApp:
                     ("SCALE", "ui", "scale", 0, len(SCALE_NAMES) - 1, "SC"),
                     ("CHORD", "ui", "chord", 0, len(CHORD_NAMES) - 1, "CR"),
                     ("TEMPO", "p", P_BPM, 60, 200, "BPM")]
-        if page == "SAVE":
-            return [("BANK X", "ui", "save_slot", 0, BANK_X_SLOTS - 1, "SL"),
-                    ("BANK", "ui", "bank_idx", 0, max(0, len(self.banks) - 1), "BK"),
-                    ("ROOT", "ui", "root", 0, 11, "RK"),
-                    ("PATCH GN", "ui", "gain_db", -12, 12, "DB")]
         if page == "LOCK":
             return [("LOCK MODE", "ui", "lock_action", 0, 2, "LA"),
                     ("MEM SLOT", "ui", "lock_slot", 0, LOCK_SLOTS - 1, "LS"),
                     ("QUANTIZE", "ui", "lock_quant", 0, 2, "LQ"),
                     ("GLIDE", "ui", "glide", 0, 85, "B")]
-        # HOME
+        # Dedicated M+ MIXER overlay (takes over Screen 1 K1-K4)
+        if page == "MIXER":
+            return [("SYNTH LVL", "p", P_SYNTH_LVL, 0, 100, "%"),
+                    ("PROG LVL", "ui", "prog_lvl", 0, 100, "%"),
+                    ("ARP LVL", "ui", "arp_lvl", 0, 100, "%"),
+                    ("DRM LVL", "p", P_DRUM_LVL, 0, 100, "%")]
+        # HOME (2 subpages: 1/2 PATCH PERF, 2/2 PATCH STAGE; GLOBAL MIX moved to MIXER button)
         if sub == 1:
             return [("PATCH GN", "ui", "gain_db", -12, 12, "DB"),
                     ("TILT EQ", "ui", "tilt", -7, 7, "TQ"),
                     ("M/S WIDTH", "ui", "width", 0, 200, "%"),
                     ("PUNCH", "ui", "punch", 0, 100, "%")]
-        if sub == 2:
-            return [("SYNTH LVL", "p", P_SYNTH_LVL, 0, 100, "%"),
-                    ("PROG LVL", "ui", "prog_lvl", 0, 100, "%"),
-                    ("ARP LVL", "ui", "arp_lvl", 0, 100, "%"),
-                    ("DRM LVL", "p", P_DRUM_LVL, 0, 100, "%")]
         return [("CUTOFF 1", "p", P_F1_CUTOFF, 40, 12500, "HZ"),
                 ("RESO 1", "p", P_F1_RES, 0, 100, "%"),
                 ("CUTOFF 2", "p", P_F2_CUTOFF, 40, 12500, "HZ"),
@@ -1317,8 +1507,10 @@ class StarfishApp:
         if unit == "SW": return SUB_WAVES[iv % len(SUB_WAVES)]
         if unit == "GS": return GATE_SHAPES[iv % len(GATE_SHAPES)]
         if unit == "GR": return GATE_RATES[iv & 3]
+        if unit == "VW": return VOWEL_NAMES[min(4, max(0, int(val / 25.0)))]
+        if unit == "CTY": return CHORD_ENG_NAMES[min(7, max(0, int(val * 0.0799)))]
         if unit == "LT": return LFO_TARGETS[iv % len(LFO_TARGETS)]
-        if unit == "LW": return LFO_WAVES[iv & 3]
+        if unit == "LW": return LFO_WAVES[iv % len(LFO_WAVES)]
         if unit == "AM": return ARP_MODES[iv % len(ARP_MODES)]
         if unit == "AR": return ARP_RATES[iv % len(ARP_RATES)]
         if unit == "PS": return PROG_STYLES[iv % len(PROG_STYLES)]
@@ -1362,7 +1554,8 @@ class StarfishApp:
     def on_knob(self, knob, delta):
         if not delta:
             return
-        specs = self.subpage_knobs(self.page, self.cur_sub()) if knob < 4 else self.active_k58()
+        k14_page = "MIXER" if self.mixer_open else self.page
+        specs = self.subpage_knobs(k14_page, 0 if self.mixer_open else self.cur_sub()) if knob < 4 else self.active_k58()
         label, kind, key, lo, hi, unit = specs[knob % 4]
         now = time.monotonic()
         idle = now - self.knob_time[knob]
@@ -1444,24 +1637,70 @@ class StarfishApp:
                 self.bpm = int(nv)
         else:
             self.ui[key] = nv
-            if key == "voice_mode":
-                self.set_param(P_VOICE_MODE, int(nv) % 3)
-            elif key == "glide":
-                self.set_param(P_GLIDE, float(nv))
-            elif key == "at_dest":
-                self.set_param(P_AT_DEST, int(nv) % 6)
-            elif key == "poly":
-                self.set_param(P_POLY_MAX, int(nv))
-            elif key == "prog_lvl":
-                self.set_param(P_PROG_LVL, float(nv))
-            elif key == "arp_lvl":
-                self.set_param(P_ARP_LVL, float(nv))
-            elif key == "osc_bal":
-                self.set_param(P_OSC_BAL, float(nv))
-            elif key == "osc2_semi":
-                self.set_param(P_OSC2_SEMI, float(nv))
-            elif key == "spread":
-                self.set_param(P_SPREAD, float(nv))
+            ui_to_dsp = {
+                "voice_mode": (P_VOICE_MODE, int(nv) % 3),
+                "glide": (P_GLIDE, float(nv)),
+                "at_dest": (P_AT_DEST, int(nv) % 6),
+                "poly": (P_POLY_MAX, int(nv)),
+                "prog_lvl": (P_PROG_LVL, float(nv)),
+                "arp_lvl": (P_ARP_LVL, float(nv)),
+                "osc_bal": (P_OSC_BAL, float(nv)),
+                "osc2_semi": (P_OSC2_SEMI, float(nv)),
+                "spread": (P_SPREAD, float(nv)),
+                "shimmer": (P_SHIMMER, float(nv)),
+                "cloud": (P_CLOUD, float(nv)),
+                "feedback": (P_FEEDBACK, float(nv)),
+                "space_era": (P_SPACE_ERA, int(nv) % len(SPACE_ERAS)),
+                "sat_mode": (P_SAT_MODE, int(nv) & 3),
+                "gate_shape": (P_GATE_SHAPE, int(nv) % len(GATE_SHAPES)),
+                "gate_depth": (P_GATE_DEPTH, float(nv)),
+                "gate_smooth": (P_GATE_SMOOTH, float(nv)),
+                "gate_rate": (P_GATE_RATE, int(nv) & 3),
+                "tilt": (P_TILT, float(nv)),
+                "width": (P_WIDTH, float(nv)),
+                "punch": (P_PUNCH, float(nv)),
+                "sub_wave": (P_SUB_WAVE, int(nv) % 3),
+                "ring_mod": (P_RING_MOD, float(nv)),
+                "osc_sync": (P_OSC_SYNC, 1 if nv else 0),
+                "fm_amt": (P_FM_AMT, float(nv)),
+                "uni_pan": (P_UNI_PAN, float(nv)),
+                "f_balance": (P_F_BALANCE, float(nv)),
+                "f_keyfollow": (P_F_KEYFOLLOW, float(nv)),
+                "f2_env": (P_F2_ENV, float(nv)),
+                "vel_sens": (P_VEL_SENS, float(nv)),
+                "lfo_wave": (P_LFO1_WAVE, int(nv) % len(LFO_WAVES)),
+                "lfo_target": (P_LFO1_TARGET, int(nv) % len(LFO_TARGETS)),
+                "lfo2_rate": (P_LFO2_RATE, float(nv)),
+                "lfo2_depth": (P_LFO2_DEPTH, float(nv)),
+                "lfo2_wave": (P_LFO2_WAVE, int(nv) % len(LFO_WAVES)),
+                "lfo2_target": (P_LFO2_TARGET, int(nv) % len(LFO_TARGETS)),
+                "lfo3_rate": (P_LFO3_RATE, float(nv)),
+                "lfo3_depth": (P_LFO3_DEPTH, float(nv)),
+                "lfo3_wave": (P_LFO3_WAVE, int(nv) % len(LFO_WAVES)),
+                "lfo3_target": (P_LFO3_TARGET, int(nv) % len(LFO_TARGETS)),
+                "lfo4_rate": (P_LFO4_RATE, float(nv)),
+                "lfo4_depth": (P_LFO4_DEPTH, float(nv)),
+                "lfo4_wave": (P_LFO4_WAVE, int(nv) % len(LFO_WAVES)),
+                "lfo4_target": (P_LFO4_TARGET, int(nv) % len(LFO_TARGETS)),
+                "swarm_depth": (P_SWARM_DEPTH, float(nv)),
+                "swarm_rate": (P_SWARM_RATE, float(nv)),
+                "swing": (P_SWING, float(nv)),
+                "duck_amt": (P_DUCK_AMT, float(nv)),
+                "duck_src": (P_DUCK_SRC, int(nv) & 3),
+                "duck_rel": (P_DUCK_REL, float(nv)),
+                "drm_bus": (P_DRM_BUS, int(nv) & 3),
+            }
+            if key in ui_to_dsp:
+                pid, pval = ui_to_dsp[key]
+                self.set_param(pid, pval)
+            elif key in ("drum_tune", "drum_decay", "drum_tone", "drum_level"):
+                kind_map = {"drum_tune": 0, "drum_decay": 1, "drum_tone": 2, "drum_level": 3}
+                short = key[5:]
+                self.drum_params[self.sel_drum & 7][short] = float(nv)
+                if hasattr(self.lib, "mp_set_drum_voice_param"):
+                    self.lib.mp_set_drum_voice_param(self.sel_drum & 7, kind_map[key], ctypes.c_float(float(nv)))
+            elif key == "gain_db":
+                self.apply_master_gain()
             elif key == "arp_on" and not nv:
                 self._stop_arp_note()
             elif key == "arp_latch" and not nv:
@@ -1499,6 +1738,10 @@ class StarfishApp:
             for btn, d_idx in self.group_map.items():
                 if _bit_set(d, btn):
                     pressed.add(f"GRP_{d_idx}")
+            if any(_bit_set(d, b) for b in self.fixed_vel_bits):
+                pressed.add("FIXED_VEL")
+            if any(_bit_set(d, b) for b in self.mixer_bits):
+                pressed.add("MIXER")
             for name in ("PAD_MODE", "KEYBOARD", "PLAY", "STOP", "RESTART", "RECORD", "REC", "ERASE", "LOCK", "LEFT", "RIGHT",
                          "BUTTON_1", "BUTTON_2", "BUTTON_3", "BUTTON_4"):
                 b = n.BUTTON_NUMBER.get(name)
@@ -1511,7 +1754,8 @@ class StarfishApp:
                 new_evs = pressed - self.btn_down
                 if self.unknown_btn_logs < 40 and self.prev_ctrl_bytes is not None:
                     for bname, bbit in n.BUTTON_NUMBER.items():
-                        if _bit_set(d, bbit) and bbit not in self.button_map and bbit not in self.group_map:
+                        if _bit_set(d, bbit) and bbit not in self.button_map and bbit not in self.group_map \
+                                and bbit not in self.fixed_vel_bits and bbit not in self.mixer_bits:
                             if bname not in ("PAD_MODE", "KEYBOARD", "PLAY", "STOP", "RESTART", "RECORD", "REC", "ERASE", "LOCK", "LEFT", "RIGHT", "FILE"):
                                 if bname not in self.btn_down:
                                     self.unknown_btn_logs += 1
@@ -1519,7 +1763,7 @@ class StarfishApp:
                 for ev in new_evs:
                     self.boot_until = 0.0
                     # On LOCK page, the 4 top knob buttons match K1 order: 1:RECALL | 2:SAVE | 3:CLEAR | 4:EXIT
-                    if self.page == "LOCK" and ev in ("BUTTON_1", "BUTTON_2", "BUTTON_3", "BUTTON_4"):
+                    if self.page == "LOCK" and not self.mixer_open and ev in ("BUTTON_1", "BUTTON_2", "BUTTON_3", "BUTTON_4"):
                         if ev == "BUTTON_1":
                             self.ui["lock_action"] = 0
                             self.show_hud("LOCK: 1. RECALL", 1.1)
@@ -1533,9 +1777,20 @@ class StarfishApp:
                             self.lock_exit()
                         continue
                     # Ignore page-jump duplicates generated by BUTTON_1..4 while in LOCK mode
-                    if self.page == "LOCK" and ev in ("FX", "SEL", "ENV", "LFO"):
+                    if self.page == "LOCK" and not self.mixer_open and ev in ("FX", "SEL", "ENV", "LFO"):
                         continue
-                    if ev == "LOCK":
+                    if ev == "MIXER":
+                        self.mixer_open = not self.mixer_open
+                        if self.mixer_open:
+                            self.browser_open = False
+                            self.show_hud("MIXER ON", 1.0)
+                        else:
+                            self.show_hud("MIXER OFF", 0.9)
+                    elif ev == "FIXED_VEL":
+                        self.fixed_vel = not self.fixed_vel
+                        self.show_hud("FIXED VEL ON" if self.fixed_vel else "FIXED VEL OFF", 1.0)
+                    elif ev == "LOCK":
+                        self.mixer_open = False
                         if self.page != "LOCK":
                             self.lock_prev_page = self.page
                             self.page = "LOCK"
@@ -1547,10 +1802,13 @@ class StarfishApp:
                     elif ev.startswith("GRP_"):
                         d_idx = int(ev.split("_")[1]) & 7
                         self.sel_drum = d_idx
-                        self.lib.mp_trigger_drum(d_idx, 96)
+                        self._sync_drum_ui_from_voice()
+                        self.lib.mp_trigger_drum(d_idx, 112 if self.fixed_vel else 96)
                         self.show_hud(f"DRUM {d_idx + 1}: {self.drum_names[d_idx]}", 0.9)
                     elif ev in PAGE_IDS and ev not in ("HOME", "SAVE", "LOCK"):
-                        if self.page == ev and not self.browser_open:
+                        was_mix = self.mixer_open
+                        self.mixer_open = False
+                        if not was_mix and self.page == ev and not self.browser_open:
                             subs = self.subs_for(ev)
                             self.sub_idx[ev] = (self.cur_sub(ev) + 1) % max(1, len(subs))
                             self.show_hud(f"{ev} {self.sub_idx[ev] + 1}/{len(subs)} {subs[self.sub_idx[ev]]}", 1.1)
@@ -1560,7 +1818,9 @@ class StarfishApp:
                             subs = self.subs_for(ev)
                             self.show_hud(f"{ev} {self.cur_sub(ev) + 1}/{len(subs)} {subs[self.cur_sub(ev)]}", 0.9)
                     elif ev == "PAD_MODE":
-                        if self.page == "HOME" and not self.browser_open:
+                        was_mix = self.mixer_open
+                        self.mixer_open = False
+                        if not was_mix and self.page == "HOME" and not self.browser_open:
                             subs = self.subs_for("HOME")
                             self.sub_idx["HOME"] = (self.cur_sub("HOME") + 1) % max(1, len(subs))
                         else:
@@ -1569,15 +1829,11 @@ class StarfishApp:
                         subs = self.subs_for("HOME")
                         self.show_hud(f"HOME {self.cur_sub('HOME') + 1}/{len(subs)} {subs[self.cur_sub('HOME')]}", 1.0)
                     elif ev == "KEYBOARD":
-                        # HOME (PAD_MODE) + SAVE (KEYBOARD) = Memorise / Recall live snapshot (OG combo!)
+                        # OG behavior (no custom SAVE menu): HOME+SAVE = Memorise/Recall, SAVE alone = quick-save Bank X
                         if "PAD_MODE" in pressed:
                             self.memorise_or_recall()
-                        elif self.page == "SAVE" and not self.browser_open:
-                            self.save_bank_x_slot(int(self.ui["save_slot"]))
                         else:
-                            self.page = "SAVE"
-                            self.browser_open = False
-                            self.show_hud(f"BANK X{int(self.ui['save_slot']):03d} | PRESS TO SAVE", 1.2)
+                            self.save_bank_x_slot(int(self.ui["save_slot"]))
                     elif ev == "PLAY":
                         if self.playing:
                             self.playing = False
@@ -1642,11 +1898,11 @@ class StarfishApp:
                         if self.browser_open:
                             self.browser_open = False
                         else:
-                            self.octave = max(1, self.octave - 1)
-                            self.show_hud(f"OCTAVE {self.octave}", 0.8)
+                            self.octave = max(-3, self.octave - 1)
+                            self.show_hud(f"OCT {self.octave:+d}", 0.8)
                     elif ev == "RIGHT":
-                        self.octave = min(7, self.octave + 1)
-                        self.show_hud(f"OCTAVE {self.octave}", 0.8)
+                        self.octave = min(3, self.octave + 1)
+                        self.show_hud(f"OCT {self.octave:+d}", 0.8)
             self.btn_down = pressed
             if "REC" not in pressed and "RECORD" not in pressed:
                 self.rec_hold_since = None
@@ -1664,11 +1920,20 @@ class StarfishApp:
                 delta = n.wrapped_delta(pos, self.enc_pos, n.ENCODER_STEPS, 7)
                 if delta:
                     self.boot_until = 0.0
-                    if self.page == "SEQ" and not self.browser_open:
-                        self.sel_drum = (self.sel_drum + (1 if delta > 0 else -1)) % 8
+                    step = 1 if delta > 0 else -1
+                    if self.browser_open:
+                        self.apply_preset(self.preset_idx + step)
+                    elif self.page == "SEQ":
+                        self.sel_drum = (self.sel_drum + step) % 8
+                        self._sync_drum_ui_from_voice()
                         self.show_hud(f"VOICE: {self.drum_names[self.sel_drum]}", 0.8)
-                    elif self.browser_open:
-                        self.apply_preset(self.preset_idx + (1 if delta > 0 else -1))
+                    else:
+                        # v9: 4D encoder turn immediately switches synth engine live!
+                        cur = int(self.params[P_OSC_WAVE]) % len(self.engines)
+                        pi = self.osc_order.index(cur) if cur in self.osc_order else 0
+                        nxt = self.osc_order[(pi + step) % len(self.osc_order)]
+                        self.set_param(P_OSC_WAVE, nxt)
+                        self.show_hud(f"ALGO: {self.engines[nxt]}", 1.1)
             self.enc_pos = pos
 
             nav = set()
@@ -1680,9 +1945,7 @@ class StarfishApp:
                 for ev in nav - self.nav_down:
                     self.boot_until = 0.0
                     if ev == "push":
-                        if self.page == "SAVE" and not self.browser_open:
-                            self.save_bank_x_slot(int(self.ui["save_slot"]))
-                        elif self.page == "LOCK" and not self.browser_open:
+                        if self.page == "LOCK" and not self.browser_open and not self.mixer_open:
                             act = int(self.ui["lock_action"]) % 3
                             sl = int(self.ui["lock_slot"]) % LOCK_SLOTS
                             if act == 0:
@@ -1694,13 +1957,12 @@ class StarfishApp:
                         else:
                             self.browser_open = not self.browser_open
                     elif ev in ("up", "down"):
-                        cur = int(self.params[P_OSC_WAVE]) % 6
-                        pi = self.osc_order.index(cur) if cur in self.osc_order else 0
-                        nxt = self.osc_order[(pi + (1 if ev == "up" else -1)) % len(self.osc_order)]
-                        self.set_param(P_OSC_WAVE, nxt)
-                        self.show_hud(f"ALGO > {self.engines[nxt]}")
+                        # v9: 4D encoder UP/DOWN switches drum kits (0..11)
+                        self.drum_kit = (self.drum_kit + (1 if ev == "up" else -1)) % max(1, len(self.drum_kits))
+                        self.set_param(P_DRUM_KIT, float(self.drum_kit))
+                        self.show_hud(f"KIT: {self.drum_kits[self.drum_kit][:16]}", 1.1)
                     elif ev in ("left", "right"):
-                        self.apply_preset(self.preset_idx + (1 if ev == "right" else -1))
+                        self.jump_bank(1 if ev == "right" else -1)
             self.nav_down = nav
 
             for k in range(8):
@@ -1726,7 +1988,7 @@ class StarfishApp:
                             on = 0 if self.lib.mp_get_drum_step(self.sel_drum, pnum) else 1
                             self.lib.mp_set_drum_step(self.sel_drum, pnum, on)
                             if on:
-                                self.lib.mp_trigger_drum(self.sel_drum, 110)
+                                self.lib.mp_trigger_drum(self.sel_drum, 112 if self.fixed_vel else 110)
                         elif self.page == "LOCK":
                             # All 16 pads act on L01..L16 according to active mode: RECALL / SAVE / CLEAR
                             act = int(self.ui["lock_action"]) % 3
@@ -1737,9 +1999,9 @@ class StarfishApp:
                             else:
                                 self.lock_clear(pnum)
                         else:
-                            raw_midi = (self.octave + 1) * 12 + WHITE_OFFSETS[pnum]
+                            raw_midi = (4 + self.octave + 1) * 12 + WHITE_OFFSETS[pnum]
                             midi = self._quantize_to_scale(raw_midi)
-                            vel = max(1, min(127, value * 127 // n.ANALOG_MAX))
+                            vel = 112 if self.fixed_vel else max(1, min(127, value * 127 // n.ANALOG_MAX))
                             if self.ui["prog_style"] > 0 and int(self.ui["prog_mode"]) == 0:
                                 self.prog_key_trig_bar = (self.prog_key_trig_bar + 1) % max(4, int(self.ui["prog_bars"]))
                             if midi not in self.held_notes:
@@ -1764,7 +2026,7 @@ class StarfishApp:
                     if self.pad_down[pad]:
                         self.pad_down[pad] = False
                         if self.page not in ("SEQ", "LOCK"):
-                            raw_midi = (self.octave + 1) * 12 + WHITE_OFFSETS[pnum]
+                            raw_midi = (4 + self.octave + 1) * 12 + WHITE_OFFSETS[pnum]
                             midi = self._quantize_to_scale(raw_midi)
                             if midi in self.rec_active_notes:
                                 st_s, rvel = self.rec_active_notes.pop(midi)
@@ -1825,12 +2087,30 @@ class StarfishApp:
             leds[stop_led] = n.led_byte(cw, n.DIM if self.playing else n.BRIGHT)
         lock_led = n.LEDS["LOCK"] if "LOCK" in n.LEDS else None
         if lock_led is not None:
-            if self.page == "LOCK":
+            if self.page == "LOCK" and not self.mixer_open:
                 l_act = int(self.ui["lock_action"]) % 3
                 l_col = cp if l_act == 0 else (cs if l_act == 1 else cr)
                 leds[lock_led] = n.led_byte(l_col, n.BRIGHT)
             else:
                 leds[lock_led] = 0
+        for b in self.fixed_vel_bits:
+            bname = n.BUTTONS.get(b)
+            led = n.LEDS[bname] if (bname and bname in n.LEDS) else None
+            if led is not None:
+                leds[led] = n.led_byte(cs, n.BRIGHT) if self.fixed_vel else 0
+        # v9: Light PAD_MODE (HOME) & KEYBOARD (SAVE) LEDs so users know they are active
+        pm_led = n.LEDS["PAD_MODE"] if "PAD_MODE" in n.LEDS else None
+        if pm_led is not None:
+            leds[pm_led] = n.led_byte(cw, n.BRIGHT if self.page == "HOME" else n.DIM)
+        kb_led = n.LEDS["KEYBOARD"] if "KEYBOARD" in n.LEDS else None
+        if kb_led is not None:
+            kb_flash = time.monotonic() < self.save_flash_until
+            leds[kb_led] = n.led_byte(cs if kb_flash else cw, n.BRIGHT if kb_flash else n.DIM)
+        for b in self.mixer_bits:
+            bname = n.BUTTONS.get(b)
+            led = n.LEDS[bname] if (bname and bname in n.LEDS) else None
+            if led is not None:
+                leds[led] = n.led_byte(cc, n.BRIGHT) if self.mixer_open else 0
         cur_step = self.lib.mp_get_cur_step()
         for pad in range(n.NUM_PADS):
             pnum = n.PAD_NUMBER[pad] - 1
@@ -1889,7 +2169,7 @@ class StarfishApp:
         st.hud_active = 1 if (self.hud_text and now < self.hud_until) else 0
         st.hud_text = _cstr(self.hud_text, 32)
 
-        st.osc_wave = int(self.params[P_OSC_WAVE]) % 6
+        st.osc_wave = int(self.params[P_OSC_WAVE]) % len(self.engines)
         st.unison = int(self.params[P_UNISON])
         st.detune = float(self.params[P_DETUNE])
         st.pw = float(self.params[P_PW])
@@ -1904,8 +2184,8 @@ class StarfishApp:
         st.fatk, st.fdec, st.fsus, st.frel = float(self.params[P_F_ATK]), float(self.params[P_F_DEC]), float(self.params[P_F_SUS]), float(self.params[P_F_REL])
         st.lfo_rate, st.lfo_depth = float(self.params[P_LFO_RATE]), float(self.params[P_LFO_DEPTH])
         st.lfo2_rate, st.lfo2_depth = float(self.ui["lfo2_rate"]), float(self.ui["lfo2_depth"])
-        st.lfo_wave = int(self.ui["lfo_wave"]) & 3
-        st.lfo2_wave = int(self.ui["lfo2_wave"]) & 3
+        st.lfo_wave = int(self.ui["lfo_wave"]) % len(LFO_WAVES)
+        st.lfo2_wave = int(self.ui["lfo2_wave"]) % len(LFO_WAVES)
         st.swarm = float(self.ui["swarm_depth"])
         st.swarm_rate = float(self.ui["swarm_rate"])
         st.glide = float(self.ui["glide"])
@@ -1920,8 +2200,8 @@ class StarfishApp:
         st.synth_lvl, st.prog_lvl = float(self.params[P_SYNTH_LVL]), float(self.ui["prog_lvl"])
         st.arp_lvl, st.drum_lvl = float(self.ui["arp_lvl"]), float(self.params[P_DRUM_LVL])
 
-        # Pack K1-K4 and K5-K8 in exact Starfish order
-        k14 = self.subpage_knobs(self.page, st.sub_idx)
+        # Pack K1-K4 and K5-K8 in exact Starfish order (MIXER takes over Screen 1 K1-K4 when open)
+        k14 = self.subpage_knobs("MIXER", 0) if self.mixer_open else self.subpage_knobs(self.page, st.sub_idx)
         k58 = self.active_k58()
         for i, (lbl, kind, key, lo, hi, unit) in enumerate(k14 + k58):
             val = self.get_val(kind, key)
@@ -2063,6 +2343,22 @@ class StarfishApp:
         else:
             for dv in range(8):
                 st.drum_hits[dv] = 0.0
+        st.mixer_open = 1 if self.mixer_open else 0
+        st.fixed_vel = 1 if self.fixed_vel else 0
+        # v9: LFO 3 & 4 + active LFO target label
+        st.lfo3_rate = float(self.ui["lfo3_rate"])
+        st.lfo3_depth = float(self.ui["lfo3_depth"])
+        st.lfo4_rate = float(self.ui["lfo4_rate"])
+        st.lfo4_depth = float(self.ui["lfo4_depth"])
+        st.lfo3_wave = int(self.ui["lfo3_wave"]) % len(LFO_WAVES)
+        st.lfo4_wave = int(self.ui["lfo4_wave"]) % len(LFO_WAVES)
+        lfo_sub = self.cur_sub("LFO")
+        tgt_keys = ("lfo_target", "lfo2_target", "lfo3_target", "lfo4_target")
+        if lfo_sub < 4:
+            tidx = int(self.ui[tgt_keys[lfo_sub]]) % len(LFO_TARGETS)
+            st.lfo_tgt_name = _cstr(LFO_TARGETS[tidx], 12)
+        else:
+            st.lfo_tgt_name = _cstr("SWARM", 12)
         return st
 
 
@@ -2093,8 +2389,8 @@ def main():
 
     nimh = load_demo()
     lib = ctypes.CDLL(so_path)
-    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 7:
-        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v7). Re-upload & rebuild via GitHub Actions.")
+    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 9:
+        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v9). Re-upload & rebuild via GitHub Actions.")
         sys.exit(1)
 
     lib.mp_set_gain.argtypes = (ctypes.c_float,)
@@ -2107,6 +2403,8 @@ def main():
     lib.mp_get_drum_step.argtypes = (ctypes.c_int, ctypes.c_int)
     lib.mp_get_drum_step.restype = ctypes.c_int
     lib.mp_trigger_drum.argtypes = (ctypes.c_int, ctypes.c_int)
+    if hasattr(lib, "mp_set_drum_voice_param"):
+        lib.mp_set_drum_voice_param.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_float)
     lib.mp_get_cur_step.restype = ctypes.c_int
     lib.mp_get_peak.restype = ctypes.c_float
     lib.mp_get_scope.argtypes = (ctypes.POINTER(ctypes.c_float),)
@@ -2123,6 +2421,8 @@ def main():
     lib.mp_boot()
     data = load_presets()
     app = StarfishApp(nimh, lib, data, say)
+    app.base_gain = float(args.gain)
+    app.apply_master_gain()
     stop = threading.Event()
     reports = queue.Queue()
 
@@ -2153,6 +2453,7 @@ def main():
                 say(f"NI right display failed: {e2}")
 
         say(f"button_map={ {nimh.BUTTONS.get(b,'?'): pg for b, pg in app.button_map.items()} } FILE_bits={app.file_bits}")
+        say(f"group_map={ {nimh.BUTTONS.get(b,'?'): d for b, d in app.group_map.items()} } fixed_vel_bits={app.fixed_vel_bits} mixer_bits={app.mixer_bits}")
         hid.write_report(nimh.REPORT_COMMAND, nimh.STANDALONE_MODE)
         app.on_report(hid.get_input_report(nimh.REPORT_CONTROLS, nimh.CONTROLS_LENGTH), initial=True)
 
