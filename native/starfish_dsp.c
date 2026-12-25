@@ -173,6 +173,10 @@ static float g_chime_env[5];
 static float g_scope[128];
 static volatile uint32_t g_scope_pos = 0;
 static volatile float g_peak_lvl = 0.0f;
+static volatile float g_peak_env = 0.0f;
+static volatile float g_note_pulse = 0.0f;
+static volatile float g_drum_pulse = 0.0f;
+static volatile int   g_last_note_midi = 60;
 static volatile uint32_t g_xruns = 0;
 static volatile uint32_t g_load_pct = 0;
 static volatile uint32_t g_worst_us = 0;
@@ -287,6 +291,11 @@ static void trigger_drum(int v, float vel) {
     h->env = 1.0f;
     h->pitch_env = 1.0f;
     h->level = vel * g_drum_vol[v];
+    if (vel > 0.05f) {
+        float dp = clampf(vel, 0.2f, 1.0f);
+        if (dp > g_drum_pulse) g_drum_pulse = dp;
+        if (dp * 0.7f > g_peak_env) g_peak_env = dp * 0.7f;
+    }
     switch (v) {
         case 0: h->tone = 52.0f * kit_pitch;  h->decay = 0.24f; break; /* BD */
         case 1: h->tone = 185.0f * kit_pitch; h->decay = 0.16f; break; /* SD */
@@ -598,6 +607,14 @@ static void render_block(float *out_lr, int frames) {
         }
     }
     g_peak_lvl = peak;
+    /* Smooth envelope follower (~180 ms release) so 45 FPS visuals catch every transient */
+    if (peak > g_peak_env) g_peak_env = peak;
+    else g_peak_env *= 0.962f;
+    if (g_peak_env < 0.002f) g_peak_env = 0.0f;
+    g_note_pulse *= 0.955f;
+    if (g_note_pulse < 0.004f) g_note_pulse = 0.0f;
+    g_drum_pulse *= 0.942f;
+    if (g_drum_pulse < 0.004f) g_drum_pulse = 0.0f;
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -763,6 +780,9 @@ static void note_track_locked(int midi, int vel, int track) {
             }
             v->age = g_voice_age++;
             g_last_midi = (float)midi;
+            g_last_note_midi = midi;
+            float np = clampf((float)vel / 127.0f, 0.25f, 1.0f);
+            if (np > g_note_pulse) g_note_pulse = np;
             return;
         }
         int slot = -1;
@@ -789,6 +809,9 @@ static void note_track_locked(int midi, int vel, int track) {
         v->fenv_stage = 1;
         v->age = g_voice_age++;
         if (track == 0) g_last_midi = (float)midi;
+        g_last_note_midi = midi;
+        float np = clampf((float)vel / 127.0f, 0.25f, 1.0f);
+        if (np > g_note_pulse) g_note_pulse = np;
     } else {
         if (track == 0 && (vmode == 1 || vmode == 2)) {
             /* Remove released note from mono stack */
@@ -859,7 +882,30 @@ int mp_get_cur_step(void) {
 }
 
 float mp_get_peak(void) {
-    return g_peak_lvl;
+    return g_peak_env > g_peak_lvl ? g_peak_env : g_peak_lvl;
+}
+
+void mp_get_reactive(float *out_4) {
+    if (!out_4) return;
+    out_4[0] = g_peak_env > g_peak_lvl ? g_peak_env : g_peak_lvl;
+    out_4[1] = g_note_pulse;
+    out_4[2] = g_drum_pulse;
+    out_4[3] = (float)g_last_note_midi;
+}
+
+void mp_all_notes_off(void) {
+    pthread_mutex_lock(&g_lock);
+    g_mono_top = 0;
+    for (int i = 0; i < MAX_VOICES; i++) {
+        g_voices[i].held = 0;
+        if (g_voices[i].active) {
+            g_voices[i].env_stage = 4;
+            g_voices[i].fenv_stage = 4;
+            if (g_voices[i].env < 0.05f) g_voices[i].active = 0;
+        }
+    }
+    g_aftertouch = 0.0f;
+    pthread_mutex_unlock(&g_lock);
 }
 
 void mp_get_scope(float *out_128) {

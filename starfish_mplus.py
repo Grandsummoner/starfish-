@@ -144,10 +144,10 @@ THEME_NAMES = ["MONOLITH", "ABYSSAL", "EMERALD", "SOLARIS", "CORALTID", "VAPOR",
 STYLE_NAMES = ["ALL", "PAD", "LEAD", "BASS", "PLUCK", "ARP"]
 BT_MODES = ["PC + KYBD", "KYBD HOST", "PC DEVICE", "OFF"]
 OUT_MODES = ["AUTO 0DB", "LINE -6DB", "BOOST +3DB"]
-LOCK_ACTIONS = ["RECALL", "STORE", "CLEAR"]
+LOCK_ACTIONS = ["RECALL", "SAVE", "CLEAR"]
 LOCK_QUANTS = ["IMMED", "BEAT", "BAR"]
 BANK_X_SLOTS = 128
-LOCK_SLOTS = 8
+LOCK_SLOTS = 16
 BANK_X_PATH = os.path.join(HERE, "bank_x.json")
 LOCK_BANK_PATH = os.path.join(HERE, "lock_bank.json")
 MASCOT_TITLES = [
@@ -160,8 +160,22 @@ BUTTON_TO_PAGE = {
     "BUTTON_1": "FX", "BUTTON_2": "SEL", "BUTTON_3": "ENV", "BUTTON_4": "LFO",
     "BUTTON_5": "EDIT", "BUTTON_6": "GLO", "BUTTON_7": "ARP", "BUTTON_8": "SEQ",
     "STEP": "SEQ",  # Hardware STEP button also opens SEQ Drum Grid mode
-    "LOCK": "LOCK", # Hardware LOCK button opens Live Performance Memory Manager
 }
+# 8 Group / vertical buttons mapped directly to drum voices 0..7
+GROUP_TO_DRUM = {
+    "GROUP_A": 0, "GROUP_B": 1, "GROUP_C": 2, "GROUP_D": 3,
+    "GROUP_E": 4, "GROUP_F": 5, "GROUP_G": 6, "GROUP_H": 7,
+    "GROUP_1": 0, "GROUP_2": 1, "GROUP_3": 2, "GROUP_4": 3,
+    "GROUP_5": 4, "GROUP_6": 5, "GROUP_7": 6, "GROUP_8": 7,
+    "A": 0, "B": 1, "C": 2, "D": 3, "E": 4, "F": 5, "G": 6, "H": 7,
+}
+# Distinct NI LED colour attribute names for the 16 LOCK slots
+LOCK_LED_NAMES = [
+    "LED_CYAN", "LED_TEAL", "LED_GREEN", "LED_LIME",
+    "LED_YELLOW", "LED_ORANGE", "LED_WARM_ORANGE", "LED_RED",
+    "LED_ROSE", "LED_PINK", "LED_MAGENTA", "LED_FUCHSIA",
+    "LED_PURPLE", "LED_VIOLET", "LED_BLUE", "LED_WHITE",
+]
 
 
 def resolve_prog_bar(style_idx, bar_idx, total_bars, root_pc, scale, voicing, transpose=0):
@@ -395,7 +409,12 @@ class StarfishGfxState(ctypes.Structure):
         ("lock_slot", ctypes.c_int32),
         ("lock_action", ctypes.c_int32),
         ("lock_quant", ctypes.c_int32),
-        ("lock_used", ctypes.c_uint8 * 8),
+        ("lock_used", ctypes.c_uint8 * 16),
+        ("lock_mode", ctypes.c_int32),
+        ("recording", ctypes.c_int32),
+        ("note_pulse", ctypes.c_float),
+        ("drum_pulse", ctypes.c_float),
+        ("last_midi", ctypes.c_float),
         ("mem_valid", ctypes.c_int32),
         ("chord_mode", ctypes.c_int32),
         ("root_name", ctypes.c_char * 4),
@@ -625,7 +644,13 @@ class StarfishApp:
         for k, v in BUTTON_TO_PAGE.items():
             if k in nimh.BUTTON_NUMBER:
                 self.button_map[nimh.BUTTON_NUMBER[k]] = v
+        self.group_map = {}
+        for k, v in GROUP_TO_DRUM.items():
+            b = nimh.BUTTON_NUMBER.get(k)
+            if b is not None and b not in self.group_map:
+                self.group_map[b] = v
         self.file_bits = [b for b in (getattr(nimh, "FILE", None), nimh.BUTTON_NUMBER.get("FILE")) if b is not None]
+        self.unknown_btn_logs = 0
 
         self.params = {
             P_OSC_WAVE: 0.0, P_UNISON: 3.0, P_DETUNE: 28.0, P_PW: 50.0,
@@ -680,10 +705,21 @@ class StarfishApp:
         self.prog_playing_notes = []
         self.prog_last_bar = -1
         self.prog_key_trig_bar = 0
-        # Live Memorise (HOME+SAVE) + 128-slot Bank X + 8-slot LOCK Memory
+        # Live Memorise (HOME+SAVE) + 128-slot Bank X + 16-slot LOCK Memory
         self.mem_snap = None
         self.bank_x = self._load_json_dict(BANK_X_PATH)
         self.lock_mem = self._load_json_dict(LOCK_BANK_PATH)
+        self.lock_prev_page = "HOME"
+        # Cross-mode live Synth REC loop (64 steps = 4 bars)
+        self.recording = False
+        self.rec_events = []       # list of [step_float, midi, vel, dur_steps]
+        self.rec_active_notes = {} # midi -> (start_step, vel)
+        self.rec_loop_start = time.monotonic()
+        self.rec_last_step = -1.0
+        self.rec_playing_offs = [] # list of (off_time, midi)
+        self.rec_hold_since = None
+        self.rec_hold_cleared = False
+        self.react_buf = (ctypes.c_float * 4)()
         self.gfx_state = StarfishGfxState()
         if self.presets:
             self.apply_preset(0, silent=True)
@@ -731,13 +767,15 @@ class StarfishApp:
                 self.set_param(int(ks), float(val))
             except Exception:
                 pass
+        skip_keys = ("lock_action", "lock_slot", "lock_quant", "save_slot")
         for k, v in snap.get("ui", {}).items():
-            if k in self.ui:
+            if k in self.ui and k not in skip_keys:
                 self.ui[k] = v
         if keep_latch and old_arp_on and old_latch:
             self.ui["arp_latch"] = 1
             self.ui["arp_on"] = 1
         self.bpm = int(snap.get("bpm", self.bpm))
+        self.set_param(P_BPM, float(self.bpm))
         self.octave = max(1, min(7, int(snap.get("octave", self.octave))))
         self.preset_idx = int(snap.get("preset_idx", self.preset_idx)) % max(1, len(self.presets))
         if "vis_kit" in snap:
@@ -782,7 +820,7 @@ class StarfishApp:
         self.lock_mem[str(slot)] = self.capture_snapshot()
         self._save_json_dict(LOCK_BANK_PATH, self.lock_mem)
         self.ui["lock_slot"] = slot
-        self.show_hud(f"LOCK L{slot + 1} STORED", 1.1)
+        self.show_hud(f"LOCK L{slot + 1:02d} SAVED", 1.1)
 
     def lock_recall(self, slot):
         slot = max(0, min(LOCK_SLOTS - 1, int(slot)))
@@ -790,9 +828,47 @@ class StarfishApp:
         if snap:
             self.restore_snapshot(snap, keep_latch=True)
             self.ui["lock_slot"] = slot
-            self.show_hud(f"LOCK L{slot + 1} RECALLED", 1.1)
+            self.show_hud(f"LOCK L{slot + 1:02d} RECALLED", 1.1)
         else:
-            self.show_hud(f"LOCK L{slot + 1} EMPTY", 0.9)
+            self.show_hud(f"LOCK L{slot + 1:02d} EMPTY", 0.9)
+
+    def lock_clear(self, slot):
+        slot = max(0, min(LOCK_SLOTS - 1, int(slot)))
+        existed = str(slot) in self.lock_mem
+        self.lock_mem.pop(str(slot), None)
+        self._save_json_dict(LOCK_BANK_PATH, self.lock_mem)
+        self.ui["lock_slot"] = slot
+        self.show_hud(f"LOCK L{slot + 1:02d} {'CLEARED' if existed else 'EMPTY'}", 1.0)
+
+    def lock_exit(self):
+        dest = self.lock_prev_page if self.lock_prev_page and self.lock_prev_page != "LOCK" else "HOME"
+        self.page = dest
+        self.show_hud(f"EXIT LOCK > {dest}", 0.8)
+
+    def stop_transport(self):
+        self.playing = False
+        self.recording = False
+        self.rec_active_notes.clear()
+        self.lib.mp_set_playing(0)
+        self._stop_arp_note()
+        self._stop_prog_notes()
+        for _, m in self.rec_playing_offs:
+            self.lib.mp_note_track(int(m), 0, 0)
+        self.rec_playing_offs.clear()
+        if hasattr(self.lib, "mp_all_notes_off"):
+            self.lib.mp_all_notes_off()
+        self.held_notes.clear()
+        self.prog_cur_bar = 0
+        self.prog_last_bar = -1
+        self.prog_key_trig_bar = 0
+        self.arp_step_idx = 0
+        self.rec_last_step = -1.0
+        self.show_hud("STOPPED", 0.9)
+
+    def _rec_step_now(self, now):
+        bpm = max(40.0, float(self.bpm))
+        step_dur = (60.0 / bpm) / 4.0
+        return ((now - self.rec_loop_start) / max(0.02, step_dur)) % 64.0
 
     def _stop_arp_note(self):
         if self.arp_playing_note is not None:
@@ -847,6 +923,32 @@ class StarfishApp:
         elif self.prog_playing_notes:
             self._stop_prog_notes()
             self.prog_last_bar = -1
+
+        # Release finished recorded loop notes
+        if self.rec_playing_offs:
+            keep = []
+            for off_t, rm in self.rec_playing_offs:
+                if now >= off_t:
+                    self.lib.mp_note_track(int(rm), 0, 0)
+                else:
+                    keep.append((off_t, rm))
+            self.rec_playing_offs = keep
+
+        # Cross-mode recorded Synth loop playback (64 steps = 4 bars)
+        if self.playing and self.rec_events:
+            step_dur = (60.0 / bpm) / 4.0
+            cur_s = self._rec_step_now(now)
+            prev_s = self.rec_last_step
+            if prev_s >= 0.0:
+                wrapped = cur_s < prev_s
+                for stp, midi, vel, durs in self.rec_events:
+                    hit = (stp > prev_s and stp <= cur_s) if not wrapped else (stp > prev_s or stp <= cur_s)
+                    if hit:
+                        self.lib.mp_note_track(int(midi), int(vel), 0)
+                        self.rec_playing_offs.append((now + max(0.06, durs * step_dur), int(midi)))
+            self.rec_last_step = cur_s
+        elif not self.playing:
+            self.rec_last_step = -1.0
 
         # Track 2: Arpeggiator (harmonises with Progression chord when active!)
         if self.arp_playing_note is not None and now >= self.arp_off_t:
@@ -1143,7 +1245,7 @@ class StarfishApp:
                     ("PATCH GN", "ui", "gain_db", -12, 12, "DB")]
         if page == "LOCK":
             return [("MEM SLOT", "ui", "lock_slot", 0, LOCK_SLOTS - 1, "LS"),
-                    ("ACTION", "ui", "lock_action", 0, 2, "LA"),
+                    ("LOCK MODE", "ui", "lock_action", 0, 2, "LA"),
                     ("QUANTIZE", "ui", "lock_quant", 0, 2, "LQ"),
                     ("GLIDE", "ui", "glide", 0, 85, "B")]
         # HOME
@@ -1360,15 +1462,62 @@ class StarfishApp:
             for btn, pg in self.button_map.items():
                 if _bit_set(d, btn):
                     pressed.add(pg)
-            for name in ("PAD_MODE", "KEYBOARD", "PLAY", "RECORD", "REC", "LEFT", "RIGHT"):
+            for btn, d_idx in self.group_map.items():
+                if _bit_set(d, btn):
+                    pressed.add(f"GRP_{d_idx}")
+            for name in ("PAD_MODE", "KEYBOARD", "PLAY", "STOP", "RESTART", "RECORD", "REC", "ERASE", "LOCK", "LEFT", "RIGHT",
+                         "BUTTON_1", "BUTTON_2", "BUTTON_3", "BUTTON_4"):
                 b = n.BUTTON_NUMBER.get(name)
                 if b is not None and _bit_set(d, b):
                     pressed.add(name)
 
             if not initial:
-                for ev in pressed - self.btn_down:
+                # Helpful diagnostic log for any unrecognized hardware button
+                new_evs = pressed - self.btn_down
+                if self.unknown_btn_logs < 40 and self.prev_ctrl_bytes is not None:
+                    for bname, bbit in n.BUTTON_NUMBER.items():
+                        if _bit_set(d, bbit) and bbit not in self.button_map and bbit not in self.group_map:
+                            if bname not in ("PAD_MODE", "KEYBOARD", "PLAY", "STOP", "RESTART", "RECORD", "REC", "ERASE", "LOCK", "LEFT", "RIGHT", "FILE"):
+                                if bname not in self.btn_down:
+                                    self.unknown_btn_logs += 1
+                                    self.log(f"btn pressed: {bname} (bit {bbit})")
+                for ev in new_evs:
                     self.boot_until = 0.0
-                    if ev in PAGE_IDS and ev not in ("HOME", "SAVE"):
+                    # On LOCK page, the 4 top knob buttons directly control SAVE | RECALL | CLEAR | EXIT
+                    if self.page == "LOCK" and ev in ("BUTTON_1", "BUTTON_2", "BUTTON_3", "BUTTON_4"):
+                        if ev == "BUTTON_1":
+                            self.ui["lock_action"] = 1
+                            self.show_hud("LOCK: SAVE 1-16", 1.0)
+                        elif ev == "BUTTON_2":
+                            self.ui["lock_action"] = 0
+                            self.show_hud("LOCK: RECALL 1-16", 1.0)
+                        elif ev == "BUTTON_3":
+                            self.ui["lock_action"] = 2
+                            self.show_hud("LOCK: CLEAR (PRESS PAD)", 1.1)
+                        else:
+                            self.lock_exit()
+                        continue
+                    # Ignore page-jump duplicates generated by BUTTON_1..4 while in LOCK mode
+                    if self.page == "LOCK" and ev in ("FX", "SEL", "ENV", "LFO"):
+                        continue
+                    if ev == "LOCK":
+                        if self.page != "LOCK":
+                            self.lock_prev_page = self.page
+                            self.page = "LOCK"
+                            self.browser_open = False
+                            self.ui["lock_action"] = 1  # SAVE 1-16 first
+                            self.show_hud("LOCK: SAVE 1-16", 1.0)
+                        elif int(self.ui["lock_action"]) == 1:
+                            self.ui["lock_action"] = 0  # RECALL 1-16 second
+                            self.show_hud("LOCK: RECALL 1-16", 1.0)
+                        else:
+                            self.lock_exit()            # EXIT third
+                    elif ev.startswith("GRP_"):
+                        d_idx = int(ev.split("_")[1]) & 7
+                        self.sel_drum = d_idx
+                        self.lib.mp_trigger_drum(d_idx, 96)
+                        self.show_hud(f"DRUM {d_idx + 1}: {self.drum_names[d_idx]}", 0.9)
+                    elif ev in PAGE_IDS and ev not in ("HOME", "SAVE", "LOCK"):
                         if self.page == ev and not self.browser_open:
                             subs = self.subs_for(ev)
                             self.sub_idx[ev] = (self.cur_sub(ev) + 1) % max(1, len(subs))
@@ -1398,16 +1547,57 @@ class StarfishApp:
                             self.browser_open = False
                             self.show_hud(f"BANK X{int(self.ui['save_slot']):03d} | PRESS TO SAVE", 1.2)
                     elif ev == "PLAY":
-                        self.playing = not self.playing
-                        self.lib.mp_set_playing(1 if self.playing else 0)
-                        self.show_hud("PLAYING" if self.playing else "STOPPED", 0.8)
-                    elif ev in ("RECORD", "REC"):
-                        if self.page == "SEQ" and not self.playing:
-                            self.playing = True
-                            self.lib.mp_set_playing(1)
-                            self.show_hud("SEQ REC > PLAYING", 1.0)
+                        if self.playing:
+                            self.playing = False
+                            self.lib.mp_set_playing(0)
+                            self.show_hud("PAUSED", 0.8)
                         else:
-                            self.show_hud("LIVE SEQ READY" if self.page == "SEQ" else "PRESS SEQ FOR REC", 1.0)
+                            now_t = time.monotonic()
+                            self.playing = True
+                            self.rec_loop_start = now_t
+                            self.prog_start_t = now_t
+                            self.prog_last_bar = -1
+                            self.lib.mp_set_playing(1)
+                            self.show_hud("PLAYING" if not self.recording else "REC + PLAYING", 0.8)
+                    elif ev == "STOP":
+                        self.stop_transport()
+                    elif ev == "RESTART":
+                        now_t = time.monotonic()
+                        self.rec_loop_start = now_t
+                        self.prog_start_t = now_t
+                        self.prog_cur_bar = 0
+                        self.prog_last_bar = -1
+                        self.arp_step_idx = 0
+                        self.rec_last_step = -1.0
+                        if not self.playing:
+                            self.playing = True
+                        self.lib.mp_set_playing(1)
+                        self.show_hud("RESTART BAR 1", 0.8)
+                    elif ev in ("RECORD", "REC"):
+                        self.rec_hold_since = time.monotonic()
+                        self.rec_hold_cleared = False
+                        self.recording = not self.recording
+                        if self.recording:
+                            if not self.playing:
+                                now_t = time.monotonic()
+                                self.playing = True
+                                self.rec_loop_start = now_t
+                                self.prog_start_t = now_t
+                                self.prog_last_bar = -1
+                                self.lib.mp_set_playing(1)
+                            self.show_hud("REC ON | HOLD TO CLR LOOP", 1.1)
+                        else:
+                            self.rec_active_notes.clear()
+                            self.show_hud(f"REC OFF ({len(self.rec_events)} NOTES)", 1.0)
+                    elif ev == "ERASE":
+                        if self.page == "SEQ":
+                            for s_i in range(16):
+                                self.lib.mp_set_drum_step(self.sel_drum, s_i, 0)
+                            self.show_hud(f"CLEARED {self.drum_names[self.sel_drum]}", 1.0)
+                        else:
+                            self.rec_events.clear()
+                            self.rec_active_notes.clear()
+                            self.show_hud("SYNTH LOOP CLEARED", 1.0)
                     elif ev == "LEFT":
                         if self.browser_open:
                             self.browser_open = False
@@ -1418,6 +1608,9 @@ class StarfishApp:
                         self.octave = min(7, self.octave + 1)
                         self.show_hud(f"OCTAVE {self.octave}", 0.8)
             self.btn_down = pressed
+            if "REC" not in pressed and "RECORD" not in pressed:
+                self.rec_hold_since = None
+                self.rec_hold_cleared = False
 
             file_down = any(_bit_set(d, b) for b in self.file_bits)
             if file_down and self.file_since is None:
@@ -1457,9 +1650,7 @@ class StarfishApp:
                             elif act == 1:
                                 self.lock_store(sl)
                             else:
-                                self.lock_mem.pop(str(sl), None)
-                                self._save_json_dict(LOCK_BANK_PATH, self.lock_mem)
-                                self.show_hud(f"LOCK L{sl + 1} CLEARED", 1.0)
+                                self.lock_clear(sl)
                         else:
                             self.browser_open = not self.browser_open
                     elif ev in ("up", "down"):
@@ -1497,11 +1688,14 @@ class StarfishApp:
                             if on:
                                 self.lib.mp_trigger_drum(self.sel_drum, 110)
                         elif self.page == "LOCK":
-                            # Pads 1-8 recall L1..L8 live; Pads 9-16 store current state to L1..L8
-                            if pnum < 8:
+                            # All 16 pads act on L01..L16 according to active mode: RECALL / SAVE / CLEAR
+                            act = int(self.ui["lock_action"]) % 3
+                            if act == 0:
                                 self.lock_recall(pnum)
+                            elif act == 1:
+                                self.lock_store(pnum)
                             else:
-                                self.lock_store(pnum - 8)
+                                self.lock_clear(pnum)
                         else:
                             raw_midi = (self.octave + 1) * 12 + WHITE_OFFSETS[pnum]
                             midi = self._quantize_to_scale(raw_midi)
@@ -1510,6 +1704,8 @@ class StarfishApp:
                                 self.prog_key_trig_bar = (self.prog_key_trig_bar + 1) % max(4, int(self.ui["prog_bars"]))
                             if midi not in self.held_notes:
                                 self.held_notes.append(midi)
+                            if self.recording and self.playing:
+                                self.rec_active_notes[midi] = (self._rec_step_now(time.monotonic()), vel)
                             # ARP LATCH: pressing pads immediately auto-starts ARP & latches notes!
                             if self.ui["arp_latch"]:
                                 if not self.ui["arp_on"]:
@@ -1530,6 +1726,13 @@ class StarfishApp:
                         if self.page not in ("SEQ", "LOCK"):
                             raw_midi = (self.octave + 1) * 12 + WHITE_OFFSETS[pnum]
                             midi = self._quantize_to_scale(raw_midi)
+                            if midi in self.rec_active_notes:
+                                st_s, rvel = self.rec_active_notes.pop(midi)
+                                dur_s = (self._rec_step_now(time.monotonic()) - st_s) % 64.0
+                                if dur_s < 0.25 or dur_s > 32.0:
+                                    dur_s = 1.0
+                                if len(self.rec_events) < 256:
+                                    self.rec_events.append([round(st_s, 2), midi, rvel, round(dur_s, 2)])
                             if midi in self.held_notes:
                                 self.held_notes.remove(midi)
                             if not self.held_notes:
@@ -1550,13 +1753,38 @@ class StarfishApp:
         cb = getattr(n, "LED_BLUE", cc)
         cp = getattr(n, "LED_GREEN", cw)
         cs = getattr(n, "LED_ORANGE", cc)
-        for btn, pg in self.button_map.items():
-            led = n.LEDS.get(n.BUTTONS[btn])
+        cr = getattr(n, "LED_RED", cs)
+        if self.page == "LOCK":
+            act = int(self.ui["lock_action"]) % 3
+            btn_cols = (("BUTTON_1", cs, act == 1), ("BUTTON_2", cp, act == 0), ("BUTTON_3", cr, act == 2), ("BUTTON_4", cw, True))
+            for bn, col, lit in btn_cols:
+                bnum = n.BUTTON_NUMBER.get(bn)
+                if bnum is not None and bnum in n.BUTTONS:
+                    led = n.LEDS.get(n.BUTTONS[bnum])
+                    if led is not None:
+                        leds[led] = n.led_byte(col, n.BRIGHT if lit else n.DIM)
+        else:
+            for btn, pg in self.button_map.items():
+                led = n.LEDS.get(n.BUTTONS[btn])
+                if led is not None:
+                    leds[led] = n.led_byte(cw, n.BRIGHT if self.page == pg else n.DIM)
+        for btn, d_idx in self.group_map.items():
+            bname = n.BUTTONS.get(btn)
+            led = n.LEDS.get(bname) if bname else None
             if led is not None:
-                leds[led] = n.led_byte(cw, n.BRIGHT if self.page == pg else n.DIM)
+                leds[led] = n.led_byte(cs if d_idx == self.sel_drum else cb, n.BRIGHT if d_idx == self.sel_drum else n.DIM)
         play_led = n.LEDS.get("PLAY")
         if play_led is not None:
             leds[play_led] = n.led_byte(cp, n.BRIGHT if self.playing else n.DIM)
+        rec_led = n.LEDS.get("REC") or n.LEDS.get("RECORD")
+        if rec_led is not None:
+            leds[rec_led] = n.led_byte(cr, n.BRIGHT if self.recording else n.DIM)
+        stop_led = n.LEDS.get("STOP")
+        if stop_led is not None:
+            leds[stop_led] = n.led_byte(cw, n.DIM if self.playing else n.BRIGHT)
+        lock_led = n.LEDS.get("LOCK")
+        if lock_led is not None:
+            leds[lock_led] = n.led_byte(cs if (self.page == "LOCK" and self.ui["lock_action"] == 1) else cp, n.BRIGHT if self.page == "LOCK" else n.DIM)
         cur_step = self.lib.mp_get_cur_step()
         for pad in range(n.NUM_PADS):
             pnum = n.PAD_NUMBER[pad] - 1
@@ -1569,13 +1797,17 @@ class StarfishApp:
                 else:
                     leds[n.LED_PAD + pad] = n.led_byte(cb, n.DIM)
             elif self.page == "LOCK":
-                if pnum < 8:
-                    used = str(pnum) in self.lock_mem
-                    leds[n.LED_PAD + pad] = n.led_byte(cp if used else cb, n.BRIGHT if pnum == int(self.ui["lock_slot"]) else (n.BRIGHT if used else n.DIM))
+                used = str(pnum) in self.lock_mem
+                act = int(self.ui["lock_action"]) % 3
+                slot_col = getattr(n, LOCK_LED_NAMES[pnum & 15], cc)
+                if pnum == int(self.ui["lock_slot"]) % LOCK_SLOTS:
+                    leds[n.LED_PAD + pad] = n.led_byte(cr if act == 2 else slot_col, n.BRIGHT)
+                elif used:
+                    leds[n.LED_PAD + pad] = n.led_byte(cr if act == 2 else slot_col, n.BRIGHT)
                 else:
-                    leds[n.LED_PAD + pad] = n.led_byte(cs, n.BRIGHT if (pnum - 8) == int(self.ui["lock_slot"]) else n.DIM)
+                    leds[n.LED_PAD + pad] = n.led_byte(slot_col, n.DIM)
             else:
-                leds[n.LED_PAD + pad] = n.led_byte(cc, n.BRIGHT if self.pad_down[pad] else n.DIM)
+                leds[n.LED_PAD + pad] = n.led_byte(cr if (self.recording and self.pad_down[pad]) else cc, n.BRIGHT if self.pad_down[pad] else n.DIM)
 
     def fill_gfx_state(self, now, scope_buf):
         st = self.gfx_state
@@ -1739,7 +1971,7 @@ class StarfishApp:
         st.prog_notes_str = _cstr(notes_txt if notes_txt else PROG_DEFS[st.prog_style][1], 28)
         for ni in range(4):
             nb = resolve_prog_bar(st.prog_style, (pbar + ni) % max(4, min(16, st.prog_bars)), st.prog_bars, st.root, st.scale, st.prog_voicing)
-            st.prog_next_chords[ni].value = _cstr("--" if st.prog_style == 0 else ("MINIMAL" if nb["is_min"] else nb["chord_name"]), 12)
+            st.prog_next_chords[ni].value = _cstr("--" if st.prog_style == 0 else nb["chord_name"], 12)
         st.arp_latch_cnt = len(self.latch_notes)
         st.arp_cur_step = self.arp_step_idx & 7
         am = st.arp_mode
@@ -1753,6 +1985,18 @@ class StarfishApp:
         st.lock_slot = int(self.ui["lock_slot"]) % LOCK_SLOTS
         st.lock_action = int(self.ui["lock_action"]) % 3
         st.lock_quant = int(self.ui["lock_quant"]) % 3
+        st.lock_mode = int(self.ui["lock_action"]) % 3
+        st.recording = 1 if self.recording else 0
+        if hasattr(self.lib, "mp_get_reactive"):
+            self.lib.mp_get_reactive(self.react_buf)
+            st.peak = float(self.react_buf[0])
+            st.note_pulse = float(self.react_buf[1])
+            st.drum_pulse = float(self.react_buf[2])
+            st.last_midi = float(self.react_buf[3])
+        else:
+            st.note_pulse = 0.0
+            st.drum_pulse = 0.0
+            st.last_midi = 60.0
         for l_i in range(LOCK_SLOTS):
             st.lock_used[l_i] = 1 if str(l_i) in self.lock_mem else 0
         st.mem_valid = 1 if self.mem_snap is not None else 0
@@ -1789,8 +2033,8 @@ def main():
 
     nimh = load_demo()
     lib = ctypes.CDLL(so_path)
-    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 5:
-        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v5). Re-upload & rebuild via GitHub Actions.")
+    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 6:
+        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v6). Re-upload & rebuild via GitHub Actions.")
         sys.exit(1)
 
     lib.mp_set_gain.argtypes = (ctypes.c_float,)
@@ -1806,6 +2050,8 @@ def main():
     lib.mp_get_cur_step.restype = ctypes.c_int
     lib.mp_get_peak.restype = ctypes.c_float
     lib.mp_get_scope.argtypes = (ctypes.POINTER(ctypes.c_float),)
+    if hasattr(lib, "mp_get_reactive"):
+        lib.mp_get_reactive.argtypes = (ctypes.POINTER(ctypes.c_float),)
     lib.mp_stats.argtypes = (ctypes.POINTER(ctypes.c_uint32),)
     lib.mp_gfx_clear.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int)
     lib.mp_gfx_render_left.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(StarfishGfxState))
@@ -1908,6 +2154,17 @@ def main():
                 say("STOPPED: FILE held 1.5s")
                 break
             now = time.monotonic()
+            if app.rec_hold_since is not None and not app.rec_hold_cleared and (now - app.rec_hold_since) >= 1.0:
+                app.rec_hold_cleared = True
+                app.recording = False
+                if app.page == "SEQ":
+                    for s_i in range(16):
+                        app.lib.mp_set_drum_step(app.sel_drum, s_i, 0)
+                    app.show_hud(f"CLEARED {app.drum_names[app.sel_drum]}", 1.2)
+                else:
+                    app.rec_events.clear()
+                    app.rec_active_notes.clear()
+                    app.show_hud("LOOP CLEARED", 1.2)
             app.tick_tracks(now)
             lib.mp_get_scope(scope_buf)
             st = app.fill_gfx_state(now, scope_buf)
