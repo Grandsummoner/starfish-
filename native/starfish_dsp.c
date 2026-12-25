@@ -176,6 +176,7 @@ static volatile float g_peak_lvl = 0.0f;
 static volatile float g_peak_env = 0.0f;
 static volatile float g_note_pulse = 0.0f;
 static volatile float g_drum_pulse = 0.0f;
+static volatile float g_drum_levels[DRUM_VOICES];
 static volatile int   g_last_note_midi = 60;
 static volatile uint32_t g_xruns = 0;
 static volatile uint32_t g_load_pct = 0;
@@ -294,6 +295,7 @@ static void trigger_drum(int v, float vel) {
     if (vel > 0.05f) {
         float dp = clampf(vel, 0.2f, 1.0f);
         if (dp > g_drum_pulse) g_drum_pulse = dp;
+        if (dp > g_drum_levels[v]) g_drum_levels[v] = dp;
         if (dp * 0.7f > g_peak_env) g_peak_env = dp * 0.7f;
     }
     switch (v) {
@@ -615,6 +617,10 @@ static void render_block(float *out_lr, int frames) {
     if (g_note_pulse < 0.004f) g_note_pulse = 0.0f;
     g_drum_pulse *= 0.942f;
     if (g_drum_pulse < 0.004f) g_drum_pulse = 0.0f;
+    for (int dv = 0; dv < DRUM_VOICES; dv++) {
+        g_drum_levels[dv] *= 0.935f;
+        if (g_drum_levels[dv] < 0.005f) g_drum_levels[dv] = 0.0f;
+    }
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -891,6 +897,13 @@ void mp_get_reactive(float *out_4) {
     out_4[1] = g_note_pulse;
     out_4[2] = g_drum_pulse;
     out_4[3] = (float)g_last_note_midi;
+}
+
+void mp_get_drum_levels(float *out_8) {
+    if (!out_8) return;
+    for (int i = 0; i < DRUM_VOICES; i++) {
+        out_8[i] = g_drum_levels[i];
+    }
 }
 
 void mp_all_notes_off(void) {
