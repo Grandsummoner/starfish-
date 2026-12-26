@@ -157,6 +157,16 @@ typedef struct {
     int32_t rec_bars, rec_sync, rec_countin, metro_on, rec_count_left, rec_cur_bar;
     char bank_hdr[32];
     char browser_banks[8][6];
+    /* v12: 4-bar SEQ, drum kit name, SWING overlay, CHORD mode, LOCK chain, PB/MW, ARP idle gate */
+    int32_t view_bar, play_bar, drm_loop, bar_view, auto_fill, fill_active;
+    char drum_kit_name[20];
+    int32_t swing_overlay;
+    float swing_pct;
+    char chord_last_name[16];
+    int32_t chain_len, chain_pos, chain_holding, chain_active;
+    uint8_t chain_slots[16];
+    float pitch_bend, mod_wheel;
+    int32_t arp_has_input;
 } StarfishGfxState;
 
 /* Deep obsidian high-contrast palette for Maschine+ IPS LCD */
@@ -228,8 +238,11 @@ static uint32_t theme_border_col(const StarfishGfxState *st) {
     uint32_t b = (ac & 0xFF) / 3 + 22;
     return (r << 16) | (g << 8) | b;
 }
+static const int TOP_TAB_PG[8] = {
+    PG_HOME, PG_SEL, PG_ENV, PG_FX, PG_LFO, PG_EDIT, PG_GLO, PG_SEQ
+};
 static const char *PAGE_LABELS[8] = {
-    "FX", "SEL", "ENV", "LFO", "EDIT", "GLO", "ARP", "SEQ"
+    "HOME", "SEL", "ENV", "FX", "LFO", "EDIT", "GLO", "SEQ"
 };
 static const uint32_t DRUM_COLS[8] = {
     0xF43F5Eu, 0xFB923Cu, 0xFACC15u, 0xA3E635u,
@@ -701,8 +714,8 @@ static void blit_buf(const uint32_t *src, uint8_t *dst, uint32_t stride, int dst
 static void draw_top_tabs(uint32_t *fb, int start_idx, int active_page) {
     int bw = (SF_W - 22) / 4;
     for (int i = 0; i < 4; i++) {
-        int pg_i = start_idx + i; /* 0..7 -> FX..SEQ */
-        int pg_id = PG_FX + pg_i;
+        int pg_i = start_idx + i; /* 0..7 -> HOME, SEL, ENV, FX, LFO, EDIT, GLO, SEQ */
+        int pg_id = TOP_TAB_PG[pg_i];
         int act = (active_page == pg_id);
         uint32_t pc = PAGE_COLS[pg_id];
         int bx = 8 + i * (bw + 2);
@@ -1696,24 +1709,29 @@ static void draw_arp_panel(uint32_t *fb, const StarfishGfxState *st, int x0, int
             snprintf(lc, sizeof(lc), "HELD:%d", st->arp_latch_cnt);
             fb_text_right(fb, x0 + pw - 10, y0 + 6, lc, C_AMBER, 1);
         }
-        int cur = st->arp_on ? (st->arp_cur_step & 7) : (((int)(t * bpm_hz * 4.0f)) & 7);
+        int arp_anim = (st->arp_on && st->arp_has_input);
+        int cur = arp_anim ? (st->arp_cur_step & 7) : -1;
         int bw = (pw - 32) / 8;
         for (int i = 0; i < 8; i++) {
             int h_raw = PAT_H[am][(i + rot) & 7];
             int bh = 18 + (h_raw * (ph - 64)) / 38;
             int bx = x0 + 14 + i * (bw + 1), by = y0 + ph - 18 - bh;
-            int hit = (i == cur);
-            uint32_t col = hit ? C_WHITE : (st->arp_latch ? C_AMBER : (am >= 6 ? C_PURPLE : (st->arp_on ? ac : 0x334155u)));
+            int hit = (arp_anim && i == cur);
+            uint32_t col = hit ? C_WHITE : (st->arp_latch && st->arp_has_input ? C_AMBER : (am >= 6 ? C_PURPLE : (arp_anim ? ac : 0x334155u)));
             fb_rrect(fb, bx, y0 + 28, bw - 4, ph - 46, 3.0f, 0x0A1322u, 1.0f);
-            fb_rrect(fb, bx, by, bw - 4, bh, 3.0f, col, st->arp_on || hit ? 0.96f : 0.62f);
+            fb_rrect(fb, bx, by, bw - 4, bh, 3.0f, col, arp_anim || hit ? 0.96f : 0.45f);
             if (hit) fb_glow(fb, bx + (bw - 4) * 0.5f, (float)by, 14.0f, col, 0.72f);
+        }
+        if (st->arp_on && !st->arp_has_input) {
+            fb_text_center(fb, x0 + pw / 2, y0 + ph / 2, "HOLD OR LATCH NOTES", C_SEC, 1);
         }
     } else if (sub == 1) {
         /* ARP 2/3: 8-bar octave/density/gate/accent sequencer matching OG app/app.c */
         char hdr[48];
         snprintf(hdr, sizeof(hdr), "OCT %d  DENS %d%%  GATE %d%%  ACC %d%%", st->arp_oct, (int)st->arp_density, (int)st->arp_gate, (int)st->arp_accent);
         fb_text(fb, x0 + 10, y0 + 6, hdr, ac, 1);
-        int cur = ((int)(t * bpm_hz * 4.0f)) & 7;
+        int arp_anim = (st->arp_on && st->arp_has_input);
+        int cur = arp_anim ? (st->arp_cur_step & 7) : -1;
         int gw = (pw - 28) / 8;
         for (int i = 0; i < 8; i++) {
             int db = ((i & 3) == 0);
@@ -1723,10 +1741,10 @@ static void draw_arp_panel(uint32_t *fb, const StarfishGfxState *st, int x0, int
             int bx = x0 + 14 + i * gw, bw = gw - 5;
             int fill_w = (int)(bw * clamp01(st->arp_gate * 0.01f));
             if (fill_w < 5) fill_w = 5;
-            uint32_t col = dropped ? 0x1E293Bu : (i == cur ? C_AMBER : (db ? C_GREEN : ac));
+            uint32_t col = dropped ? 0x1E293Bu : ((arp_anim && i == cur) ? C_AMBER : (db ? (arp_anim ? C_GREEN : 0x264B3Eu) : (arp_anim ? ac : 0x334155u)));
             fb_rrect(fb, bx, y0 + 28, bw, ph - 44, 3.0f, 0x0A1322u, 1.0f);
-            fb_rrect(fb, bx, y0 + ph - 16 - bh, fill_w, bh, 3.0f, col, dropped ? 0.5f : 0.96f);
-            if (i == cur && !dropped) fb_glow(fb, bx + fill_w * 0.5f, y0 + ph - 16 - bh, 12.0f, C_AMBER, 0.7f);
+            fb_rrect(fb, bx, y0 + ph - 16 - bh, fill_w, bh, 3.0f, col, dropped ? 0.5f : (arp_anim ? 0.96f : 0.48f));
+            if (arp_anim && i == cur && !dropped) fb_glow(fb, bx + fill_w * 0.5f, y0 + ph - 16 - bh, 12.0f, C_AMBER, 0.7f);
         }
     } else {
         /* ARP 3/3: Exact OG Progression Hero Card + Rolling 4-Bar Strip + 4..16 Pip Map */
@@ -1747,15 +1765,17 @@ static void draw_arp_panel(uint32_t *fb, const StarfishGfxState *st, int x0, int
         fb_rrect(fb, x0 + 8, y0 + 24, hw, 84, 5.0f, 0x0A1322u, 1.0f);
         fb_rrect_border(fb, x0 + 8, y0 + 24, hw, 84, 5.0f, 1.4f, st->prog_style ? scol : C_BORDER, 1.0f);
         if (st->prog_style == 0) {
-            fb_text(fb, x0 + 18, y0 + 44, "SELECT PROG STYLE", C_SEC, 2);
-            fb_text(fb, x0 + 18, y0 + 72, "16 EDM/TRANCE SETS SYNCED TO KEY", C_SKY, 1);
+            fb_text(fb, x0 + 18, y0 + 44, "PROG OFF", C_SEC, 2);
+            fb_text(fb, x0 + 18, y0 + 72, "CHOOSE STYLE FOR AUTO CHORDS", C_SKY, 1);
         } else {
             fb_text(fb, x0 + 18, y0 + 38, st->prog_chord_name, st->prog_is_min ? C_SEC : C_WHITE, 3);
             fb_text_right(fb, x0 + hw - 4, y0 + 34, st->prog_roman, scol, 2);
             fb_text_right(fb, x0 + hw - 4, y0 + 58, ARTS[st->prog_art % 6], C_AMBER, 1);
             fb_text(fb, x0 + 18, y0 + 84, st->prog_notes_str, ac, 1);
-            float pulse = 0.5f + 0.5f * sinf(t * bpm_hz * 6.283f);
-            fb_glow(fb, x0 + 22.0f, y0 + 96.0f, 12.0f + pulse * 6.0f, scol, 0.35f);
+            if (st->playing || st->arp_has_input) {
+                float pulse = 0.5f + 0.5f * sinf(t * bpm_hz * 6.283f);
+                fb_glow(fb, x0 + 22.0f, y0 + 96.0f, 12.0f + pulse * 6.0f, scol, 0.35f);
+            }
         }
 
         /* Right Rolling 4-Bar Strip */
@@ -1814,16 +1834,17 @@ static void draw_glo_panel(uint32_t *fb, const StarfishGfxState *st, int x0, int
         }
         fb_text_center(fb, (int)cx, (int)cy - 4, st->root_name, C_WHITE, 2);
 
-        float mx = x0 + pw * 0.74f, my = cy;
-        float beat = fmodf(t * (st->bpm / 60.0f), 1.0f);
-        float pr = 22.0f + (1.0f - beat) * 22.0f;
-        fb_glow(fb, mx, my, pr + 10.0f, ac, (1.0f - beat) * 0.55f);
-        fb_ring(fb, mx, my, pr, 2.2f, ac, 1.0f - beat * 0.7f);
-        fb_circle(fb, mx, my, 18.0f + pk * 6.0f, C_CARD_ALT, 1.0f);
-        char bt[16];
-        snprintf(bt, sizeof(bt), "%d", st->bpm);
-        fb_text_center(fb, (int)mx, (int)my - 7, bt, C_WHITE, 2);
-        fb_text_center(fb, (int)mx, (int)my + 11, "BPM", ac, 1);
+        /* Right side: Master Tune & Velocity Curve cards (replaces Tempo/Chord) */
+        int rx = x0 + (int)(pw * 0.56f), rw = (int)(pw * 0.40f);
+        fb_rrect(fb, rx, y0 + 18, rw, 50, 5.0f, 0x070E1Bu, 1.0f);
+        fb_rrect_border(fb, rx, y0 + 18, rw, 50, 5.0f, 1.2f, dim_c(C_AMBER, 0.8f), 1.0f);
+        fb_text_center(fb, rx + rw / 2, y0 + 26, "MASTER TUNE", C_AMBER, 1);
+        fb_text_center(fb, rx + rw / 2, y0 + 44, st->k_val[2], C_WHITE, 2);
+
+        fb_rrect(fb, rx, y0 + 76, rw, 50, 5.0f, 0x070E1Bu, 1.0f);
+        fb_rrect_border(fb, rx, y0 + 76, rw, 50, 5.0f, 1.2f, dim_c(ac, 0.8f), 1.0f);
+        fb_text_center(fb, rx + rw / 2, y0 + 84, "VEL CURVE", ac, 1);
+        fb_text_center(fb, rx + rw / 2, y0 + 102, st->k_val[3], C_WHITE, 2);
     } else if (sub == 1) {
         /* GLO 2/4: Real OG 8-Theme Swatch Selector + VOICE + POLY + 6 AT DEST */
         static const char *TH_SH[8] = { "MONO", "ABYS", "EMRL", "SOLR", "CORL", "VAPR", "PRSM", "RND*" };
@@ -1891,25 +1912,29 @@ static void draw_glo_panel(uint32_t *fb, const StarfishGfxState *st, int x0, int
         fb_text_center(fb, (int)cx, (int)cy - 3, ct, C_WHITE, 1);
         fb_text_center(fb, (int)cx, y0 + ph - 16, "RANDOMIZE ENGINE READY", ac, 1);
     } else {
-        /* GLO 4/4: Live MIDI packet lanes + BT wave arcs + OUT level arc */
-        fb_text(fb, x0 + 12, y0 + 10, "MIDI & BLUETOOTH I/O", ac, 1);
+        /* GLO 4/4: Live MIDI channel lanes + PAN MODE & LIM MODE cards */
+        fb_text(fb, x0 + 12, y0 + 10, "MIDI ROUTING & MASTER BUS", ac, 1);
         for (int l = 0; l < 2; l++) {
-            int ly = y0 + 44 + l * 38;
+            int ly = y0 + 44 + l * 42;
             uint32_t lc = l == 0 ? ac : C_AMBER;
-            fb_text(fb, x0 + 12, ly - 10, l == 0 ? "SYNTH MIDI" : "DRUM MIDI", lc, 1);
-            fb_rrect(fb, x0 + 12, ly + 2, (int)(pw * 0.62f), 8, 3.0f, C_TRACK, 1.0f);
+            fb_text(fb, x0 + 12, ly - 10, l == 0 ? "SYNTH MIDI CH" : "DRUM MIDI CH", lc, 1);
+            fb_text_right(fb, x0 + 12 + (int)(pw * 0.50f), ly - 10, st->k_val[l], C_WHITE, 1);
+            fb_rrect(fb, x0 + 12, ly + 2, (int)(pw * 0.50f), 8, 3.0f, C_TRACK, 1.0f);
             float p = fmodf(t * (1.2f + l * 0.5f), 1.0f);
-            float px = x0 + 16 + p * (pw * 0.58f);
+            float px = x0 + 16 + p * (pw * 0.46f);
             fb_glow(fb, px, ly + 6.0f, 10.0f, lc, 0.7f);
             fb_rrect(fb, (int)px - 8, ly + 2, 16, 8, 3.0f, C_WHITE, 1.0f);
         }
-        float bx = x0 + pw * 0.82f, by = y0 + ph * 0.56f;
-        for (int r = 0; r < 3; r++) {
-            float phs = fmodf(t * 0.9f + r * 0.33f, 1.0f);
-            fb_ring(fb, bx, by, 10.0f + phs * 34.0f, 1.8f, ac, (1.0f - phs) * 0.9f);
-        }
-        fb_circle(fb, bx, by, 6.0f + pk * 4.0f, C_WHITE, 1.0f);
-        fb_text_center(fb, (int)bx, y0 + ph - 18, "BT + OUT", ac, 1);
+        int rx = x0 + (int)(pw * 0.58f), rw = (int)(pw * 0.39f);
+        fb_rrect(fb, rx, y0 + 28, rw, 46, 5.0f, 0x070E1Bu, 1.0f);
+        fb_rrect_border(fb, rx, y0 + 28, rw, 46, 5.0f, 1.2f, dim_c(C_PURPLE, 0.85f), 1.0f);
+        fb_text_center(fb, rx + rw / 2, y0 + 35, "PAN MODE", C_PURPLE, 1);
+        fb_text_center(fb, rx + rw / 2, y0 + 52, st->k_val[2], C_WHITE, 2);
+
+        fb_rrect(fb, rx, y0 + 82, rw, 46, 5.0f, 0x070E1Bu, 1.0f);
+        fb_rrect_border(fb, rx, y0 + 82, rw, 46, 5.0f, 1.2f, dim_c(C_GREEN, 0.85f), 1.0f);
+        fb_text_center(fb, rx + rw / 2, y0 + 89, "LIMITER MODE", C_GREEN, 1);
+        fb_text_center(fb, rx + rw / 2, y0 + 106, st->k_val[3], C_WHITE, 2);
     }
 }
 
@@ -2155,6 +2180,28 @@ static void draw_tempo_overlay(uint32_t *fb, const StarfishGfxState *st) {
     fb_text_center(fb, SF_W / 2, by + 93, "4D: +-1.0  |  SHIFT+4D: +-0.1", C_SEC, 1);
 }
 
+static void draw_swing_overlay(uint32_t *fb, const StarfishGfxState *st) {
+    int bx = 66, by = 68, bw = SF_W - 132, bh = 114;
+    fb_glow(fb, SF_W * 0.5f, by + bh * 0.5f, 82.0f, C_CYAN, 0.22f);
+    fb_rrect(fb, bx, by, bw, bh, 7.0f, 0x070B14u, 0.97f);
+    fb_rrect_border(fb, bx, by, bw, bh, 7.0f, 2.0f, C_CYAN, 1.0f);
+    fb_text_center(fb, SF_W / 2, by + 11, "GLOBAL SWING (DRUMS + ARP + LOOP)", C_CYAN, 1);
+
+    float sw = st->swing_pct;
+    if (sw < 50.0f) sw = 50.0f;
+    if (sw > 75.0f) sw = 75.0f;
+    char stxt[24];
+    snprintf(stxt, sizeof(stxt), "%d%%", (int)(sw + 0.5f));
+    fb_text_center(fb, SF_W / 2, by + 35, stxt, C_WHITE, 3);
+
+    int mw = bw - 60, mx = bx + 30;
+    float norm = (sw - 50.0f) / 25.0f;
+    fb_rrect(fb, mx, by + 72, mw, 10, 4.0f, C_TRACK, 1.0f);
+    int fw = (int)(mw * norm);
+    if (fw > 2) fb_rrect(fb, mx, by + 72, fw, 10, 4.0f, C_CYAN, 1.0f);
+    fb_text_center(fb, SF_W / 2, by + 93, "4D: ADJUST  |  SWING: CLOSE", C_SEC, 1);
+}
+
 static void draw_save_panel(uint32_t *fb, const StarfishGfxState *st, int x0, int y0, int pw, int ph) {
     /* Simple OG 128-slot Bank X selector (X000..X127) — NO Save/Revert clutter! */
     float t = st->t;
@@ -2184,52 +2231,72 @@ static void draw_save_panel(uint32_t *fb, const StarfishGfxState *st, int x0, in
 }
 
 static void draw_lock_panel(uint32_t *fb, const StarfishGfxState *st, int x0, int y0, int pw, int ph) {
-    /* 16 colour-coded Save / Recall / Clear slots mapped 1:1 to all 16 Maschine+ pads */
+    /* 16 colour-coded Save / Recall / Clear / Chain slots mapped 1:1 to all 16 Maschine+ pads */
     static const uint32_t LOCK_COLS[16] = {
         0x22D3EEu, 0x14B8A6u, 0x4ADE80u, 0xA3E635u,
         0xFACC15u, 0xFB923Cu, 0xF97316u, 0xEF4444u,
         0xFB7185u, 0xF472B6u, 0xE879F9u, 0xD946EFu,
         0xC084FCu, 0x818CF8u, 0x60A5FAu, 0xE2E8F0u
     };
-    int mode = st->lock_mode % 3; /* 0=RECALL, 1=SAVE, 2=CLEAR */
+    int mode = st->lock_mode & 3; /* 0=SAVE, 1=RECALL, 2=CLEAR, 3=CHAIN */
     int sel_slot = ((st->lock_slot % 16) + 16) % 16;
-    static const char *MODE_NM[3] = { "RECALL 1-16", "SAVE 1-16", "CLEAR 1-16" };
-    uint32_t mcol = (mode == 1) ? C_AMBER : ((mode == 2) ? 0xEF4444u : C_GREEN);
+    static const char *MODE_NM[4] = { "SAVE", "RECALL", "CLEAR", "CHAIN" };
+    static const uint32_t MODE_COL[4] = { C_ORANGE, C_GREEN, 0xEF4444u, C_CYAN };
+    uint32_t mcol = MODE_COL[mode];
 
-    /* Top 4 knob-button action pills matching K1 order: 1:RECALL | 2:SAVE | 3:CLEAR | 4:EXIT */
-    const char *btns[4] = { "1:RECALL", "2:SAVE", "3:CLEAR", "4:EXIT" };
-    int b_act[4] = { mode == 0, mode == 1, mode == 2, 0 };
-    uint32_t bcol[4] = { C_GREEN, C_AMBER, 0xEF4444u, C_SEC };
+    /* Top 4 buttons: 1:SAVE (Orange) | 2:RECALL (Green) | 3:CLEAR (Red) | 4:CHAIN (Cyan) */
+    const char *btns[4] = { "1:SAVE", "2:RECALL", "3:CLEAR", "4:CHAIN" };
     int bw = (pw - 36) / 4;
     for (int i = 0; i < 4; i++) {
         int bx = x0 + 10 + i * (bw + 5);
-        fb_rrect(fb, bx, y0 + 5, bw, 17, 3.0f, b_act[i] ? dim_c(bcol[i], 0.35f) : C_CARD_ALT, 1.0f);
-        fb_rrect_border(fb, bx, y0 + 5, bw, 17, 3.0f, b_act[i] ? 1.5f : 1.0f, b_act[i] ? bcol[i] : C_BORDER, 1.0f);
-        fb_text_center(fb, bx + bw / 2, y0 + 9, btns[i], b_act[i] ? C_WHITE : bcol[i], 1);
+        int act = (i == mode) || (i == 3 && (st->chain_holding || st->chain_active));
+        uint32_t bc = MODE_COL[i];
+        fb_rrect(fb, bx, y0 + 5, bw, 17, 3.0f, act ? dim_c(bc, 0.38f) : C_CARD_ALT, 1.0f);
+        fb_rrect_border(fb, bx, y0 + 5, bw, 17, 3.0f, act ? 1.6f : 1.0f, act ? bc : C_BORDER, 1.0f);
+        fb_text_center(fb, bx + bw / 2, y0 + 9, btns[i], act ? C_WHITE : bc, 1);
     }
 
     /* 4x4 grid matching physical Maschine+ pads (Row 0 top = L13..L16, Row 3 bottom = L01..L04) */
     static const int PAD_ROWS[4][4] = { {12,13,14,15}, {8,9,10,11}, {4,5,6,7}, {0,1,2,3} };
-    int cw = (pw - 36) / 4, ch = (ph - 58) / 4;
+    int has_chain = (st->chain_len > 0);
+    int cw = (pw - 36) / 4, ch = (ph - (has_chain ? 68 : 58)) / 4;
     for (int r = 0; r < 4; r++) {
         for (int c = 0; c < 4; c++) {
             int idx = PAD_ROWS[r][c];
             int sx = x0 + 10 + c * (cw + 5), sy = y0 + 27 + r * (ch + 3);
             int used = st->lock_used[idx];
             int is_sel = (idx == sel_slot);
+            int in_cur_ch = (st->chain_active && st->chain_len > 0 && st->chain_slots[st->chain_pos % st->chain_len] == idx);
             uint32_t scol = LOCK_COLS[idx];
-            uint32_t bg = used ? dim_c(scol, mode == 2 ? 0.25f : 0.42f) : 0x070E1Bu;
-            uint32_t brd = is_sel ? C_WHITE : (used ? scol : dim_c(scol, 0.38f));
+            uint32_t bg = used ? dim_c(scol, mode == 2 ? 0.25f : (in_cur_ch ? 0.65f : 0.42f)) : 0x050911u;
+            uint32_t brd = in_cur_ch ? C_CYAN : (is_sel ? C_WHITE : (used ? scol : 0x162233u));
             fb_rrect(fb, sx, sy, cw, ch - 1, 3.0f, bg, 1.0f);
-            fb_rrect_border(fb, sx, sy, cw, ch - 1, 3.0f, is_sel ? 1.8f : 1.1f, brd, 1.0f);
+            fb_rrect_border(fb, sx, sy, cw, ch - 1, 3.0f, (is_sel || in_cur_ch) ? 1.8f : 1.0f, brd, 1.0f);
             char lbl[16];
-            snprintf(lbl, sizeof(lbl), "L%02d%s", idx + 1, used ? "*" : "");
-            fb_text_center(fb, sx + cw / 2, sy + (ch / 2) - 4, lbl, used ? C_WHITE : dim_c(scol, 0.85f), 1);
+            snprintf(lbl, sizeof(lbl), "L%02d", idx + 1);
+            fb_text_center(fb, sx + cw / 2, sy + (ch / 2) - 4, lbl, used ? C_WHITE : 0x334155u, 1);
         }
     }
-    char ftr[60];
-    snprintf(ftr, sizeof(ftr), "MODE: %s  |  K1: MODE  |  LOCK: EXIT", MODE_NM[mode]);
-    fb_text_center(fb, x0 + pw / 2, y0 + ph - 13, ftr, mcol, 1);
+    if (has_chain) {
+        char cstr[64] = "";
+        int off = 0;
+        int show = st->chain_len > 8 ? 8 : st->chain_len;
+        for (int i = 0; i < show && off < 54; i++) {
+            off += snprintf(cstr + off, sizeof(cstr) - off, "%s%s%d", i > 0 ? ">" : "",
+                            (st->chain_active && i == (st->chain_pos % st->chain_len)) ? "(" : "",
+                            st->chain_slots[i] + 1);
+            if (st->chain_active && i == (st->chain_pos % st->chain_len) && off < 60)
+                off += snprintf(cstr + off, sizeof(cstr) - off, ")");
+        }
+        if (st->chain_len > 8 && off < 58) snprintf(cstr + off, sizeof(cstr) - off, "+%d", st->chain_len - 8);
+        fb_text(fb, x0 + 12, y0 + ph - 24, st->chain_holding ? "BUILDING:" : "CHAIN:", C_CYAN, 1);
+        fb_text(fb, x0 + 68, y0 + ph - 24, cstr, C_WHITE, 1);
+    }
+    char ftr[64];
+    if (st->chain_holding) snprintf(ftr, sizeof(ftr), "HOLD CHAIN + TAP PADS  |  RELEASE TO RUN");
+    else if (st->chain_active) snprintf(ftr, sizeof(ftr), "CHAIN RUNNING  |  STOP: CANCEL  |  LOCK: EXIT");
+    else snprintf(ftr, sizeof(ftr), "MODE: %s  |  HOLD 4:CHAIN  |  LOCK: EXIT", MODE_NM[mode]);
+    fb_text_center(fb, x0 + pw / 2, y0 + ph - 12, ftr, mcol, 1);
 }
 
 /* ==================== CUTE ANIMATED STARFISH DRUMMER & SIDEKICK (SEQ) ==================== */
@@ -3130,7 +3197,7 @@ static void draw_visual_kit(uint32_t *fb, const StarfishGfxState *st, int sx, in
 
 /* ==================== PUBLIC C ABI ==================== */
 
-int mp_gfx_version(void) { return 10; }
+int mp_gfx_version(void) { return 12; }
 
 void mp_gfx_clear(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int buf_len) {
     fb_clear(g_fb_a, 0x000000u);
@@ -3168,6 +3235,18 @@ void mp_gfx_render_left(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int
     fb_text(fb, 88, 31, st->preset_name, C_WHITE, 1);
     /* Compact live stereo L/R VU meter in top bar */
     draw_vu_meter(fb, SF_W - 148, 30, 44, 10, st->peak_l, st->peak_r, st->lim_gr);
+    if (st->chord_mode) {
+        fb_rrect(fb, SF_W - 224, 29, 40, 13, 3.0f, 0x312E81u, 0.96f);
+        fb_rrect_border(fb, SF_W - 224, 29, 40, 13, 3.0f, 1.0f, C_PURPLE, 0.95f);
+        fb_text_center(fb, SF_W - 204, 31, st->chord_last_name[0] ? st->chord_last_name : "CHRD", C_WHITE, 1);
+    } else if (fabsf(st->pitch_bend) > 0.05f || st->mod_wheel > 0.05f) {
+        char pm[12];
+        if (fabsf(st->pitch_bend) > 0.05f) snprintf(pm, sizeof(pm), "PB%+d", (int)(st->pitch_bend * 2.0f + (st->pitch_bend > 0 ? 0.5f : -0.5f)));
+        else snprintf(pm, sizeof(pm), "MW%d", (int)(st->mod_wheel * 99.0f));
+        fb_rrect(fb, SF_W - 220, 29, 36, 13, 3.0f, 0x0C4A6Eu, 0.95f);
+        fb_rrect_border(fb, SF_W - 220, 29, 36, 13, 3.0f, 1.0f, C_CYAN, 0.95f);
+        fb_text_center(fb, SF_W - 202, 31, pm, C_WHITE, 1);
+    }
     if (st->fixed_vel) {
         fb_rrect(fb, SF_W - 180, 29, 26, 13, 3.0f, 0x78350Fu, 0.95f);
         fb_rrect_border(fb, SF_W - 180, 29, 26, 13, 3.0f, 1.0f, C_AMBER, 0.9f);
@@ -3228,6 +3307,8 @@ void mp_gfx_render_left(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int
         draw_vol_overlay(fb, st);
     } else if (st->tempo_overlay) {
         draw_tempo_overlay(fb, st);
+    } else if (st->swing_overlay) {
+        draw_swing_overlay(fb, st);
     }
 
     if (st->file_active) {
@@ -3310,9 +3391,33 @@ void mp_gfx_render_right(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, in
     }
 
     if (st->page == PG_SEQ) {
-        char hdr[48];
-        snprintf(hdr, sizeof(hdr), "8-TRACK DRUM GRID  %d BPM  K%d", st->bpm, st->drum_kit + 1);
+        int vb = st->view_bar & 3;
+        int pb = st->play_bar & 3;
+        int dloop = st->drm_loop;
+        if (dloop < 1 || dloop > 4) dloop = 4;
+        char hdr[56];
+        snprintf(hdr, sizeof(hdr), "K%02d %s", st->drum_kit + 1, st->drum_kit_name[0] ? st->drum_kit_name : "DRUMS");
         fb_text(fb, 8, 31, hdr, 0xF59E0Bu, 1);
+        /* BAR 1..4 pills + FLW/PIN + FILL indicators */
+        int bx0 = 238;
+        for (int b = 0; b < 4; b++) {
+            int bx = bx0 + b * 24;
+            int in_l = (b < dloop);
+            int is_v = (b == vb);
+            int is_p = (st->playing && b == pb);
+            uint32_t bg = is_v ? 0xF59E0Bu : (is_p ? 0x15803Du : (in_l ? 0x102032u : 0x070C15u));
+            fb_rrect(fb, bx, 29, 21, 13, 2.5f, bg, 1.0f);
+            if (is_p || is_v) fb_rrect_border(fb, bx, 29, 21, 13, 2.5f, 1.0f, is_p ? C_GREEN : C_WHITE, 0.95f);
+            char bt[4];
+            snprintf(bt, sizeof(bt), "%d", b + 1);
+            fb_text_center(fb, bx + 10, 31, bt, is_v ? 0x040812u : (in_l ? C_WHITE : 0x475569u), 1);
+        }
+        fb_rrect(fb, 340, 29, 28, 13, 2.5f, st->bar_view ? 0x3B0764u : 0x083344u, 1.0f);
+        fb_text_center(fb, 354, 31, st->bar_view ? "PIN" : "FLW", st->bar_view ? C_PURPLE : C_CYAN, 1);
+        if (st->fill_active) {
+            fb_rrect(fb, 372, 29, 34, 13, 2.5f, 0x991B1Bu, 1.0f);
+            fb_text_center(fb, 389, 31, "FILL", C_AMBER, 1);
+        }
         fb_rect(fb, 8, 45, SF_W - 16, 1, C_BORDER);
         int sw = (SF_W - 44) / 16;
         for (int v = 0; v < 8; v++) {
@@ -3324,7 +3429,7 @@ void mp_gfx_render_right(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, in
             for (int s = 0; s < 16; s++) {
                 int sx = 36 + s * sw;
                 int on = st->drum_grid[v * 16 + s];
-                int hd = st->playing && (s == st->cur_step);
+                int hd = st->playing && (pb == vb) && (s == st->cur_step);
                 fb_rrect(fb, sx, ry, sw - 2, 16, 2.0f, on ? vc : ((s % 4 == 0) ? 0x102032u : C_CARD), 1.0f);
                 if (hd) fb_rrect_border(fb, sx, ry, sw - 2, 16, 2.0f, 1.2f, C_WHITE, 1.0f);
             }
