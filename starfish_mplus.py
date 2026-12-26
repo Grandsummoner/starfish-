@@ -1011,8 +1011,23 @@ class StarfishApp:
             "ui": dict(self.ui),
             "preset_idx": int(self.preset_idx),
             "octave": int(self.octave),
-            "bpm": int(self.bpm),
+            "bpm": float(self.bpm),
             "vis_kit": int(self.vis_kit),
+            "vis_intens": int(self.vis_intens),
+            "vis_hue": int(self.vis_hue),
+            "vis_chaos": int(self.vis_chaos),
+            "drum_kit": int(self.drum_kit),
+            "drum_pat": int(self.drum_pat),
+            "drum_params": [dict(dp) for dp in self.drum_params],
+            "mute_mask": int(self.mute_mask),
+            "rec_events": [list(ev) for ev in self.rec_events],
+            "pitch_bend": float(self.pitch_bend),
+            "mod_wheel": float(self.mod_wheel),
+            "strip_mode": int(self.strip_mode),
+            "kb_mode": bool(self.kb_mode),
+            "chord_mode": bool(self.chord_mode),
+            "notes_mode": bool(self.notes_mode),
+            "latch_notes": [int(m) for m in self.latch_notes],
             "drums": drums,
             "drum_step_fx": [
                 {str(st): dict(fv) for st, fv in self.drum_step_fx[v].items()}
@@ -1024,6 +1039,7 @@ class StarfishApp:
     def restore_snapshot(self, snap, keep_latch=True):
         if not snap:
             return
+        self._release_pad_synth_notes()
         old_latch = self.ui.get("arp_latch", 0)
         old_arp_on = self.ui.get("arp_on", 0)
         for ks, val in snap.get("params", {}).items():
@@ -1035,7 +1051,7 @@ class StarfishApp:
         for k, v in snap.get("ui", {}).items():
             if k in self.ui and k not in skip_keys:
                 self.ui[k] = v
-        if keep_latch and old_arp_on and old_latch:
+        if keep_latch and old_arp_on and old_latch and "latch_notes" not in snap:
             self.ui["arp_latch"] = 1
             self.ui["arp_on"] = 1
         self.bpm = float(snap.get("bpm", self.bpm))
@@ -1045,6 +1061,53 @@ class StarfishApp:
         self.preset_idx = int(snap.get("preset_idx", self.preset_idx)) % max(1, len(self.presets))
         if "vis_kit" in snap:
             self.vis_kit = int(snap["vis_kit"]) % (len(self.vis_palettes) + 1)
+        if "vis_intens" in snap:
+            self.vis_intens = max(0, min(100, int(snap["vis_intens"])))
+        if "vis_hue" in snap:
+            self.vis_hue = int(snap["vis_hue"]) % 360
+        if "vis_chaos" in snap:
+            self.vis_chaos = max(0, min(100, int(snap["vis_chaos"])))
+        if "drum_kit" in snap:
+            self.drum_kit = int(snap["drum_kit"]) % max(1, len(self.drum_kits))
+            self.set_param(P_DRUM_KIT, float(self.drum_kit))
+        if "drum_pat" in snap and self.drum_patterns:
+            self.drum_pat = int(snap["drum_pat"]) % len(self.drum_patterns)
+        saved_dp = snap.get("drum_params")
+        if isinstance(saved_dp, list):
+            for v in range(min(8, len(saved_dp))):
+                if isinstance(saved_dp[v], dict):
+                    self.drum_params[v] = dict(saved_dp[v])
+            self._sync_drum_ui_from_voice()
+        if "mute_mask" in snap:
+            self.mute_mask = int(snap["mute_mask"]) & 0x0F
+            if hasattr(self.lib, "mp_set_track_mute"):
+                self.lib.mp_set_track_mute(self.mute_mask)
+        if isinstance(snap.get("rec_events"), list):
+            self.rec_events = [list(ev) for ev in snap["rec_events"] if isinstance(ev, (list, tuple)) and len(ev) >= 4]
+        if "pitch_bend" in snap:
+            self.pitch_bend = max(-1.0, min(1.0, float(snap["pitch_bend"])))
+        if "mod_wheel" in snap:
+            self.mod_wheel = max(0.0, min(1.0, float(snap["mod_wheel"])))
+        if "strip_mode" in snap:
+            sm = int(snap["strip_mode"])
+            self.strip_mode = sm if sm in (0, 1, 2) else 0
+            if self.strip_mode == 1:
+                self.strip_val = max(0.0, min(1.0, (self.pitch_bend + 1.0) * 0.5))
+            elif self.strip_mode == 2:
+                self.strip_val = max(0.0, min(1.0, float(self.mod_wheel)))
+        if any(k in snap for k in ("kb_mode", "chord_mode", "notes_mode")):
+            self.kb_mode = bool(snap.get("kb_mode", False))
+            self.chord_mode = bool(snap.get("chord_mode", False)) and not self.kb_mode
+            self.notes_mode = bool(snap.get("notes_mode", False)) and not self.kb_mode and not self.chord_mode
+            self.perform_mode = False
+            self.perform_fx = 0
+            self.perform_held_pads.clear()
+            if self.kb_mode or self.chord_mode or self.notes_mode:
+                self.strip_mode = 0
+                self.pitch_bend = 0.0
+        if "latch_notes" in snap and isinstance(snap["latch_notes"], list):
+            if not (keep_latch and old_arp_on and old_latch and not snap["latch_notes"]):
+                self.latch_notes = [max(0, min(127, int(m))) for m in snap["latch_notes"]][:16]
         drums = snap.get("drums")
         if isinstance(drums, list):
             for v in range(min(8, len(drums))):
@@ -2481,9 +2544,16 @@ class StarfishApp:
                             self.kb_mode = False
                             self.notes_mode = False
                             self.perform_mode = False
+                            self.strip_mode = 0
+                            self.pitch_bend = 0.0
+                            self.set_param(P_PITCH_BEND, 0.0)
                             self.perform_fx = 0
                             self.perform_held_pads.clear()
                             self.set_param(P_PERF_FX, 0.0)
+                            if self.page in ("SEQ", "LOCK"):
+                                self.chain_holding = False
+                                self.page = "HOME"
+                                self.browser_open = False
                         self._release_pad_synth_notes()
                         self.show_hud("CHORD ON (K5-8: CHORD)" if self.chord_mode else "CHORD MODE OFF", 1.1)
                     elif ev == "PERFORM_BTN":
@@ -2492,6 +2562,13 @@ class StarfishApp:
                             self.kb_mode = False
                             self.chord_mode = False
                             self.notes_mode = False
+                            self.strip_mode = 0
+                            self.pitch_bend = 0.0
+                            self.set_param(P_PITCH_BEND, 0.0)
+                            self.chain_holding = False
+                            self.mixer_open = False
+                            self.browser_open = False
+                            self.page = "HOME"
                         self.perform_fx = 0
                         self.perform_held_pads.clear()
                         self.set_param(P_PERF_FX, 0.0)
@@ -2503,17 +2580,33 @@ class StarfishApp:
                             self.kb_mode = False
                             self.chord_mode = False
                             self.perform_mode = False
+                            self.strip_mode = 0
+                            self.pitch_bend = 0.0
+                            self.set_param(P_PITCH_BEND, 0.0)
                             self.perform_fx = 0
                             self.perform_held_pads.clear()
                             self.set_param(P_PERF_FX, 0.0)
+                            self.chain_holding = False
+                            self.mixer_open = False
+                            self.browser_open = False
+                            self.page = "HOME"
                         self._release_pad_synth_notes()
                         self.show_hud("NOTES: 4 BASS + 12 MEL" if self.notes_mode else "NOTES MODE OFF", 1.1)
                     elif ev == "PITCH_BTN":
                         self.strip_mode = 0 if self.strip_mode == 1 else 1
-                        self.strip_val = max(0.0, min(1.0, (self.pitch_bend + 1.0) * 0.5))
-                        if self.strip_mode == 0:
+                        if self.strip_mode == 1:
+                            self.perform_mode = False
+                            self.notes_mode = False
+                            self.chord_mode = False
+                            self.kb_mode = False
+                            self.perform_fx = 0
+                            self.perform_held_pads.clear()
+                            self.set_param(P_PERF_FX, 0.0)
+                            self._release_pad_synth_notes()
+                        else:
                             self.pitch_bend = 0.0
                             self.set_param(P_PITCH_BEND, 0.0)
+                        self.strip_val = max(0.0, min(1.0, (self.pitch_bend + 1.0) * 0.5))
                         self.show_hud("STRIP: PITCH BEND" if self.strip_mode == 1 else "STRIP OFF", 1.0)
                     elif ev == "MOD_BTN":
                         if self.shift_down:
@@ -2521,9 +2614,26 @@ class StarfishApp:
                             self.ui["mod_dest"] = nxt_md
                             self.set_param(P_MOD_DEST, float(nxt_md))
                             self.strip_mode = 2
+                            self.perform_mode = False
+                            self.notes_mode = False
+                            self.chord_mode = False
+                            self.kb_mode = False
+                            self.perform_fx = 0
+                            self.perform_held_pads.clear()
+                            self.set_param(P_PERF_FX, 0.0)
+                            self._release_pad_synth_notes()
                             self.show_hud(f"MOD DEST: {MOD_DESTS[nxt_md]}", 1.1)
                         else:
                             self.strip_mode = 0 if self.strip_mode == 2 else 2
+                            if self.strip_mode == 2:
+                                self.perform_mode = False
+                                self.notes_mode = False
+                                self.chord_mode = False
+                                self.kb_mode = False
+                                self.perform_fx = 0
+                                self.perform_held_pads.clear()
+                                self.set_param(P_PERF_FX, 0.0)
+                                self._release_pad_synth_notes()
                             self.strip_val = max(0.0, min(1.0, float(self.mod_wheel)))
                             md = MOD_DESTS[int(self.ui.get("mod_dest", 0)) & 7]
                             self.show_hud(f"STRIP: MOD > {md}" if self.strip_mode == 2 else "STRIP OFF", 1.0)
@@ -2578,7 +2688,33 @@ class StarfishApp:
                     elif ev in PAGE_IDS and ev not in ("SAVE", "LOCK", "REC"):
                         was_mix = self.mixer_open
                         self.mixer_open = False
-                        if not was_mix and self.page == ev and not self.browser_open:
+                        if self.page == "LOCK":
+                            self.chain_holding = False
+                        if ev == "HOME" and (self.notes_mode or self.perform_mode or self.chord_mode):
+                            self.notes_mode = False
+                            self.perform_mode = False
+                            self.chord_mode = False
+                            self.perform_fx = 0
+                            self.perform_held_pads.clear()
+                            self.set_param(P_PERF_FX, 0.0)
+                            self._release_pad_synth_notes()
+                            self.page = "HOME"
+                            self.browser_open = False
+                            self.show_hud("HOME", 0.9)
+                        elif ev == "SEQ" and (self.notes_mode or self.perform_mode or self.chord_mode or self.kb_mode):
+                            self.notes_mode = False
+                            self.perform_mode = False
+                            self.chord_mode = False
+                            self.kb_mode = False
+                            self.perform_fx = 0
+                            self.perform_held_pads.clear()
+                            self.set_param(P_PERF_FX, 0.0)
+                            self._release_pad_synth_notes()
+                            self.page = "SEQ"
+                            self.browser_open = False
+                            subs = self.subs_for("SEQ")
+                            self.show_hud(f"SEQ {self.cur_sub('SEQ') + 1}/{len(subs)} {subs[self.cur_sub('SEQ')]}", 0.9)
+                        elif not was_mix and self.page == ev and not self.browser_open:
                             subs = self.subs_for(ev)
                             self.sub_idx[ev] = (self.cur_sub(ev) + 1) % max(1, len(subs))
                             self.show_hud(f"{ev} {self.sub_idx[ev] + 1}/{len(subs)} {subs[self.sub_idx[ev]]}", 1.1)
@@ -2591,15 +2727,22 @@ class StarfishApp:
                         # v12: PAD_MODE disabled (reserved for future use); HOME moved to BUTTON_1
                         continue
                     elif ev == "KEYBOARD":
-                        # v13: KEYBOARD plays synth notes; mutually exclusive with CHORD, NOTES, PERFORM
+                        # v15: KEYBOARD plays synth notes; mutually exclusive with CHORD, NOTES, PERFORM, PITCH/MOD
                         self.kb_mode = not self.kb_mode
                         if self.kb_mode:
                             self.chord_mode = False
                             self.notes_mode = False
                             self.perform_mode = False
+                            self.strip_mode = 0
+                            self.pitch_bend = 0.0
+                            self.set_param(P_PITCH_BEND, 0.0)
                             self.perform_fx = 0
                             self.perform_held_pads.clear()
                             self.set_param(P_PERF_FX, 0.0)
+                            if self.page in ("SEQ", "LOCK"):
+                                self.chain_holding = False
+                                self.page = "HOME"
+                                self.browser_open = False
                         self._release_pad_synth_notes()
                         self.show_hud("KEYBOARD MODE ON" if self.kb_mode else "KEYBOARD MODE OFF", 1.0)
                     elif ev == "PLAY":
@@ -3056,8 +3199,8 @@ class StarfishApp:
             led = n.LEDS.get(bname) if bname else None
             if led is not None:
                 leds[led] = n.led_byte(cs if d_idx == self.sel_drum else cb, n.BRIGHT if d_idx == self.sel_drum else n.DIM)
-        # v13: GROUP A-D = SYNTH (Cyan), ARP (Orange), PROG (Purple), DRUMS (Green); ALL 4 RED when muted!
-        g_palette = (cc, cs, cv, cp)
+        # v15: GROUP A-D ALL GREEN when active, RED when muted!
+        g_palette = (cp, cp, cp, cp)
         for btn, t_idx in self.mute_map.items():
             bname = n.BUTTONS.get(btn)
             led = n.LEDS.get(bname) if bname else None
@@ -3085,31 +3228,32 @@ class StarfishApp:
             led = n.LEDS[bname] if (bname and bname in n.LEDS) else None
             if led is not None:
                 leds[led] = n.led_byte(cp, n.BRIGHT) if now_led < self.save_flash_until else n.led_byte(cw, n.DIM)
+        # v15: CHORD, PERFORM, NOTES, PITCH, MOD strictly mutually exclusive; inactive = 0 (OFF)
         for b in self.chord_bits:
             bname = n.BUTTONS.get(b)
             led = n.LEDS[bname] if (bname and bname in n.LEDS) else None
             if led is not None:
-                leds[led] = n.led_byte(cv, n.BRIGHT if self.chord_mode else n.DIM)
+                leds[led] = n.led_byte(cv, n.BRIGHT) if self.chord_mode else 0
         for b in self.perform_bits:
             bname = n.BUTTONS.get(b)
             led = n.LEDS[bname] if (bname and bname in n.LEDS) else None
             if led is not None:
-                leds[led] = n.led_byte(cs, n.BRIGHT) if self.perform_mode else n.led_byte(cw, n.DIM)
+                leds[led] = n.led_byte(cs, n.BRIGHT) if self.perform_mode else 0
         for b in self.notes_bits:
             bname = n.BUTTONS.get(b)
             led = n.LEDS[bname] if (bname and bname in n.LEDS) else None
             if led is not None:
-                leds[led] = n.led_byte(cp, n.BRIGHT) if self.notes_mode else n.led_byte(cw, n.DIM)
+                leds[led] = n.led_byte(cp, n.BRIGHT) if self.notes_mode else 0
         for b in self.pitch_bits:
             bname = n.BUTTONS.get(b)
             led = n.LEDS[bname] if (bname and bname in n.LEDS) else None
             if led is not None:
-                leds[led] = n.led_byte(cc, n.BRIGHT) if self.strip_mode == 1 else n.led_byte(cw, n.DIM)
+                leds[led] = n.led_byte(cc, n.BRIGHT) if self.strip_mode == 1 else 0
         for b in self.mod_bits:
             bname = n.BUTTONS.get(b)
             led = n.LEDS[bname] if (bname and bname in n.LEDS) else None
             if led is not None:
-                leds[led] = n.led_byte(cv, n.BRIGHT) if self.strip_mode == 2 else n.led_byte(cw, n.DIM)
+                leds[led] = n.led_byte(cv, n.BRIGHT) if self.strip_mode == 2 else 0
         for b in self.arp_btn_bits:
             bname = n.BUTTONS.get(b)
             led = n.LEDS[bname] if (bname and bname in n.LEDS) else None

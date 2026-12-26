@@ -2602,16 +2602,8 @@ static void draw_starfish_band(uint32_t *fb, const StarfishGfxState *st, int x0,
         draw_drumstick(fb, bx + 22.0f, by + 3.0f, bgx + 14.0f, (bgy - 16.0f - idle_w * 0.6f) + d_cp * 12.0f, d_cp);
     }
 
-    /* ===== BIG, UNMISTAKABLE SELECTED DRUM VOICE BADGE (TOP-LEFT) ===== */
+    /* Top-left drum badge removed (already shown as toast notification on voice change) */
     int sv = st->sel_drum & 7;
-    uint32_t sel_c = DRUM_COLS[sv];
-    char big_lbl[16];
-    snprintf(big_lbl, sizeof(big_lbl), "%d %s", sv + 1, st->drum_names[sv]);
-    fb_glow(fb, x0 + 58.0f, y0 + 21.0f, 34.0f, sel_c, 0.35f);
-    fb_rrect(fb, x0 + 7, y0 + 6, 102, 28, 5.0f, dim_c(sel_c, 0.42f), 0.96f);
-    fb_rrect_border(fb, x0 + 7, y0 + 6, 102, 28, 5.0f, 2.0f, sel_c, 1.0f);
-    fb_rrect_border(fb, x0 + 9, y0 + 8, 98, 24, 4.0f, 1.0f, C_WHITE, 0.35f);
-    fb_text_center(fb, x0 + 58, y0 + 13, big_lbl, C_WHITE, 2);
     fb_text_right(fb, x0 + pw - 10, y0 + 10, "HOLD REC: CLR ALL", 0x94A3B8u, 1);
 
     /* Drum activity indicator pills along bottom plank (BD..RS) */
@@ -3405,7 +3397,7 @@ void mp_gfx_render_left(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int
         draw_tempo_overlay(fb, st);
     } else if (st->swing_overlay) {
         draw_swing_overlay(fb, st);
-    } else if (st->perform_mode) {
+    } else if (st->perform_mode && st->page == PG_HOME) {
         static const char *const PFX[16] = {
             "ROLL 1/8", "ROLL 1/16", "ROLL 1/32", "TAPE STOP",
             "LP SWEEP", "HP SWEEP", "FREEZE", "SUB DROP",
@@ -3427,7 +3419,7 @@ void mp_gfx_render_left(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int
                 fb_text_center(fb, sx + cw / 2, sy + ((ch - 2) / 2) - 3, PFX[p], act ? 0x040812u : C_WHITE, 1);
             }
         }
-    } else if (st->notes_mode) {
+    } else if (st->notes_mode && st->page == PG_HOME) {
         fb_rrect(fb, x0 + 6, y0 + 6, pw - 12, ph - 12, 4.0f, 0x050C18u, 0.92f);
         fb_rrect_border(fb, x0 + 6, y0 + 6, pw - 12, ph - 12, 4.0f, 1.5f, C_GREEN, 0.92f);
         fb_text(fb, x0 + 14, y0 + 10, "NOTES MODE: 4 VERT BASS + 12 MELODY", C_GREEN, 1);
