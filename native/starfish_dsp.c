@@ -152,7 +152,10 @@ enum {
     P_MASTER_TUNE = 88, /* -12..+12 ST */
     P_PITCH_BEND  = 89, /* -1..+1 (+/-2 ST) */
     P_MOD_WHEEL   = 90, /* 0..1 */
-    P_COUNT       = 91
+    /* v13: Mod wheel destination & live Perform punch-in FX */
+    P_MOD_DEST    = 91, /* 0=CUTOFF 1=VIBRATO 2=RESO 3=DRIVE 4=CHORUS 5=PW/WT 6=PITCH 7=TREMOLO */
+    P_PERF_FX     = 92, /* 0=OFF 1..16 punch-in FX */
+    P_COUNT       = 93
 };
 
 typedef struct {
@@ -254,6 +257,20 @@ static float g_drum_tune[DRUM_VOICES];   /* semitones -12..12 */
 static float g_drum_decay[DRUM_VOICES];  /* pct 25..200 */
 static float g_drum_tone[DRUM_VOICES];   /* pct 0..100 */
 static float g_drum_vol[DRUM_VOICES];    /* linear 0..1 */
+/* v13: Elektron-esque per-voice probability, ratchet retrig, micro-timing nudge & trig condition */
+static uint8_t g_drum_prob[DRUM_VOICES];   /* 0..100 */
+static uint8_t g_drum_retrig[DRUM_VOICES]; /* 1..4 */
+static int8_t  g_drum_nudge[DRUM_VOICES];  /* -50..+50 % of step */
+static uint8_t g_drum_cond[DRUM_VOICES];   /* 0=ALL 1=1:2 2=2:2 3=1:4 4=2:4 5=3:4 6=4:4 7=FILL 8=!FILL */
+/* v14: Elektron per-step parameter locks (hold pad + turn PROB/RETRIG/NUDGE/COND) */
+static uint8_t g_drum_plock_mask[DRUM_VOICES][DRUM_STEPS]; /* bit0=prob bit1=retrig bit2=nudge bit3=cond */
+static uint8_t g_drum_s_prob[DRUM_VOICES][DRUM_STEPS];
+static uint8_t g_drum_s_retrig[DRUM_VOICES][DRUM_STEPS];
+static int8_t  g_drum_s_nudge[DRUM_VOICES][DRUM_STEPS];
+static uint8_t g_drum_s_cond[DRUM_VOICES][DRUM_STEPS];
+typedef struct { int active, voice, samples_left; float vel; } DrumSched;
+#define DRUM_SCHED_MAX 48
+static DrumSched g_drum_sched[DRUM_SCHED_MAX];
 static DrumHit g_drum_hits[DRUM_VOICES];
 
 static volatile int g_playing = 0;
@@ -302,6 +319,33 @@ static float g_tilt_lp_l = 0.0f, g_tilt_lp_r = 0.0f;
 static float g_crush_hold = 0.0f;
 static int g_crush_cnt = 0;
 
+/* v13: Stereo BBD Chorus replacing Cloud (unity-gain additive modulation, zero volume drop!) */
+#define CHOR_BUF_LEN 2048
+static float g_chor_l[CHOR_BUF_LEN];
+static float g_chor_r[CHOR_BUF_LEN];
+static int g_chor_w = 0;
+static float g_chor_ph = 0.0f;
+
+/* v13: Live Perform punch-in FX buffer (stutter, tape stop, sweeps, crush, freeze, gate, flanger, sub drop) */
+#define PERF_BUF_LEN 32768
+static float g_perf_l[PERF_BUF_LEN];
+static float g_perf_r[PERF_BUF_LEN];
+static int g_perf_w = 0;
+static float g_perf_rpos = 0.0f;
+static int g_perf_prev = 0;
+static float g_perf_tape_spd = 1.0f;
+static float g_perf_sub_ph = 0.0f;
+static float g_perf_sub_env = 0.0f;
+static float g_perf_gate_ph = 0.0f;
+static float g_perf_lp_l = 0.0f, g_perf_lp_r = 0.0f;
+static float g_perf_hp_l = 0.0f, g_perf_hp_r = 0.0f;
+static float g_perf_fl_ph = 0.0f;
+static float g_perf_crush_l = 0.0f, g_perf_crush_r = 0.0f;
+static int g_perf_crush_cnt = 0;
+static float g_perf_mix = 0.0f;
+static float g_perf_gate_sm = 1.0f;
+static int g_perf_last_fx = 0;
+
 /* v10: Hi-fi safety, LFO destination crossfade, DC blocker, bus comp, limiter, mutes, metronome */
 static float g_mod_smooth[NUM_LFO_TARGETS];
 static float g_gain_smooth = 1.0f;
@@ -311,7 +355,7 @@ static float g_dc_x_l = 0.0f, g_dc_y_l = 0.0f, g_dc_x_r = 0.0f, g_dc_y_r = 0.0f;
 static float g_comp_env = 0.0f;
 static float g_lim_env = 1.0f;
 static volatile float g_lim_gr = 0.0f;
-static int   g_mute_mask = 0; /* bit0=SYNTH, bit1=PROG, bit2=ARP, bit3=DRUMS */
+static int   g_mute_mask = 0; /* bit0=SYNTH, bit1=ARP, bit2=PROG, bit3=DRUMS */
 static float g_mute_sm[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 static float g_metro_phase = 0.0f, g_metro_env = 0.0f, g_metro_hz = 1200.0f;
 static float g_band_lp = 0.0f, g_band_hp = 0.0f;
@@ -576,14 +620,25 @@ static void init_default_params(void) {
     g_params[P_DRM_BUS]     = 1.0f;
     g_params[P_DRM_LOOP]    = 3.0f; /* 4 bars (64 steps) default loop */
     g_params[P_AUTO_FILL]   = 0.0f;
+    g_params[P_MOD_DEST]    = 0.0f; /* 0=CUTOFF */
+    g_params[P_PERF_FX]     = 0.0f; /* 0=OFF */
 
     memset(g_drum_steps, 0, sizeof(g_drum_steps));
     memset(g_drum_mute, 0, sizeof(g_drum_mute));
+    memset(g_drum_sched, 0, sizeof(g_drum_sched));
+    memset(g_chor_l, 0, sizeof(g_chor_l));
+    memset(g_chor_r, 0, sizeof(g_chor_r));
+    memset(g_perf_l, 0, sizeof(g_perf_l));
+    memset(g_perf_r, 0, sizeof(g_perf_r));
     for (int i = 0; i < DRUM_VOICES; i++) {
         g_drum_tune[i] = 0.0f;
         g_drum_decay[i] = 100.0f;
         g_drum_tone[i] = 60.0f;
-        g_drum_vol[i] = 0.88f;
+        g_drum_vol[i] = 0.92f;
+        g_drum_prob[i] = 100;
+        g_drum_retrig[i] = 1;
+        g_drum_nudge[i] = 0;
+        g_drum_cond[i] = 0;
     }
     for (int b = 0; b < 4; b++) {
         int off = b * 16;
@@ -784,19 +839,40 @@ static void render_block(float *out_lr, int frames) {
     float swing = clampf(g_params[P_SWING] / 100.0f, 0.50f, 0.75f);
     float base_step_samples = (SAMPLE_RATE * 60.0f) / (bpm * 4.0f);
 
+    int mod_dest    = ((int)g_params[P_MOD_DEST]) & 7;
+    int perf_fx     = (int)clampf(g_params[P_PERF_FX], 0.0f, 16.0f);
+    if (perf_fx != g_perf_prev) {
+        if (perf_fx > 0) {
+            g_perf_rpos = (float)g_perf_w;
+            g_perf_tape_spd = 1.0f;
+            g_perf_sub_env = (perf_fx == 8) ? 1.0f : 0.0f;
+            g_perf_sub_ph = 0.0f;
+            g_perf_gate_ph = 0.0f;
+            g_perf_gate_sm = 1.0f;
+            g_perf_lp_l = g_perf_lp_r = 0.0f;
+            g_perf_hp_l = g_perf_hp_r = 0.0f;
+            g_perf_crush_l = g_perf_crush_r = 0.0f;
+            g_perf_crush_cnt = 0;
+            g_perf_last_fx = perf_fx;
+        } else {
+            g_perf_tape_spd = 1.0f;
+        }
+        g_perf_prev = perf_fx;
+    }
+
     /* Gate step frequency synced to BPM (1/8, 1/16, 1/16T, 1/32) */
     static const float GATE_MULT[4] = {0.5f, 1.0f, 1.5f, 2.0f};
     float gate_step_hz = (bpm / 60.0f) * 4.0f * GATE_MULT[gate_rate];
     float gate_slew = 1.0f - expf(-1.0f / ((0.0015f + gate_smooth * 0.045f) * SAMPLE_RATE));
 
-    /* Reverb tank feedback & damping from SPACE mode + CLOUD */
+    /* Reverb tank feedback & damping from SPACE mode (independent of Chorus!) */
     float rev_fb, rev_damp;
-    if (space_era == 4) { rev_fb = 0.985f; rev_damp = 0.06f; }       /* FREEZE */
+    if (space_era == 4 || perf_fx == 7) { rev_fb = 0.985f; rev_damp = 0.06f; } /* FREEZE */
     else if (space_era == 3) { rev_fb = 0.88f; rev_damp = 0.25f; }   /* ARENA */
     else if (space_era == 2) { rev_fb = 0.84f; rev_damp = 0.18f; }   /* COSMOS */
     else if (space_era == 1) { rev_fb = 0.76f; rev_damp = 0.34f; }   /* HALL */
     else { rev_fb = 0.64f; rev_damp = 0.42f; }                       /* PLATE */
-    rev_fb = clampf(rev_fb + (cloud_base - 0.4f) * 0.16f, 0.25f, space_era == 4 ? 0.990f : 0.92f);
+    rev_fb = clampf(rev_fb, 0.25f, (space_era == 4 || perf_fx == 7) ? 0.990f : 0.92f);
 
     float peak_l = 0.0f, peak_r = 0.0f;
     float band_lo_acc = 0.0f, band_md_acc = 0.0f, band_hi_acc = 0.0f;
@@ -856,10 +932,58 @@ static void render_block(float *out_lr, int frames) {
                 } else {
                     for (int dv = 0; dv < DRUM_VOICES; dv++) {
                         if (g_drum_steps[dv][s]) {
+                            /* v14: Elektron per-step p-locks override voice defaults when mask bit is set */
+                            uint8_t pm = g_drum_plock_mask[dv][s];
+                            int cd = (pm & 8) ? g_drum_s_cond[dv][s] : g_drum_cond[dv];
+                            int pass = 1;
+                            if (cd == 1) pass = ((g_bar_counter & 1) == 0);
+                            else if (cd == 2) pass = ((g_bar_counter & 1) == 1);
+                            else if (cd >= 3 && cd <= 6) pass = ((g_bar_counter & 3) == (cd - 3));
+                            else if (cd == 7) pass = g_fill_active;
+                            else if (cd == 8) pass = !g_fill_active;
+                            if (!pass) continue;
+                            /* v14: Probability check (per-step override or voice default) */
+                            int prb = (pm & 1) ? g_drum_s_prob[dv][s] : g_drum_prob[dv];
+                            if (prb < 100 && (((frand() * 0.5f + 0.5f) * 100.0f) > (float)prb)) continue;
                             float hvel = 0.92f;
                             if (humanize > 0.01f) hvel = clampf(0.92f + frand() * humanize * 0.24f, 0.35f, 1.0f);
-                            trigger_drum(dv, hvel);
+                            int ndg = (pm & 4) ? g_drum_s_nudge[dv][s] : g_drum_nudge[dv];
+                            int ndg_samps = (ndg > 0) ? (int)((ndg / 100.0f) * base_step_samples * 0.45f) : 0;
+                            int rt = (pm & 2) ? g_drum_s_retrig[dv][s] : g_drum_retrig[dv];
+                            if (rt < 1) rt = 1;
+                            if (rt > 4) rt = 4;
+                            if (ndg_samps <= 0) {
+                                trigger_drum(dv, hvel);
+                            } else {
+                                for (int qi = 0; qi < DRUM_SCHED_MAX; qi++) {
+                                    if (!g_drum_sched[qi].active) {
+                                        g_drum_sched[qi] = (DrumSched){1, dv, ndg_samps, hvel};
+                                        break;
+                                    }
+                                }
+                            }
+                            if (rt > 1) {
+                                int gap = (int)(base_step_samples / (float)rt);
+                                for (int ri = 1; ri < rt; ri++) {
+                                    for (int qi = 0; qi < DRUM_SCHED_MAX; qi++) {
+                                        if (!g_drum_sched[qi].active) {
+                                            float rvel = hvel * (1.0f - ri * 0.14f);
+                                            g_drum_sched[qi] = (DrumSched){1, dv, ndg_samps + ri * gap, rvel < 0.25f ? 0.25f : rvel};
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                         }
+                    }
+                }
+            }
+            /* Drain scheduled nudge/retrig hits */
+            for (int qi = 0; qi < DRUM_SCHED_MAX; qi++) {
+                if (g_drum_sched[qi].active) {
+                    if (--g_drum_sched[qi].samples_left <= 0) {
+                        trigger_drum(g_drum_sched[qi].voice, g_drum_sched[qi].vel);
+                        g_drum_sched[qi].active = 0;
                     }
                 }
             }
@@ -908,14 +1032,17 @@ static void render_block(float *out_lr, int frames) {
 
             g_at_smooth += (g_aftertouch - g_at_smooth) * 0.12f;
             float at_v = g_at_smooth;
-            at_cut_oct = ((at_dest == 0) ? at_v * 2.4f : 0.0f) + g_mw_sm * 1.65f;
-            at_vib_st  = ((at_dest == 1) ? vib * at_v * 0.70f : 0.0f) + vib * g_mw_sm * 0.45f;
-            at_res_add = ((at_dest == 2) ? at_v * 40.0f : 0.0f) + g_mw_sm * 24.0f;
-            at_drv_add = (at_dest == 3) ? at_v * 2.8f : 0.0f;
-            at_amp_mul = (at_dest == 4) ? (0.45f + at_v * 0.75f) : 1.0f;
+            float mw_v = g_mw_sm;
+            at_cut_oct = ((at_dest == 0) ? at_v * 2.4f : 0.0f) + ((mod_dest == 0) ? mw_v * 2.4f : 0.0f);
+            at_vib_st  = ((at_dest == 1) ? vib * at_v * 0.70f : 0.0f) + ((mod_dest == 1) ? vib * mw_v * 0.75f : 0.0f);
+            at_res_add = ((at_dest == 2) ? at_v * 40.0f : 0.0f) + ((mod_dest == 2) ? mw_v * 42.0f : 0.0f);
+            at_drv_add = ((at_dest == 3) ? at_v * 2.8f : 0.0f) + ((mod_dest == 3) ? mw_v * 2.8f : 0.0f);
+            at_amp_mul = ((at_dest == 4) ? (0.45f + at_v * 0.75f) : 1.0f) * ((mod_dest == 7) ? (1.0f - mw_v * (0.45f - 0.45f * vib)) : 1.0f);
+            float mw_pw_add = (mod_dest == 5) ? mw_v * 0.42f : 0.0f;
+            float mw_pitch_st = (mod_dest == 6) ? mw_v * 12.0f : 0.0f;
 
             det = clampf(det_base + mod[6] * 0.40f, 0.0f, 1.0f);
-            pw = clampf(pw_base + mod[5] * 0.28f, 0.05f, 0.95f);
+            pw = clampf(pw_base + mod[5] * 0.28f + mw_pw_add, 0.05f, 0.95f);
             sub_lvl = clampf(sub_base + mod[12] * 0.45f, 0.0f, 1.0f);
             noi_lvl = clampf(noi_base + mod[13] * 0.45f, 0.0f, 1.0f);
             fm_amt = clampf(fm_base + mod[10] * 0.48f, 0.0f, 1.0f);
@@ -931,7 +1058,8 @@ static void render_block(float *out_lr, int frames) {
             for (int vi = 0; vi < MAX_VOICES; vi++) {
                 Voice *vc = &g_voices[vi];
                 if (!vc->active) continue;
-                float pitch_mod = master_tune + g_pb_sm * 2.0f + at_vib_st + mod[2] * 2.0f + swarm_v * vc->drift_seed * 0.22f;
+                float perf_st = (perf_fx == 13) ? 12.0f : (perf_fx == 14) ? -12.0f : 0.0f;
+                float pitch_mod = master_tune + g_pb_sm * 2.0f + mw_pitch_st + perf_st + at_vib_st + mod[2] * 2.0f + swarm_v * vc->drift_seed * 0.22f;
                 v_base_hz[vi] = midi_to_hz(vc->cur_midi + pitch_mod);
                 v_sub_dt[vi] = (v_base_hz[vi] * 0.5f) / SAMPLE_RATE;
                 float kf_oct = ((vc->cur_midi - 60.0f) / 12.0f) * f_kf;
@@ -1182,12 +1310,12 @@ static void render_block(float *out_lr, int frames) {
             }
 
             float vel_m = (1.0f - vel_sens) + vel_sens * v->vel;
-            /* v10: Apply GROUP A-D smooth track mutes (0=SYNTH, 1=PROG, 2=ARP) */
+            /* v13: GROUP A-D order = 0=SYNTH, 1=ARP, 2=PROG, 3=DRUMS + balanced headroom! */
             float trk_lvl;
-            if (v->track == 1) trk_lvl = arp_lvl * g_mute_sm[2];
-            else if (v->track == 2) trk_lvl = prog_lvl * 0.72f * g_mute_sm[1];
+            if (v->track == 1) trk_lvl = arp_lvl * g_mute_sm[1];
+            else if (v->track == 2) trk_lvl = prog_lvl * 0.68f * g_mute_sm[2];
             else trk_lvl = synth_lvl * g_mute_sm[0];
-            float amp = v->env * vel_m * 0.28f * trk_lvl * lfo_amp_mul * ((v->track == 0) ? at_amp_mul : 1.0f);
+            float amp = v->env * vel_m * 0.20f * trk_lvl * lfo_amp_mul * ((v->track == 0) ? at_amp_mul : 1.0f);
             float vl = xl * amp, vr = xr * amp;
             v->last_l = vl;
             v->last_r = vr;
@@ -1264,7 +1392,7 @@ static void render_block(float *out_lr, int frames) {
                 s = ((h->phase < 0.5f ? 0.5f : -0.5f) + (h->phase2 < 0.5f ? 0.4f : -0.4f)) * 0.50f + frand() * 0.18f * kt;
                 v_trim = 0.65f;
             }
-            dsum += s * h->env * h->level * v_trim * 0.145f; /* ~8 dB quieter than v9 */
+            dsum += s * h->env * h->level * v_trim * 0.215f; /* v13: punchy balanced drums */
         }
         if (drm_bus == 1) dsum = fast_tanh(dsum * 1.40f) * 0.90f;
         else if (drm_bus == 2) dsum = fast_tanh(dsum * 1.85f) * 0.94f;
@@ -1321,8 +1449,8 @@ static void render_block(float *out_lr, int frames) {
         if (rp1 < 0) rp1 += DELAY_MAX_SAMPLES;
         float dl = g_delay_l[rp0] + (g_delay_l[rp1] - g_delay_l[rp0]) * dly_frac;
         float dr = g_delay_r[rp0] + (g_delay_r[rp1] - g_delay_r[rp0]) * dly_frac;
-        g_dly_lp_l += (dl - g_dly_lp_l) * 0.34f;
-        g_dly_lp_r += (dr - g_dly_lp_r) * 0.34f;
+        g_dly_lp_l = sanitize(g_dly_lp_l + (dl - g_dly_lp_l) * 0.34f);
+        g_dly_lp_r = sanitize(g_dly_lp_r + (dr - g_dly_lp_r) * 0.34f);
         g_delay_l[g_delay_pos] = soft_knee_hifi(sl + g_dly_lp_r * dly_fb);
         g_delay_r[g_delay_pos] = soft_knee_hifi(sr + g_dly_lp_l * dly_fb);
         g_delay_pos++;
@@ -1377,17 +1505,44 @@ static void render_block(float *out_lr, int frames) {
         g_ap2_r[g_ap2_p] = sanitize(ap_in_r + 0.52f * ap2_b);
         if (++g_ap2_p >= AP2_LEN) g_ap2_p = 0;
 
-        float cloud_g = 0.45f + cloud_base * 0.50f;
-        sl += rl * eff_rev * cloud_g;
-        sr += rr * eff_rev * cloud_g;
+        sl += rl * eff_rev * 0.68f;
+        sr += rr * eff_rev * 0.68f;
+
+        /* v13: Lush Unity-Gain Stereo BBD Chorus (replaces Cloud — never drops volume!) */
+        sl = sanitize(sl);
+        sr = sanitize(sr);
+        float chor_amt = clampf(cloud_base + ((mod_dest == 4) ? g_mw_sm * 0.85f : 0.0f), 0.0f, 1.0f);
+        g_chor_l[g_chor_w] = soft_knee_hifi(sl);
+        g_chor_r[g_chor_w] = soft_knee_hifi(sr);
+        if (chor_amt > 0.01f) {
+            g_chor_ph += 0.48f / SAMPLE_RATE;
+            if (g_chor_ph >= 1.0f) g_chor_ph -= 1.0f;
+            float lfo_c1 = fast_sin01(g_chor_ph);
+            float lfo_c2 = fast_sin01(g_chor_ph + 0.25f);
+            float dl1 = 440.0f + lfo_c1 * 180.0f;  /* ~9..13 ms */
+            float dl2 = 560.0f + lfo_c2 * 200.0f;  /* ~12..16 ms */
+            float r1 = (float)g_chor_w - dl1; if (r1 < 0.0f) r1 += (float)CHOR_BUF_LEN;
+            float r2 = (float)g_chor_w - dl2; if (r2 < 0.0f) r2 += (float)CHOR_BUF_LEN;
+            int i1 = (int)r1; float f1 = r1 - (float)i1;
+            int i2 = (int)r2; float f2 = r2 - (float)i2;
+            float cl = g_chor_l[i1 & (CHOR_BUF_LEN - 1)] * (1.0f - f1) + g_chor_l[(i1 + 1) & (CHOR_BUF_LEN - 1)] * f1;
+            float cr = g_chor_r[i2 & (CHOR_BUF_LEN - 1)] * (1.0f - f2) + g_chor_r[(i2 + 1) & (CHOR_BUF_LEN - 1)] * f2;
+            /* Equal-energy lush blend: stays at or slightly above unity! */
+            sl = sl * (1.0f - 0.14f * chor_amt) + (cl * 0.42f + cr * 0.14f) * chor_amt;
+            sr = sr * (1.0f - 0.14f * chor_amt) + (cr * 0.42f + cl * 0.14f) * chor_amt;
+        }
+        g_chor_w = (g_chor_w + 1) & (CHOR_BUF_LEN - 1);
 
         /* HOME 2/2 Synth Stage: TILT EQ + M/S WIDTH + PUNCH */
         if (fabsf(tilt_amt) > 0.01f) {
-            g_tilt_lp_l += (sl - g_tilt_lp_l) * 0.085f;
-            g_tilt_lp_r += (sr - g_tilt_lp_r) * 0.085f;
+            g_tilt_lp_l = sanitize(g_tilt_lp_l + (sl - g_tilt_lp_l) * 0.085f);
+            g_tilt_lp_r = sanitize(g_tilt_lp_r + (sr - g_tilt_lp_r) * 0.085f);
             float hi_l = sl - g_tilt_lp_l, hi_r = sr - g_tilt_lp_r;
             sl = g_tilt_lp_l * (1.0f - tilt_amt * 0.32f) + hi_l * (1.0f + tilt_amt * 0.40f);
             sr = g_tilt_lp_r * (1.0f - tilt_amt * 0.32f) + hi_r * (1.0f + tilt_amt * 0.40f);
+        } else {
+            g_tilt_lp_l *= 0.999f;
+            g_tilt_lp_r *= 0.999f;
         }
         float w_eff = (pan_mode == 2) ? 0.0f : (pan_mode == 1) ? clampf(width_base * 1.45f + mod[23] * 0.60f, 0.0f, 2.2f) : clampf(width_base + mod[23] * 0.60f, 0.0f, 2.2f);
         float mid = 0.5f * (sl + sr);
@@ -1404,7 +1559,103 @@ static void render_block(float *out_lr, int frames) {
         sl += drum_out + chime_out + metro_out;
         sr += drum_out + chime_out + metro_out;
 
+        /* v14: Live PERFORM Punch-In FX with smooth 4 ms dry/wet crossfade (zero clicks/pops!) */
+        sl = sanitize(sl);
+        sr = sanitize(sr);
+        float dry_l = sl, dry_r = sr;
+        g_perf_l[g_perf_w] = sl;
+        g_perf_r[g_perf_w] = sr;
+        float perf_mix_tgt = (perf_fx > 0) ? 1.0f : 0.0f;
+        g_perf_mix += (perf_mix_tgt - g_perf_mix) * 0.0052f; /* ~4 ms smooth crossfade */
+        if (g_perf_mix < 0.0005f && perf_fx == 0) g_perf_mix = 0.0f;
+        int active_pfx = (perf_fx > 0) ? perf_fx : g_perf_last_fx;
+        if (g_perf_mix > 0.0f && active_pfx > 0) {
+            float wl = dry_l, wr = dry_r;
+            if (active_pfx >= 1 && active_pfx <= 3) {
+                /* 1=ROLL 1/8, 2=ROLL 1/16, 3=ROLL 1/32 stutter with edge de-click */
+                float div = (active_pfx == 1) ? 2.0f : (active_pfx == 2 ? 4.0f : 8.0f);
+                int slen = (int)clampf((SAMPLE_RATE * 60.0f) / (bpm * div), 512.0f, (float)(PERF_BUF_LEN - 4));
+                int pos_in_s = g_perf_w % slen;
+                int off = (g_perf_w - slen + pos_in_s) & (PERF_BUF_LEN - 1);
+                float edge = 1.0f;
+                if (pos_in_s < 48) edge = (float)pos_in_s / 48.0f;
+                else if (pos_in_s > slen - 48) edge = (float)(slen - pos_in_s) / 48.0f;
+                wl = g_perf_l[off] * edge;
+                wr = g_perf_r[off] * edge;
+            } else if (active_pfx == 4 || active_pfx == 15) {
+                /* 4=TAPE STOP (pitch dives to stop), 15=HALF SPEED */
+                float tgt = (active_pfx == 4) ? 0.0f : 0.5f;
+                g_perf_tape_spd += (tgt - g_perf_tape_spd) * (active_pfx == 4 ? 0.00018f : 0.002f);
+                g_perf_rpos += g_perf_tape_spd;
+                while (g_perf_rpos >= (float)PERF_BUF_LEN) g_perf_rpos -= (float)PERF_BUF_LEN;
+                while (g_perf_rpos < 0.0f) g_perf_rpos += (float)PERF_BUF_LEN;
+                int pi = (int)g_perf_rpos; float pf = g_perf_rpos - (float)pi;
+                int p1 = pi & (PERF_BUF_LEN - 1), p2 = (pi + 1) & (PERF_BUF_LEN - 1);
+                float tgain = (active_pfx == 4) ? clampf(g_perf_tape_spd * 3.0f, 0.0f, 1.0f) : 1.0f;
+                wl = (g_perf_l[p1] * (1.0f - pf) + g_perf_l[p2] * pf) * tgain;
+                wr = (g_perf_r[p1] * (1.0f - pf) + g_perf_r[p2] * pf) * tgain;
+            } else if (active_pfx == 5) {
+                /* LP Sweep */
+                g_perf_lp_l = sanitize(g_perf_lp_l + (dry_l - g_perf_lp_l) * 0.055f);
+                g_perf_lp_r = sanitize(g_perf_lp_r + (dry_r - g_perf_lp_r) * 0.055f);
+                wl = g_perf_lp_l * 1.15f; wr = g_perf_lp_r * 1.15f;
+            } else if (active_pfx == 6) {
+                /* HP Sweep */
+                g_perf_hp_l = sanitize(g_perf_hp_l + (dry_l - g_perf_hp_l) * 0.18f);
+                g_perf_hp_r = sanitize(g_perf_hp_r + (dry_r - g_perf_hp_r) * 0.18f);
+                wl = (dry_l - g_perf_hp_l) * 1.15f; wr = (dry_r - g_perf_hp_r) * 1.15f;
+            } else if (active_pfx == 7) {
+                /* Smooth Frozen Reverb Wash */
+                wl = dry_l * 0.55f + rl * 0.92f;
+                wr = dry_r * 0.55f + rr * 0.92f;
+            } else if (active_pfx == 8) {
+                /* Sub Drop boom */
+                if (g_perf_sub_env > 0.002f) {
+                    float shz = 38.0f + g_perf_sub_env * 88.0f;
+                    g_perf_sub_ph += shz / SAMPLE_RATE;
+                    if (g_perf_sub_ph >= 1.0f) g_perf_sub_ph -= 1.0f;
+                    float sub_s = fast_sin01(g_perf_sub_ph) * g_perf_sub_env * 0.48f;
+                    wl = dry_l + sub_s; wr = dry_r + sub_s;
+                    g_perf_sub_env *= 0.99993f;
+                }
+            } else if (active_pfx == 9) {
+                /* Lo-fi Bitcrush */
+                if (++g_perf_crush_cnt >= 6) {
+                    g_perf_crush_cnt = 0;
+                    g_perf_crush_l = floorf(dry_l * 8.0f) / 8.0f;
+                    g_perf_crush_r = floorf(dry_r * 8.0f) / 8.0f;
+                }
+                wl = g_perf_crush_l; wr = g_perf_crush_r;
+            } else if (active_pfx == 10) {
+                /* Delay Throw wash */
+                wl = dry_l + rl * 0.55f; wr = dry_r + rr * 0.55f;
+            } else if (active_pfx == 11) {
+                /* Smooth Trance Gate Chop (zero square-wave click!) */
+                g_perf_gate_ph += ((bpm / 60.0f) * 8.0f) / SAMPLE_RATE;
+                if (g_perf_gate_ph >= 2.0f) g_perf_gate_ph -= 2.0f;
+                float gm_tgt = (g_perf_gate_ph < 1.0f) ? 1.0f : 0.05f;
+                g_perf_gate_sm += (gm_tgt - g_perf_gate_sm) * 0.015f;
+                wl = dry_l * g_perf_gate_sm; wr = dry_r * g_perf_gate_sm;
+            } else if (active_pfx == 12) {
+                /* Flanger Jet */
+                g_perf_fl_ph += 0.65f / SAMPLE_RATE;
+                if (g_perf_fl_ph >= 1.0f) g_perf_fl_ph -= 1.0f;
+                int fd = 48 + (int)((0.5f + 0.5f * fast_sin01(g_perf_fl_ph)) * 180.0f);
+                int fi = (g_perf_w - fd) & (PERF_BUF_LEN - 1);
+                wl = (dry_l + g_perf_l[fi] * 0.62f) * 0.85f;
+                wr = (dry_r + g_perf_r[fi] * 0.62f) * 0.85f;
+            } else if (active_pfx == 16) {
+                /* Break Mute */
+                wl = 0.0f; wr = 0.0f;
+            }
+            sl = dry_l + (sanitize(wl) - dry_l) * g_perf_mix;
+            sr = dry_r + (sanitize(wr) - dry_r) * g_perf_mix;
+        }
+        g_perf_w = (g_perf_w + 1) & (PERF_BUF_LEN - 1);
+
         /* ---- HI-FI MASTER BUS: DC Blocker -> Gentle Compressor -> Brickwall Peak Limiter ---- */
+        sl = sanitize(sl);
+        sr = sanitize(sr);
         float dc_l = sl - g_dc_x_l + 0.997f * g_dc_y_l; g_dc_x_l = sl; g_dc_y_l = sanitize(dc_l);
         float dc_r = sr - g_dc_x_r + 0.997f * g_dc_y_r; g_dc_x_r = sr; g_dc_y_r = sanitize(dc_r);
         sl = dc_l * g_gain_smooth;
@@ -1566,6 +1817,12 @@ void mp_boot(void) {
     init_default_params();
     memset(g_voices, 0, sizeof(g_voices));
     memset(g_drum_hits, 0, sizeof(g_drum_hits));
+    memset(g_drum_sched, 0, sizeof(g_drum_sched));
+    memset(g_drum_plock_mask, 0, sizeof(g_drum_plock_mask));
+    memset(g_drum_s_prob, 0, sizeof(g_drum_s_prob));
+    memset(g_drum_s_retrig, 0, sizeof(g_drum_s_retrig));
+    memset(g_drum_s_nudge, 0, sizeof(g_drum_s_nudge));
+    memset(g_drum_s_cond, 0, sizeof(g_drum_s_cond));
     memset(g_delay_l, 0, sizeof(g_delay_l));
     memset(g_delay_r, 0, sizeof(g_delay_r));
     memset(g_c1_l, 0, sizeof(g_c1_l));
@@ -1575,9 +1832,19 @@ void mp_boot(void) {
     memset(g_ap1_l, 0, sizeof(g_ap1_l));
     memset(g_ap2_r, 0, sizeof(g_ap2_r));
     memset(g_shim_buf, 0, sizeof(g_shim_buf));
+    memset(g_chor_l, 0, sizeof(g_chor_l));
+    memset(g_chor_r, 0, sizeof(g_chor_r));
+    memset(g_perf_l, 0, sizeof(g_perf_l));
+    memset(g_perf_r, 0, sizeof(g_perf_r));
     memset(g_lfo_phase, 0, sizeof(g_lfo_phase));
     memset(g_lfo_sh, 0, sizeof(g_lfo_sh));
     memset(g_mod_smooth, 0, sizeof(g_mod_smooth));
+    g_mono_top = 0;
+    g_declick_l = g_declick_r = 0.0f;
+    g_perf_prev = 0; g_perf_last_fx = 0; g_perf_mix = 0.0f; g_perf_gate_sm = 1.0f;
+    g_perf_sub_env = 0.0f; g_perf_tape_spd = 1.0f;
+    g_perf_lp_l = g_perf_lp_r = g_perf_hp_l = g_perf_hp_r = 0.0f;
+    g_perf_crush_l = g_perf_crush_r = 0.0f; g_perf_crush_cnt = 0;
     g_dly_lp_l = g_dly_lp_r = 0.0f;
     g_c1_lp = g_c2_lp = g_c3_lp = g_c4_lp = 0.0f;
     g_tilt_lp_l = g_tilt_lp_r = 0.0f;
@@ -1605,7 +1872,8 @@ void mp_boot(void) {
 }
 
 void mp_set_gain(float gain) {
-    g_gain = clampf(gain, 0.05f, 4.0f);
+    if (!isfinite(gain)) return;
+    g_gain = clampf(gain, 0.0f, 4.0f);
 }
 
 int mp_audio_start(void) {
@@ -1626,8 +1894,19 @@ int mp_audio_error(void) {
 }
 
 void mp_set_param(int idx, float value) {
-    if (idx < 0 || idx >= P_COUNT) return;
+    if (idx < 0 || idx >= P_COUNT || !isfinite(value)) return;
     pthread_mutex_lock(&g_lock);
+    if (idx == P_VOICE_MODE && (int)g_params[P_VOICE_MODE] != (int)value) {
+        /* Prevent hung notes when switching between POLY / MONO / LEGATO */
+        g_mono_top = 0;
+        for (int i = 0; i < MAX_VOICES; i++) {
+            if (g_voices[i].active && g_voices[i].track == 0) {
+                g_voices[i].held = 0;
+                g_voices[i].env_stage = 4;
+                g_voices[i].fenv_stage = 4;
+            }
+        }
+    }
     g_params[idx] = value;
     pthread_mutex_unlock(&g_lock);
 }
@@ -1647,6 +1926,67 @@ void mp_set_drum_voice_param(int voice, int kind, float value) {
     pthread_mutex_unlock(&g_lock);
 }
 
+void mp_set_drum_fx(int voice, int prob, int retrig, int nudge, int cond) {
+    if (voice < 0 || voice >= DRUM_VOICES) return;
+    pthread_mutex_lock(&g_lock);
+    g_drum_prob[voice]   = (uint8_t)clampf((float)prob, 0.0f, 100.0f);
+    g_drum_retrig[voice] = (uint8_t)clampf((float)retrig, 1.0f, 4.0f);
+    g_drum_nudge[voice]  = (int8_t)clampf((float)nudge, -50.0f, 50.0f);
+    g_drum_cond[voice]   = (uint8_t)clampf((float)cond, 0.0f, 8.0f);
+    pthread_mutex_unlock(&g_lock);
+}
+
+/* v14: Elektron per-step p-locks (field: 0=prob, 1=retrig, 2=nudge, 3=cond) */
+void mp_set_drum_step_fx(int voice, int step, int field, int val) {
+    if (voice < 0 || voice >= DRUM_VOICES || step < 0 || step >= DRUM_STEPS) return;
+    pthread_mutex_lock(&g_lock);
+    if (field == 0) {
+        g_drum_s_prob[voice][step] = (uint8_t)clampf((float)val, 0.0f, 100.0f);
+        g_drum_plock_mask[voice][step] |= 1;
+    } else if (field == 1) {
+        g_drum_s_retrig[voice][step] = (uint8_t)clampf((float)val, 1.0f, 4.0f);
+        g_drum_plock_mask[voice][step] |= 2;
+    } else if (field == 2) {
+        g_drum_s_nudge[voice][step] = (int8_t)clampf((float)val, -50.0f, 50.0f);
+        g_drum_plock_mask[voice][step] |= 4;
+    } else if (field == 3) {
+        g_drum_s_cond[voice][step] = (uint8_t)clampf((float)val, 0.0f, 8.0f);
+        g_drum_plock_mask[voice][step] |= 8;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+void mp_clear_drum_step_fx(int voice, int step) {
+    pthread_mutex_lock(&g_lock);
+    if (voice < 0) {
+        memset(g_drum_plock_mask, 0, sizeof(g_drum_plock_mask));
+        memset(g_drum_s_prob, 0, sizeof(g_drum_s_prob));
+        memset(g_drum_s_retrig, 0, sizeof(g_drum_s_retrig));
+        memset(g_drum_s_nudge, 0, sizeof(g_drum_s_nudge));
+        memset(g_drum_s_cond, 0, sizeof(g_drum_s_cond));
+    } else if (voice < DRUM_VOICES) {
+        if (step < 0) {
+            memset(g_drum_plock_mask[voice], 0, DRUM_STEPS);
+            memset(g_drum_s_prob[voice], 0, DRUM_STEPS);
+            memset(g_drum_s_retrig[voice], 0, DRUM_STEPS);
+            memset(g_drum_s_nudge[voice], 0, DRUM_STEPS);
+            memset(g_drum_s_cond[voice], 0, DRUM_STEPS);
+        } else if (step < DRUM_STEPS) {
+            g_drum_plock_mask[voice][step] = 0;
+            g_drum_s_prob[voice][step] = 0;
+            g_drum_s_retrig[voice][step] = 0;
+            g_drum_s_nudge[voice][step] = 0;
+            g_drum_s_cond[voice][step] = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+int mp_get_drum_step_plock(int voice, int step) {
+    if (voice < 0 || voice >= DRUM_VOICES || step < 0 || step >= DRUM_STEPS) return 0;
+    return (int)g_drum_plock_mask[voice][step];
+}
+
 void mp_aftertouch(int pressure) {
     pthread_mutex_lock(&g_lock);
     g_aftertouch = clampf((float)pressure / 127.0f, 0.0f, 1.0f);
@@ -1659,6 +1999,12 @@ static void note_track_locked(int midi, int vel, int track) {
 
     if (vel > 0) {
         if (track == 0 && (vmode == 1 || vmode == 2)) {
+            /* Deduplicate note in mono stack before pushing to top */
+            int w = 0;
+            for (int r = 0; r < g_mono_top; r++) {
+                if (g_mono_stack[r] != midi) g_mono_stack[w++] = g_mono_stack[r];
+            }
+            g_mono_top = w;
             if (g_mono_top < 16) g_mono_stack[g_mono_top++] = midi;
             Voice *v = &g_voices[0];
             int already = (v->active && v->track == 0 && v->held && v->env_stage != 4);
@@ -1689,10 +2035,19 @@ static void note_track_locked(int midi, int vel, int track) {
         int limit = (track == 0) ? max_poly : MAX_VOICES;
         if (limit < 1) limit = 1;
         if (limit > MAX_VOICES) limit = MAX_VOICES;
+        /* Reuse existing slot for same (track, midi) to avoid stacked duplicates / hung notes */
         for (int i = 0; i < MAX_VOICES; i++) {
-            if (!g_voices[i].active) { slot = i; break; }
-            if (i < limit || track != 0) {
-                if (g_voices[i].age < oldest) { oldest = g_voices[i].age; slot = i; }
+            if (g_voices[i].active && g_voices[i].track == track && g_voices[i].midi == midi) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            for (int i = 0; i < MAX_VOICES; i++) {
+                if (!g_voices[i].active) { slot = i; break; }
+                if (i < limit || track != 0) {
+                    if (g_voices[i].age < oldest) { oldest = g_voices[i].age; slot = i; }
+                }
             }
         }
         if (slot < 0) slot = 0;
@@ -1768,6 +2123,7 @@ void mp_set_playing(int playing) {
         g_gate_phase = 0.0f;
     } else {
         g_fill_active = 0;
+        memset(g_drum_sched, 0, sizeof(g_drum_sched));
     }
     pthread_mutex_unlock(&g_lock);
 }
@@ -1850,6 +2206,7 @@ void mp_all_notes_off(void) {
             if (g_voices[i].env < 0.05f) g_voices[i].active = 0;
         }
     }
+    memset(g_drum_sched, 0, sizeof(g_drum_sched));
     g_aftertouch = 0.0f;
     pthread_mutex_unlock(&g_lock);
 }
@@ -1891,10 +2248,26 @@ void mp_panic(void) {
     memset(g_ap1_l, 0, sizeof(g_ap1_l));
     memset(g_ap2_r, 0, sizeof(g_ap2_r));
     memset(g_shim_buf, 0, sizeof(g_shim_buf));
+    memset(g_chor_l, 0, sizeof(g_chor_l));
+    memset(g_chor_r, 0, sizeof(g_chor_r));
+    memset(g_perf_l, 0, sizeof(g_perf_l));
+    memset(g_perf_r, 0, sizeof(g_perf_r));
+    memset(g_drum_sched, 0, sizeof(g_drum_sched));
+    g_perf_prev = 0; g_perf_last_fx = 0; g_perf_mix = 0.0f; g_perf_gate_sm = 1.0f;
+    g_perf_sub_env = 0.0f; g_perf_tape_spd = 1.0f;
+    g_perf_lp_l = g_perf_lp_r = g_perf_hp_l = g_perf_hp_r = 0.0f;
+    g_perf_crush_l = g_perf_crush_r = 0.0f; g_perf_crush_cnt = 0;
     g_c1_lp = g_c2_lp = g_c3_lp = g_c4_lp = 0.0f;
     g_dly_lp_l = g_dly_lp_r = 0.0f;
+    g_dly_time_sm = clampf(g_params[P_DELAY_TIME] / 100.0f, 0.05f, 0.95f);
     g_tilt_lp_l = g_tilt_lp_r = 0.0f;
     g_dc_x_l = g_dc_y_l = g_dc_x_r = g_dc_y_r = 0.0f;
+    g_band_lp = g_band_hp = 0.0f;
+    g_band_low = g_band_mid = g_band_high = 0.0f;
+    g_peak_l = g_peak_r = g_peak_env = g_peak_lvl = g_lim_gr = 0.0f;
+    g_crush_hold = 0.0f; g_crush_cnt = 0;
+    g_pb_sm = g_mw_sm = g_at_smooth = 0.0f;
+    g_gate_env = 1.0f;
     g_comp_env = 0.0f;
     g_lim_env = 1.0f;
     pthread_mutex_unlock(&g_lock);
