@@ -18,6 +18,7 @@ Features:
 import argparse
 import ctypes
 import fcntl
+import glob
 import importlib.machinery
 import importlib.util
 import json
@@ -26,6 +27,7 @@ import mmap
 import os
 import queue
 import random
+import select
 import signal
 import struct
 import sys
@@ -740,6 +742,308 @@ def _fmt_env_ms(val, max_ms):
     return f"{ms / 1000:.2f}S" if ms >= 1000 else f"{ms}MS"
 
 
+# GM drum note -> Starfish 8-voice index (0=BD,1=SD,2=CH,3=OH,4=LT,5=HT,6=CP,7=RS)
+_GM_DRUM_MAP = {
+    35: 0, 36: 0,
+    38: 1, 40: 1,
+    42: 2, 44: 2,
+    46: 3,
+    41: 4, 43: 4, 45: 4,
+    47: 5, 48: 5, 50: 5,
+    39: 6,
+    37: 7, 49: 7, 51: 7, 52: 7, 55: 7, 57: 7,
+}
+
+
+class AlsaMidiInput:
+    """Zero-dependency hot-plug MIDI input reader for Bluetooth (BlueZ) & USB MIDI keyboards.
+
+    Primary: ALSA Sequencer (libasound.so.2) using malloc/accessor APIs so struct sizes are
+    100% ABI-safe across x86_64/aarch64 distros. Captures BlueZ BT MIDI & USB MIDI seamlessly.
+    Fallback: RawMIDI (/dev/snd/midiC*D*) non-blocking byte stream parser.
+    """
+
+    SND_SEQ_OPEN_INPUT = 2
+    SND_SEQ_NONBLOCK = 1
+    SND_SEQ_PORT_CAP_READ = 1 << 0
+    SND_SEQ_PORT_CAP_WRITE = 1 << 1
+    SND_SEQ_PORT_CAP_SUBS_READ = 1 << 5
+    SND_SEQ_PORT_CAP_SUBS_WRITE = 1 << 6
+    SND_SEQ_PORT_TYPE_MIDI_GENERIC = 1 << 1
+    SND_SEQ_PORT_TYPE_APPLICATION = 1 << 20
+
+    EV_NOTEON = 6
+    EV_NOTEOFF = 7
+    EV_KEYPRESS = 8
+    EV_CONTROLLER = 10
+    EV_PGMCHANGE = 11
+    EV_CHANPRESS = 12
+    EV_PITCHBEND = 13
+
+    def __init__(self, out_q, stop_evt, log_fn=None):
+        self.q = out_q
+        self.stop = stop_evt
+        self.log = log_fn or (lambda msg: None)
+        self.thread = None
+        self.subscribed = set()
+        self.backend = "none"
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, name="starfish-midi-in", daemon=True)
+        self.thread.start()
+
+    def _emit(self, kind, ch, a, b=0):
+        try:
+            self.q.put_nowait((kind, ch, a, b))
+        except queue.Full:
+            pass
+
+    def _run(self):
+        try:
+            if self._run_alsa_seq():
+                return
+        except Exception as e:
+            self.log(f"[MIDI] ALSA seq unavailable ({e}); trying RawMIDI fallback")
+        self._run_rawmidi()
+
+    def _run_alsa_seq(self):
+        asound = None
+        for soname in ("libasound.so.2", "libasound.so"):
+            try:
+                asound = ctypes.CDLL(soname)
+                break
+            except OSError:
+                continue
+        if asound is None:
+            return False
+
+        seq_p = ctypes.c_void_p()
+        asound.snd_seq_open.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+        asound.snd_seq_open.restype = ctypes.c_int
+        if asound.snd_seq_open(ctypes.byref(seq_p), b"default", self.SND_SEQ_OPEN_INPUT, self.SND_SEQ_NONBLOCK) < 0:
+            return False
+
+        asound.snd_seq_close.argtypes = [ctypes.c_void_p]
+        asound.snd_seq_set_client_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        asound.snd_seq_client_id.argtypes = [ctypes.c_void_p]
+        asound.snd_seq_client_id.restype = ctypes.c_int
+        asound.snd_seq_create_simple_port.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint, ctypes.c_uint]
+        asound.snd_seq_create_simple_port.restype = ctypes.c_int
+        asound.snd_seq_client_info_malloc.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        asound.snd_seq_client_info_free.argtypes = [ctypes.c_void_p]
+        asound.snd_seq_client_info_set_client.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        asound.snd_seq_client_info_get_client.argtypes = [ctypes.c_void_p]
+        asound.snd_seq_client_info_get_client.restype = ctypes.c_int
+        asound.snd_seq_client_info_get_name.argtypes = [ctypes.c_void_p]
+        asound.snd_seq_client_info_get_name.restype = ctypes.c_char_p
+        asound.snd_seq_query_next_client.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        asound.snd_seq_query_next_client.restype = ctypes.c_int
+        asound.snd_seq_port_info_malloc.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        asound.snd_seq_port_info_free.argtypes = [ctypes.c_void_p]
+        asound.snd_seq_port_info_set_client.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        asound.snd_seq_port_info_set_port.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        asound.snd_seq_port_info_get_client.argtypes = [ctypes.c_void_p]
+        asound.snd_seq_port_info_get_client.restype = ctypes.c_int
+        asound.snd_seq_port_info_get_port.argtypes = [ctypes.c_void_p]
+        asound.snd_seq_port_info_get_port.restype = ctypes.c_int
+        asound.snd_seq_port_info_get_capability.argtypes = [ctypes.c_void_p]
+        asound.snd_seq_port_info_get_capability.restype = ctypes.c_uint
+        asound.snd_seq_port_info_get_name.argtypes = [ctypes.c_void_p]
+        asound.snd_seq_port_info_get_name.restype = ctypes.c_char_p
+        asound.snd_seq_query_next_port.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        asound.snd_seq_query_next_port.restype = ctypes.c_int
+        asound.snd_seq_port_subscribe_malloc.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        asound.snd_seq_port_subscribe_free.argtypes = [ctypes.c_void_p]
+        asound.snd_seq_port_subscribe_set_sender.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        asound.snd_seq_port_subscribe_set_dest.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        asound.snd_seq_subscribe_port.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        asound.snd_seq_subscribe_port.restype = ctypes.c_int
+        asound.snd_seq_event_input.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        asound.snd_seq_event_input.restype = ctypes.c_int
+
+        asound.snd_seq_set_client_name(seq_p, b"Starfish")
+        my_client = asound.snd_seq_client_id(seq_p)
+        my_port = asound.snd_seq_create_simple_port(
+            seq_p,
+            b"Starfish IN",
+            self.SND_SEQ_PORT_CAP_WRITE | self.SND_SEQ_PORT_CAP_SUBS_WRITE,
+            self.SND_SEQ_PORT_TYPE_MIDI_GENERIC | self.SND_SEQ_PORT_TYPE_APPLICATION,
+        )
+        if my_port < 0:
+            asound.snd_seq_close(seq_p)
+            return False
+
+        self.backend = "alsa_seq"
+        self.log(f"[MIDI] ALSA sequencer listening on {my_client}:{my_port} (hot-plug BT + USB MIDI enabled)")
+        cinfo = ctypes.c_void_p()
+        pinfo = ctypes.c_void_p()
+        subs = ctypes.c_void_p()
+        asound.snd_seq_client_info_malloc(ctypes.byref(cinfo))
+        asound.snd_seq_port_info_malloc(ctypes.byref(pinfo))
+        asound.snd_seq_port_subscribe_malloc(ctypes.byref(subs))
+        ev_ptr = ctypes.c_void_p()
+        dest_addr = bytes([my_client & 0xFF, my_port & 0xFF])
+        req_caps = self.SND_SEQ_PORT_CAP_READ | self.SND_SEQ_PORT_CAP_SUBS_READ
+        next_scan = 0.0
+
+        try:
+            while not self.stop.is_set():
+                now = time.monotonic()
+                if now >= next_scan:
+                    next_scan = now + 2.0
+                    alive = set()
+                    asound.snd_seq_client_info_set_client(cinfo, -1)
+                    while asound.snd_seq_query_next_client(seq_p, cinfo) >= 0:
+                        cid = asound.snd_seq_client_info_get_client(cinfo)
+                        if cid <= 0 or cid == my_client:
+                            continue
+                        cname_b = asound.snd_seq_client_info_get_name(cinfo) or b""
+                        cname = cname_b.decode("utf-8", "ignore")
+                        asound.snd_seq_port_info_set_client(pinfo, cid)
+                        asound.snd_seq_port_info_set_port(pinfo, -1)
+                        while asound.snd_seq_query_next_port(seq_p, pinfo) >= 0:
+                            pid = asound.snd_seq_port_info_get_port(pinfo)
+                            caps = asound.snd_seq_port_info_get_capability(pinfo)
+                            if (caps & req_caps) != req_caps:
+                                continue
+                            key = (cid, pid)
+                            alive.add(key)
+                            if key not in self.subscribed:
+                                asound.snd_seq_port_subscribe_set_sender(subs, bytes([cid & 0xFF, pid & 0xFF]))
+                                asound.snd_seq_port_subscribe_set_dest(subs, dest_addr)
+                                if asound.snd_seq_subscribe_port(seq_p, subs) == 0:
+                                    self.subscribed.add(key)
+                                    pname_b = asound.snd_seq_port_info_get_name(pinfo) or b""
+                                    self.log(f"[MIDI] subscribed {cid}:{pid} {cname} / {pname_b.decode('utf-8', 'ignore')}")
+                    # Forget disconnected devices so reconnecting BT MIDI re-subscribes cleanly
+                    self.subscribed.intersection_update(alive)
+
+                got_any = False
+                while not self.stop.is_set():
+                    rc = asound.snd_seq_event_input(seq_p, ctypes.byref(ev_ptr))
+                    if rc <= 0 or not ev_ptr.value:
+                        break
+                    got_any = True
+                    raw = ctypes.string_at(ev_ptr.value, 28)
+                    etype = raw[0]
+                    ch = (raw[16] & 0x0F) + 1
+                    if etype == self.EV_NOTEON:
+                        note = raw[17] & 0x7F
+                        vel = raw[18] & 0x7F
+                        if vel > 0:
+                            self._emit("note_on", ch, note, vel)
+                        else:
+                            self._emit("note_off", ch, note, 0)
+                    elif etype == self.EV_NOTEOFF:
+                        self._emit("note_off", ch, raw[17] & 0x7F, 0)
+                    elif etype == self.EV_KEYPRESS:
+                        self._emit("aftertouch", ch, raw[18] & 0x7F, 0)
+                    elif etype == self.EV_CONTROLLER:
+                        param = struct.unpack_from("<I", raw, 20)[0] & 0x7F
+                        val = max(0, min(127, struct.unpack_from("<i", raw, 24)[0]))
+                        self._emit("cc", ch, param, val)
+                    elif etype == self.EV_PITCHBEND:
+                        val = struct.unpack_from("<i", raw, 24)[0]
+                        self._emit("pitchbend", ch, max(-8192, min(8191, val)), 0)
+                    elif etype == self.EV_CHANPRESS:
+                        val = max(0, min(127, struct.unpack_from("<i", raw, 24)[0]))
+                        self._emit("aftertouch", ch, val, 0)
+                    elif etype == self.EV_PGMCHANGE:
+                        val = max(0, min(127, struct.unpack_from("<i", raw, 24)[0]))
+                        self._emit("pgm", ch, val, 0)
+                if not got_any:
+                    time.sleep(0.004)
+        finally:
+            asound.snd_seq_port_subscribe_free(subs)
+            asound.snd_seq_port_info_free(pinfo)
+            asound.snd_seq_client_info_free(cinfo)
+            asound.snd_seq_close(seq_p)
+        return True
+
+    def _run_rawmidi(self):
+        fds = {}
+        parsers = {}
+        next_scan = 0.0
+        self.backend = "rawmidi"
+        try:
+            while not self.stop.is_set():
+                now = time.monotonic()
+                if now >= next_scan:
+                    next_scan = now + 2.0
+                    for path in sorted(glob.glob("/dev/snd/midiC*D*")):
+                        if path in fds.values():
+                            continue
+                        try:
+                            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                            fds[fd] = path
+                            parsers[fd] = [0, []]  # [running_status, data_bytes]
+                            self.log(f"[MIDI] opened RawMIDI {path}")
+                        except OSError:
+                            pass
+                if not fds:
+                    time.sleep(0.25)
+                    continue
+                try:
+                    rlist, _, _ = select.select(list(fds.keys()), [], [], 0.05)
+                except OSError:
+                    rlist = []
+                for fd in rlist:
+                    try:
+                        chunk = os.read(fd, 128)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        path = fds.pop(fd, "?")
+                        parsers.pop(fd, None)
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                        self.log(f"[MIDI] closed RawMIDI {path}")
+                        continue
+                    if not chunk:
+                        continue
+                    st_box = parsers[fd]
+                    for b in chunk:
+                        if b >= 0xF8:
+                            continue  # realtime clock/sense
+                        if b >= 0x80:
+                            st_box[0] = b if b < 0xF0 else 0
+                            st_box[1].clear()
+                            continue
+                        status = st_box[0]
+                        if not status:
+                            continue
+                        kind = status & 0xF0
+                        ch = (status & 0x0F) + 1
+                        need = 1 if kind in (0xC0, 0xD0) else 2
+                        st_box[1].append(b)
+                        if len(st_box[1]) >= need:
+                            db = st_box[1]
+                            if kind == 0x90:
+                                if db[1] > 0:
+                                    self._emit("note_on", ch, db[0], db[1])
+                                else:
+                                    self._emit("note_off", ch, db[0], 0)
+                            elif kind == 0x80:
+                                self._emit("note_off", ch, db[0], 0)
+                            elif kind == 0xB0:
+                                self._emit("cc", ch, db[0], db[1])
+                            elif kind == 0xE0:
+                                self._emit("pitchbend", ch, (db[0] | (db[1] << 7)) - 8192, 0)
+                            elif kind == 0xD0:
+                                self._emit("aftertouch", ch, db[0], 0)
+                            elif kind == 0xC0:
+                                self._emit("pgm", ch, db[0], 0)
+                            st_box[1].clear()
+        finally:
+            for fd in list(fds.keys()):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
 class StarfishApp:
     def __init__(self, nimh, lib, data, log):
         self.n = nimh
@@ -820,9 +1124,17 @@ class StarfishApp:
         self.strip_mode = 0   # 0=OFF, 1=PITCH, 2=MOD
         self.strip_val = 0.0
         self.strip_touch_active = False
+        self.strip_notes_midi = None
+        self.strip_scrub_idx = -1
+        self.strip_diag_logged = False
         self.pitch_bend = 0.0
         self.mod_wheel = 0.0
         self.wheel_last_t = time.monotonic()
+        # v16: External BT/USB MIDI state (exact pitch release across octave shifts + sustain pedal)
+        self.ext_midi_map = {}      # raw_note -> played_transposed_midi
+        self.ext_sustain_down = False
+        self.ext_sustain_held = set()
+        self.last_midi_in_hud = 0.0
         self.rec_press_page = "HOME"
         self.rec_prev_page = "HOME"
         self.arp_last_rand_idx = -1
@@ -938,7 +1250,7 @@ class StarfishApp:
             "pan_mode": 0, "lim_mode": 0,
             "theme": 1, "voice_mode": 0, "poly": 8, "at_dest": 0,
             "rand_style": 0, "rand_count": 0, "rand_chaos": 60.0, "save_slot": 0,
-            "midi_synth_ch": 1, "midi_drum_ch": 10, "bt_mode": 0, "out_mode": 0,
+            "midi_synth_ch": 0, "midi_drum_ch": 10, "bt_mode": 0, "out_mode": 0,
             "bank_idx": 0,
             "lock_slot": 0, "lock_action": 0, "lock_quant": 0,
             "rec_bars": 1, "rec_sync": 2, "rec_countin": 1, "metro_on": 0,
@@ -1235,10 +1547,200 @@ class StarfishApp:
                 self.held_notes.remove(km)
             self.lib.mp_note_track(int(km), 0, 0)
         self.kb_pad_map.clear()
+        for em in list(self.ext_midi_map.values()):
+            if em in self.held_notes:
+                self.held_notes.remove(em)
+            self.lib.mp_note_track(int(em), 0, 0)
+        self.ext_midi_map.clear()
+        self.ext_sustain_held.clear()
+        if self.strip_notes_midi is not None:
+            self.lib.mp_note_track(int(self.strip_notes_midi), 0, 0)
+            self.strip_notes_midi = None
+        self.strip_scrub_idx = -1
         for hm in list(self.held_notes):
             self.lib.mp_note_track(int(hm), 0, 0)
         self.held_notes.clear()
         self.lib.mp_aftertouch(0)
+
+    def _apply_strip_norm(self, norm_s, active=True):
+        """Unified Smart Strip handler: PITCH bend, MOD depth, or pad scrub in PERFORM/NOTES."""
+        norm_s = max(0.0, min(1.0, float(norm_s)))
+        if not active:
+            self.strip_touch_active = False
+            if self.perform_mode and self.strip_scrub_idx >= 0:
+                fx_id = self.strip_scrub_idx + 1
+                if fx_id in self.perform_held_pads:
+                    self.perform_held_pads.remove(fx_id)
+                self.perform_fx = self.perform_held_pads[-1] if self.perform_held_pads else 0
+                self.set_param(P_PERF_FX, float(self.perform_fx))
+                self.strip_scrub_idx = -1
+            if self.notes_mode and self.strip_notes_midi is not None:
+                sm = self.strip_notes_midi
+                self.strip_notes_midi = None
+                self.strip_scrub_idx = -1
+                if sm in self.held_notes:
+                    self.held_notes.remove(sm)
+                self.lib.mp_note_track(int(sm), 0, 0)
+                if not self.held_notes:
+                    self.lib.mp_aftertouch(0)
+            return
+        self.strip_touch_active = True
+        self.strip_val = norm_s
+        if self.strip_mode == 1:
+            self.pitch_bend = norm_s * 2.0 - 1.0
+            self.set_param(P_PITCH_BEND, float(self.pitch_bend))
+        elif self.strip_mode == 2:
+            self.mod_wheel = norm_s
+            self.set_param(P_MOD_WHEEL, float(self.mod_wheel))
+        elif self.perform_mode:
+            idx = max(0, min(15, int(round(norm_s * 15.0))))
+            if idx != self.strip_scrub_idx:
+                if self.strip_scrub_idx >= 0:
+                    old_fx = self.strip_scrub_idx + 1
+                    if old_fx in self.perform_held_pads:
+                        self.perform_held_pads.remove(old_fx)
+                self.strip_scrub_idx = idx
+                fx_id = idx + 1
+                if fx_id not in self.perform_held_pads:
+                    self.perform_held_pads.append(fx_id)
+                self.perform_fx = fx_id
+                self.set_param(P_PERF_FX, float(fx_id))
+                self.show_hud(f"FX: {PERFORM_FX_NAMES[fx_id]}", 0.55)
+        elif self.notes_mode:
+            idx = max(0, min(15, int(round(norm_s * 15.0))))
+            if idx != self.strip_scrub_idx:
+                if self.strip_notes_midi is not None:
+                    old_m = self.strip_notes_midi
+                    if old_m in self.held_notes:
+                        self.held_notes.remove(old_m)
+                    self.lib.mp_note_track(int(old_m), 0, 0)
+                self.strip_scrub_idx = idx
+                midi = self._build_notes_mode_midi(idx)
+                self.strip_notes_midi = midi
+                if midi not in self.held_notes:
+                    self.held_notes.append(midi)
+                self.lib.mp_note_track(int(midi), 104, 0)
+
+    def _commit_rec_note_off(self, midi, now):
+        if midi in self.rec_active_notes:
+            tot_s = self._rec_loop_steps()
+            st_s, rvel = self.rec_active_notes.pop(midi)
+            dur_s = (self._rec_step_now(now) - st_s) % tot_s
+            if dur_s < 0.25 or dur_s > 64.0:
+                dur_s = 1.0
+            if len(self.rec_events) < 256:
+                q_st = (round(st_s) % tot_s) if int(self.ui.get("rec_quant", 0)) == 0 else st_s
+                self.rec_events.append([round(q_st, 2), int(midi), int(rvel), round(dur_s, 2)])
+
+    def _ext_note_off_midi(self, played_midi, now):
+        self._commit_rec_note_off(played_midi, now)
+        if played_midi in self.held_notes:
+            self.held_notes.remove(played_midi)
+        if not self.ui["arp_on"]:
+            self.lib.mp_note_track(int(played_midi), 0, 0)
+        if not self.held_notes:
+            if self.ui["arp_latch"]:
+                self.latch_clear_next = True
+            self.lib.mp_aftertouch(0)
+
+    def on_midi_event(self, ev, now=None):
+        """Route external Bluetooth / USB MIDI keyboard input (respects Octave & REC)."""
+        if now is None:
+            now = time.monotonic()
+        kind, ch, a, b = ev
+        synth_ch = int(self.ui.get("midi_synth_ch", 0))
+        drum_ch = int(self.ui.get("midi_drum_ch", 10))
+        if kind == "note_on" and drum_ch > 0 and ch == drum_ch:
+            voice = _GM_DRUM_MAP.get(int(a), int(a) % 8)
+            vel = max(1, min(127, int(b)))
+            self.lib.mp_trigger_drum(voice, 112 if self.fixed_vel else vel)
+            return
+        if synth_ch > 0 and ch != synth_ch:
+            return
+        if kind == "note_on":
+            raw_note = int(a) & 0x7F
+            vel = 112 if self.fixed_vel else max(1, min(127, int(b)))
+            # Release stale entry if same raw key retriggered without note-off
+            old_m = self.ext_midi_map.pop(raw_note, None)
+            if old_m is not None:
+                self.ext_sustain_held.discard(old_m)
+                self._ext_note_off_midi(old_m, now)
+            midi = max(0, min(127, raw_note + int(self.octave) * 12))
+            self.ext_midi_map[raw_note] = midi
+            self.ext_sustain_held.discard(midi)
+            # Auto-arm recording on first MIDI keyboard note while on REC page
+            if self.page == "REC" and int(self.ui.get("rec_auto_arm", 0)) and not self.recording:
+                self.recording = True
+                if not self.playing:
+                    self.playing = True
+                    self.rec_loop_start = now
+                    self.prog_start_t = now
+                    self.rec_last_beat_idx = -1
+                    self.lib.mp_set_playing(1)
+                self.show_hud("AUTO-ARM REC ON!", 0.9)
+            if self.ui["prog_style"] > 0 and int(self.ui["prog_mode"]) == 0:
+                self.prog_key_trig_bar = (self.prog_key_trig_bar + 1) % max(4, int(self.ui["prog_bars"]))
+            if midi not in self.held_notes:
+                self.held_notes.append(midi)
+            if self.recording and self.playing:
+                self.rec_active_notes[midi] = (self._rec_step_now(now), vel)
+            if self.ui["arp_latch"]:
+                if not self.ui["arp_on"]:
+                    self.ui["arp_on"] = 1
+                    self.arp_next_t = now
+                    self.show_hud("ARP + LATCH ACTIVE", 0.9)
+                if self.latch_clear_next:
+                    self.latch_notes = []
+                    self.latch_clear_next = False
+                if midi not in self.latch_notes:
+                    self.latch_notes.append(midi)
+            if not self.ui["arp_on"]:
+                self.lib.mp_note_track(int(midi), vel, 0)
+            self.lib.mp_aftertouch(vel)
+            if (now - self.last_midi_in_hud) > 3.0:
+                self.last_midi_in_hud = now
+                self.show_hud(f"MIDI IN: CH{ch}", 0.55)
+        elif kind == "note_off":
+            raw_note = int(a) & 0x7F
+            played = self.ext_midi_map.pop(raw_note, None)
+            if played is None:
+                return
+            if self.ext_sustain_down:
+                self.ext_sustain_held.add(played)
+            else:
+                self._ext_note_off_midi(played, now)
+        elif kind == "cc":
+            cc_num = int(a) & 0x7F
+            cc_val = max(0, min(127, int(b)))
+            if cc_num == 1:
+                self.mod_wheel = cc_val / 127.0
+                if self.strip_mode == 2:
+                    self.strip_val = self.mod_wheel
+                self.set_param(P_MOD_WHEEL, float(self.mod_wheel))
+            elif cc_num == 64:
+                s_down = cc_val >= 64
+                if self.ext_sustain_down and not s_down:
+                    for sm in list(self.ext_sustain_held):
+                        self._ext_note_off_midi(sm, now)
+                    self.ext_sustain_held.clear()
+                self.ext_sustain_down = s_down
+            elif cc_num in (120, 123):
+                for em in list(self.ext_midi_map.values()):
+                    self._ext_note_off_midi(em, now)
+                self.ext_midi_map.clear()
+                for sm in list(self.ext_sustain_held):
+                    self._ext_note_off_midi(sm, now)
+                self.ext_sustain_held.clear()
+        elif kind == "pitchbend":
+            self.pitch_bend = max(-1.0, min(1.0, float(a) / 8192.0))
+            if self.strip_mode == 1:
+                self.strip_val = (self.pitch_bend + 1.0) * 0.5
+            self.set_param(P_PITCH_BEND, float(self.pitch_bend))
+        elif kind == "aftertouch":
+            self.lib.mp_aftertouch(max(0, min(127, int(a))))
+        elif kind == "pgm":
+            if self.presets:
+                self.apply_preset(int(a) % len(self.presets))
 
     def _build_notes_mode_midi(self, pnum):
         """v13 NOTES mode: left vertical column (0,4,8,12) = 4 octave bass roots; other 12 = melody."""
@@ -1486,6 +1988,11 @@ class StarfishApp:
         self.chord_pad_notes.clear()
         self.notes_pad_map.clear()
         self.kb_pad_map.clear()
+        self.ext_midi_map.clear()
+        self.ext_sustain_held.clear()
+        self.ext_sustain_down = False
+        self.strip_notes_midi = None
+        self.strip_scrub_idx = -1
         self.seq_held_pads.clear()
         self.seq_plocked_pads.clear()
         if self.chain_active or self.chain_holding:
@@ -2059,7 +2566,7 @@ class StarfishApp:
         if self.page == "SEQ" and not self.browser_open:
             nxt = (self.cur_sub("SEQ") + 1) % len(self.subs_for("SEQ"))
             return self.subpage_knobs("SEQ", nxt)
-        if self.strip_mode == 2:
+        if self.strip_mode == 2 and self.mod_down:
             return [
                 ("MOD DEST", "ui", "mod_dest", 0, len(MOD_DESTS) - 1, "MD"),
                 ("SPEED",  "vis", "intens", 0, 100, "%"),
@@ -2434,23 +2941,27 @@ class StarfishApp:
             self.pitch_down = "PITCH_BTN" in pressed
             self.mod_down = "MOD_BTN" in pressed
             self.shift_down = any(_bit_set(d, b) for b in self.shift_bits)
-            # Optional Smart Strip HID byte reading (safe dynamic lookup from nimh)
-            st_off = getattr(n, "STRIP_OFFSET", getattr(n, "SLIDER_OFFSET", None))
+            # Smart Strip HID reading (checks all known NI nimh constant names + works in PITCH/MOD/PERFORM/NOTES)
+            st_off = None
+            for _sname in ("STRIP_OFFSET", "SLIDER_OFFSET", "TOUCH_STRIP_OFFSET", "TOUCHSTRIP_OFFSET", "SLIDER_POS"):
+                _cand = getattr(n, _sname, None)
+                if isinstance(_cand, int):
+                    st_off = _cand
+                    break
             if isinstance(st_off, int) and st_off + 1 < len(d):
                 raw_st = n.u16(d, st_off) if hasattr(n, "u16") else d[st_off]
                 st_max = float(getattr(n, "STRIP_MAX", getattr(n, "SLIDER_MAX", 1023)))
-                if raw_st > 0 and self.strip_mode in (1, 2):
-                    norm_s = max(0.0, min(1.0, float(raw_st) / max(1.0, st_max)))
-                    self.strip_touch_active = True
-                    self.strip_val = norm_s
-                    if self.strip_mode == 1:
-                        self.pitch_bend = norm_s * 2.0 - 1.0
-                        self.set_param(P_PITCH_BEND, float(self.pitch_bend))
-                    else:
-                        self.mod_wheel = norm_s
-                        self.set_param(P_MOD_WHEEL, float(self.mod_wheel))
+                if raw_st > 0 and (self.strip_mode in (1, 2) or self.perform_mode or self.notes_mode):
+                    self._apply_strip_norm(float(raw_st) / max(1.0, st_max), active=True)
                 else:
-                    self.strip_touch_active = False
+                    self._apply_strip_norm(0.0, active=False)
+            elif (not initial and not self.strip_diag_logged and self.strip_mode in (1, 2)
+                  and self.prev_ctrl_bytes is not None and len(d) == len(self.prev_ctrl_bytes)):
+                # One-shot diagnostic if nimh uses an undocumented strip offset: logs changed byte indices
+                diffs = [i for i in range(len(d)) if d[i] != self.prev_ctrl_bytes[i]]
+                if diffs and all(i >= 12 for i in diffs):
+                    self.strip_diag_logged = True
+                    self.log(f"[STRIP] offset unknown in nimh; ctrl diffs={[(i, d[i]) for i in diffs[:8]]}")
             for name in ("PAD_MODE", "KEYBOARD", "PLAY", "STOP", "RESTART", "RECORD", "REC", "ERASE", "LOCK", "LEFT", "RIGHT",
                          "BUTTON_1", "BUTTON_2", "BUTTON_3", "BUTTON_4"):
                 b = n.BUTTON_NUMBER.get(name)
@@ -2897,16 +3408,18 @@ class StarfishApp:
                         self.ui["swing"] = max(50.0, min(75.0, float(self.ui.get("swing", 50.0)) + step * 1.0))
                         self.set_param(P_SWING, float(self.ui["swing"]))
                         self.swing_overlay_until = now_enc + 3.5
-                    elif self.shift_down and self.strip_mode in (1, 2):
-                        # Fallback strip control via SHIFT + 4D encoder when Smart Strip HID is absent
+                    elif self.shift_down and (self.strip_mode in (1, 2) or self.perform_mode or self.notes_mode):
+                        # Smart Strip mirror via SHIFT + 4D encoder (controls PITCH, MOD, PERFORM/NOTES scrub)
                         if self.strip_mode == 1:
-                            self.pitch_bend = max(-1.0, min(1.0, self.pitch_bend + step * 0.1))
-                            self.strip_val = (self.pitch_bend + 1.0) * 0.5
-                            self.set_param(P_PITCH_BEND, float(self.pitch_bend))
+                            norm_s = max(0.0, min(1.0, ((self.pitch_bend + step * 0.1) + 1.0) * 0.5))
+                            self._apply_strip_norm(norm_s, active=True)
+                        elif self.strip_mode == 2:
+                            norm_s = max(0.0, min(1.0, self.mod_wheel + step * 0.08))
+                            self._apply_strip_norm(norm_s, active=True)
                         else:
-                            self.mod_wheel = max(0.0, min(1.0, self.mod_wheel + step * 0.08))
-                            self.strip_val = self.mod_wheel
-                            self.set_param(P_MOD_WHEEL, float(self.mod_wheel))
+                            cur_n = self.strip_val if self.strip_scrub_idx >= 0 else 0.0
+                            norm_s = max(0.0, min(1.0, cur_n + step * (1.0 / 15.0)))
+                            self._apply_strip_norm(norm_s, active=True)
                     elif self.browser_open:
                         self.apply_preset(self.preset_idx + step)
                     elif self.page == "SEQ":
@@ -3769,6 +4282,9 @@ def main():
                         reports.put(rep)
 
         threading.Thread(target=reader, daemon=True).start()
+        midi_q = queue.Queue(maxsize=512)
+        midi_in = AlsaMidiInput(midi_q, stop, log_fn=say)
+        midi_in.start()
         lib.mp_audio_start()
         time.sleep(0.2)
         err = lib.mp_audio_error()
@@ -3804,6 +4320,15 @@ def main():
                 if isinstance(rep, OSError):
                     raise rep
                 app.on_report(rep)
+            while True:
+                try:
+                    mev = midi_q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    app.on_midi_event(mev)
+                except Exception:
+                    say("MIDI ERROR:\n" + traceback.format_exc())
             if app.file_since is not None and time.monotonic() - app.file_since >= FILE_HOLD_SECS:
                 say("STOPPED: FILE held 1.5s")
                 break
@@ -3832,34 +4357,47 @@ def main():
                 fb_r.flush()
             leds[:] = bytes(nimh.NUM_LEDS)
             app.update_leds(leds)
+            # v16: Compute Smart Strip 25-LED bar BEFORE flushing LED reports (inline + dedicated)
+            sbytes_out = None
+            try:
+                n_sled = int(getattr(nimh, "NUM_STRIP_LEDS", 25))
+                sbuf = bytearray(n_sled)
+                if app.strip_mode in (1, 2):
+                    val_n = max(0.0, min(1.0, (app.pitch_bend + 1.0) * 0.5 if app.strip_mode == 1 else app.mod_wheel))
+                    lit_col = ni_led_color(nimh, "LED_CYAN" if app.strip_mode == 1 else "LED_PURPLE")
+                    if app.strip_mode == 1:
+                        mid = n_sled // 2
+                        pos = int(round(val_n * (n_sled - 1)))
+                        for si in range(min(mid, pos), max(mid, pos) + 1):
+                            sbuf[si] = nimh.led_byte(lit_col, nimh.BRIGHT)
+                    else:
+                        hi_i = int(round(val_n * (n_sled - 1)))
+                        for si in range(hi_i + 1):
+                            sbuf[si] = nimh.led_byte(lit_col, nimh.BRIGHT) if val_n > 0.02 else 0
+                elif (app.perform_mode or app.notes_mode) and app.strip_scrub_idx >= 0:
+                    lit_col = ni_led_color(nimh, "LED_ORANGE" if app.perform_mode else "LED_GREEN")
+                    pos = int(round((app.strip_scrub_idx / 15.0) * (n_sled - 1)))
+                    sbuf[max(0, min(n_sled - 1, pos))] = nimh.led_byte(lit_col, nimh.BRIGHT)
+                sbytes_out = bytes(sbuf)
+                if not hasattr(nimh, "REPORT_STRIP_LEDS"):
+                    for _k in ("LED_SLIDER", "LED_STRIP", "LED_TOUCHSTRIP"):
+                        _v = getattr(nimh, _k, None)
+                        if isinstance(_v, int) and 0 <= _v and _v + n_sled <= len(leds):
+                            leds[_v:_v + n_sled] = sbytes_out
+                            break
+            except Exception:
+                pass
             for i, (rid, part) in enumerate(((nimh.REPORT_LEDS_1, bytes(leds[:nimh.LED_REPORT_SPLIT])),
                                              (nimh.REPORT_LEDS_2, bytes(leds[nimh.LED_REPORT_SPLIT:])))):
                 if part != sent[i]:
                     hid.write_report(rid, part)
                     sent[i] = part
-            # v13: Best-effort Smart Strip 25-LED bar update (guarded, writes only on change)
-            try:
-                if hasattr(nimh, "REPORT_STRIP_LEDS"):
-                    n_sled = int(getattr(nimh, "NUM_STRIP_LEDS", 25))
-                    sbuf = bytearray(n_sled)
-                    if app.strip_mode in (1, 2):
-                        val_n = max(0.0, min(1.0, (app.pitch_bend + 1.0) * 0.5 if app.strip_mode == 1 else app.mod_wheel))
-                        lit_col = ni_led_color(nimh, "LED_CYAN" if app.strip_mode == 1 else "LED_PURPLE")
-                        if app.strip_mode == 1:
-                            mid = n_sled // 2
-                            pos = int(round(val_n * (n_sled - 1)))
-                            for si in range(min(mid, pos), max(mid, pos) + 1):
-                                sbuf[si] = nimh.led_byte(lit_col, nimh.BRIGHT)
-                        else:
-                            hi_i = int(round(val_n * (n_sled - 1)))
-                            for si in range(hi_i + 1):
-                                sbuf[si] = nimh.led_byte(lit_col, nimh.BRIGHT) if val_n > 0.02 else 0
-                    sbytes = bytes(sbuf)
-                    if sbytes != sent_strip:
-                        hid.write_report(nimh.REPORT_STRIP_LEDS, sbytes)
-                        sent_strip = sbytes
-            except Exception:
-                pass
+            if sbytes_out is not None and hasattr(nimh, "REPORT_STRIP_LEDS") and sbytes_out != sent_strip:
+                try:
+                    hid.write_report(nimh.REPORT_STRIP_LEDS, sbytes_out)
+                    sent_strip = sbytes_out
+                except Exception:
+                    pass
             if args.stats and now >= next_stats:
                 next_stats += args.stats
                 lib.mp_stats(stats_buf)
