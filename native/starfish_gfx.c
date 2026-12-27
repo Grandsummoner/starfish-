@@ -172,6 +172,24 @@ typedef struct {
     int32_t strip_mode, mod_dest, lfo_tgt_idx;
     float strip_val;
     int32_t rec_auto_arm, rec_quant;
+    /* v17: Yantra SEQ, LFO matrix, SEL 3-page, vertical MIXER + VOICES, KB/CHORD visualiser,
+     * Bank X only SAVE, AUTO-JAM dual-screen panorama, undo/redo counts, per-track FX sends */
+    uint8_t active_notes[16];
+    int32_t active_note_count;
+    int32_t lfo_tgt_all[4];
+    int32_t mixer_sub;          /* 0=MIX+SEND, 1=ARP/PROG VOICES */
+    float synth_fx_send, arp_fx_send, prog_fx_send;
+    int32_t arp_voice, prog_voice;
+    float arp_cutoff, arp_decay, prog_cutoff, prog_decay;
+    int32_t save_bank_x_only;
+    int32_t autojam_mode;       /* 0/1 */
+    int32_t autojam_scene;      /* 0..15 */
+    int32_t autojam_phase;      /* 0=AMBIENT 1=BUILD 2=PEAK 3=DROP */
+    float autojam_energy, autojam_density, autojam_evolve, autojam_space;
+    float autojam_harmony, autojam_movement, autojam_glitch, autojam_vis;
+    float autojam_bar_prog;     /* 0..1 */
+    int32_t undo_depth, redo_depth;
+    int32_t strip_touch_active; /* 0/1 show bottom strip overlay only while actively touching */
 } StarfishGfxState;
 
 /* Deep obsidian high-contrast palette for Maschine+ IPS LCD */
@@ -251,7 +269,7 @@ static const char *PAGE_LABELS[8] = {
 };
 static const uint32_t DRUM_COLS[8] = {
     0xF43F5Eu, 0xFB923Cu, 0xFACC15u, 0xA3E635u,
-    0x34D399u, 0x38BDF8u, 0x818CF8u, 0xE879F9u
+    0x34D399u, 0x38BDF8u, 0x22D3EEu, 0xF59E0Bu
 };
 static const char *FILTER_SHORT[4] = { "LP", "BP", "HP", "NCH" };
 static const char *ROUTE_SHORT[3]  = { "PAR", "SER", "DUAL" };
@@ -1259,59 +1277,86 @@ static void draw_dual_filter(uint32_t *fb, const StarfishGfxState *st, int x0, i
     fb_text_right(fb, x0 + pw - 8, y0 + 6, rhdr, show_mod ? C_AMBER : 0x7DD3FCu, 1);
 }
 
-static void draw_sel_panel(uint32_t *fb, const StarfishGfxState *st, int x0, int y0, int pw, int ph, int is_mod) {
-    /* Dedicated SEL Filter Bank & Routing view (distinct from HOME 1/3 OG filter curve) */
-    float pk = clamp01(st->peak), np = clamp01(st->note_pulse);
-    if (!is_mod) {
-        int cw = (pw - 52) / 2, ch = ph - 40;
-        int lx = x0 + 12, rx = x0 + pw - 12 - cw, by = y0 + 24;
-        /* F1 Card */
-        fb_rrect(fb, lx, by, cw, ch, 5.0f, 0x061322u, 1.0f);
-        fb_rrect_border(fb, lx, by, cw, ch, 5.0f, 1.4f, C_CYAN, 0.75f + pk * 0.25f);
-        char f1t[32]; snprintf(f1t, sizeof(f1t), "FILTER 1: %s", FILTER_SHORT[st->f1_type & 3]);
-        fb_text_center(fb, lx + cw / 2, by + 10, f1t, C_CYAN, 1);
+static void draw_sel_panel(uint32_t *fb, const StarfishGfxState *st, int x0, int y0, int pw, int ph, int sub) {
+    /* v17: Cohesive 3-page SEL overhaul: 0=FILTER ARCH, 1=FILTER MOD, 2=DRIFT & GLIDE */
+    float t = st->t, pk = clamp01(st->peak), np = clamp01(st->note_pulse);
+    if (sub == 0) {
+        /* 1/3 FILTER ARCH: Live dual-filter frequency response curve + routing badge */
+        fb_text(fb, x0 + 12, y0 + 7, "FILTER ARCH  F1+F2 RESPONSE", C_CYAN, 1);
+        char rt_lbl[40];
+        snprintf(rt_lbl, sizeof(rt_lbl), "%s | BAL %d%%", ROUTE_SHORT[st->f_route % 3], (int)(st->f_balance + 0.5f));
+        fb_text_right(fb, x0 + pw - 12, y0 + 7, rt_lbl, C_SKY, 1);
+
+        int gx = x0 + 12, gy = y0 + 24, gw = pw - 24, gh = ph - 52;
+        fb_rrect(fb, gx, gy, gw, gh, 4.0f, 0x040B16u, 1.0f);
+        fb_rrect_border(fb, gx, gy, gw, gh, 4.0f, 1.0f, 0x162C46u, 0.9f);
+        /* Grid */
+        for (int i = 1; i < 4; i++) {
+            fb_rect(fb, gx + (gw * i) / 4, gy + 2, 1, gh - 4, 0x0C1B2Eu);
+            fb_rect(fb, gx + 2, gy + (gh * i) / 4, gw - 4, 1, 0x0C1B2Eu);
+        }
+
         float c1n = clamp01(logf(fmaxf(40.0f, st->f1_cut) / 40.0f) / logf(12500.0f / 40.0f));
-        float r1n = clamp01(st->f1_res / 100.0f);
-        float gcx1 = lx + cw * 0.5f, gcy = by + ch * 0.52f;
-        fb_ring(fb, gcx1, gcy, 24.0f, 3.0f, C_TRACK, 1.0f);
-        fb_ring(fb, gcx1, gcy, 24.0f, 3.0f, C_CYAN, 0.45f + np * 0.55f);
-        float a1 = 2.356f + c1n * 4.712f;
-        fb_line(fb, gcx1, gcy, gcx1 + cosf(a1) * 20.0f, gcy + sinf(a1) * 20.0f, 2.5f, C_WHITE, 1.0f);
-        fb_circle(fb, gcx1, gcy, 4.0f + np * 2.0f, C_CYAN, 1.0f);
-        char f1v[32]; snprintf(f1v, sizeof(f1v), "%dHZ | RES %d%%", (int)st->f1_cut, (int)(r1n * 100));
-        fb_text_center(fb, lx + cw / 2, by + ch - 16, f1v, C_WHITE, 1);
-
-        /* F2 Card */
-        fb_rrect(fb, rx, by, cw, ch, 5.0f, 0x0A1024u, 1.0f);
-        fb_rrect_border(fb, rx, by, cw, ch, 5.0f, 1.4f, C_AMBER, 0.75f + pk * 0.25f);
-        char f2t[32]; snprintf(f2t, sizeof(f2t), "FILTER 2: %s", FILTER_SHORT[st->f2_type & 3]);
-        fb_text_center(fb, rx + cw / 2, by + 10, f2t, C_AMBER, 1);
         float c2n = clamp01(logf(fmaxf(40.0f, st->f2_cut) / 40.0f) / logf(12500.0f / 40.0f));
-        float r2n = clamp01(st->f2_res / 100.0f);
-        float gcx2 = rx + cw * 0.5f;
-        fb_ring(fb, gcx2, gcy, 24.0f, 3.0f, C_TRACK, 1.0f);
-        fb_ring(fb, gcx2, gcy, 24.0f, 3.0f, C_AMBER, 0.45f + np * 0.55f);
-        float a2 = 2.356f + c2n * 4.712f;
-        fb_line(fb, gcx2, gcy, gcx2 + cosf(a2) * 20.0f, gcy + sinf(a2) * 20.0f, 2.5f, C_WHITE, 1.0f);
-        fb_circle(fb, gcx2, gcy, 4.0f + np * 2.0f, C_AMBER, 1.0f);
-        char f2v[32]; snprintf(f2v, sizeof(f2v), "%dHZ | RES %d%%", (int)st->f2_cut, (int)(r2n * 100));
-        fb_text_center(fb, rx + cw / 2, by + ch - 16, f2v, C_WHITE, 1);
+        float r1n = clamp01(st->f1_res / 100.0f), r2n = clamp01(st->f2_res / 100.0f);
+        float bal = clamp01(st->f_balance / 100.0f);
+        int base_y = gy + gh - 8;
+        float prev_x = 0.0f, prev_y1 = 0.0f, prev_y2 = 0.0f, prev_yc = 0.0f;
+        int n = 64;
+        for (int i = 0; i <= n; i++) {
+            float u = (float)i / (float)n;
+            float px = gx + 4.0f + u * (gw - 8.0f);
+            float d1 = u - c1n, d2 = u - c2n;
+            float resp1 = 1.0f, resp2 = 1.0f;
+            int t1 = st->f1_type & 3, t2 = st->f2_type & 3;
+            if (t1 == 0) resp1 = 1.0f / (1.0f + expf(d1 * 18.0f)) + r1n * 0.55f * expf(-d1 * d1 * 90.0f);
+            else if (t1 == 1) resp1 = (0.35f + r1n * 0.75f) * expf(-d1 * d1 * 48.0f);
+            else if (t1 == 2) resp1 = 1.0f / (1.0f + expf(-d1 * 18.0f)) + r1n * 0.55f * expf(-d1 * d1 * 90.0f);
+            else resp1 = 1.0f - 0.85f * expf(-d1 * d1 * 90.0f);
 
-        /* Center Routing Badge + Animated Signal Flow Dot */
-        int rmx = x0 + pw / 2;
-        fb_line(fb, (float)(lx + cw), gcy, (float)rx, gcy, 2.0f, C_SKY, 0.7f);
-        float flow = fmodf(st->t * (1.2f + pk * 2.4f), 1.0f);
-        float fx = (lx + cw) + (rx - (lx + cw)) * flow;
-        fb_glow(fb, fx, gcy, 6.0f + pk * 6.0f, C_WHITE, 0.7f);
-        fb_circle(fb, fx, gcy, 2.5f, C_WHITE, 1.0f);
-        fb_rrect(fb, rmx - 22, by + 3, 44, 15, 3.0f, 0x102A43u, 1.0f);
-        fb_text_center(fb, rmx, by + 7, ROUTE_SHORT[st->f_route % 3], C_SKY, 1);
-        fb_text_center(fb, x0 + pw / 2, y0 + 8, "DUAL FILTER ROUTING & TOPOLOGY", C_SKY, 1);
-    } else {
-        /* SEL 2/2: Modulation Matrix bars + reactive sweep indicator */
-        fb_text(fb, x0 + 12, y0 + 8, "FILTER MODULATION MATRIX", C_AMBER, 1);
-        fb_text_right(fb, x0 + pw - 12, y0 + 8, ROUTE_SHORT[st->f_route % 3], C_CYAN, 1);
-        const char *ml[4] = { "ENV -> F1", "ENV -> F2", "KEY FOLLOW", "VELOCITY" };
+            if (t2 == 0) resp2 = 1.0f / (1.0f + expf(d2 * 18.0f)) + r2n * 0.55f * expf(-d2 * d2 * 90.0f);
+            else if (t2 == 1) resp2 = (0.35f + r2n * 0.75f) * expf(-d2 * d2 * 48.0f);
+            else if (t2 == 2) resp2 = 1.0f / (1.0f + expf(-d2 * 18.0f)) + r2n * 0.55f * expf(-d2 * d2 * 90.0f);
+            else resp2 = 1.0f - 0.85f * expf(-d2 * d2 * 90.0f);
+
+            float comb = (st->f_route % 3 == 0) ? (resp1 * (1.0f - bal * 0.6f) + resp1 * resp2 * bal * 0.9f)
+                                                : (resp1 * (1.0f - bal) + resp2 * bal);
+            float y1 = base_y - clamp01(resp1 * 0.76f) * (gh - 18);
+            float y2 = base_y - clamp01(resp2 * 0.76f) * (gh - 18);
+            float yc = base_y - clamp01(comb * 0.76f) * (gh - 18);
+            if (i > 0) {
+                fb_line(fb, prev_x, prev_y1, px, y1, 1.3f, C_CYAN, 0.58f);
+                fb_line(fb, prev_x, prev_y2, px, y2, 1.3f, C_AMBER, 0.58f);
+                fb_line(fb, prev_x, prev_yc, px, yc, 2.2f, C_WHITE, 0.92f);
+            }
+            if ((i & 1) == 0 && yc < base_y) {
+                fb_rect_blend(fb, (int)px, (int)yc, 2, (int)(base_y - yc), lerp_col(C_CYAN, C_AMBER, bal), 0.14f + np * 0.08f);
+            }
+            prev_x = px; prev_y1 = y1; prev_y2 = y2; prev_yc = yc;
+        }
+        /* Animated cutoff beacons */
+        float mx1 = gx + 4.0f + c1n * (gw - 8.0f);
+        float mx2 = gx + 4.0f + c2n * (gw - 8.0f);
+        fb_glow(fb, mx1, gy + gh * 0.45f, 10.0f + np * 8.0f, C_CYAN, 0.45f + np * 0.4f);
+        fb_glow(fb, mx2, gy + gh * 0.45f, 10.0f + np * 8.0f, C_AMBER, 0.45f + np * 0.4f);
+        fb_rect(fb, (int)mx1, gy + 4, 1, gh - 8, C_CYAN);
+        fb_rect(fb, (int)mx2, gy + 4, 1, gh - 8, C_AMBER);
+        /* Signal flow pills at bottom */
+        char s1[32], s2[32];
+        snprintf(s1, sizeof(s1), "F1 %s %dHZ", FILTER_SHORT[st->f1_type & 3], (int)st->f1_cut);
+        snprintf(s2, sizeof(s2), "F2 %s %dHZ", FILTER_SHORT[st->f2_type & 3], (int)st->f2_cut);
+        fb_text(fb, gx + 4, y0 + ph - 18, s1, C_CYAN, 1);
+        fb_text_right(fb, gx + gw - 4, y0 + ph - 18, s2, C_AMBER, 1);
+        float flow = fmodf(t * (1.2f + pk * 2.2f), 1.0f);
+        float fx_dot = x0 + 130.0f + flow * (pw - 260.0f);
+        fb_line(fb, x0 + 130.0f, y0 + ph - 14.0f, x0 + pw - 130.0f, y0 + ph - 14.0f, 1.2f, C_BORDER, 0.85f);
+        fb_glow(fb, fx_dot, y0 + ph - 14.0f, 6.0f, C_SKY, 0.7f);
+        fb_circle(fb, fx_dot, y0 + ph - 14.0f, 2.5f, C_WHITE, 1.0f);
+    } else if (sub == 1) {
+        /* 2/3 FILTER MOD: Bidirectional F1/F2 ENV bars + Keyfollow slope + Live Velocity meter */
+        fb_text(fb, x0 + 12, y0 + 7, "FILTER MOD  ENV / KF / VEL", C_AMBER, 1);
+        fb_text_right(fb, x0 + pw - 12, y0 + 7, ROUTE_SHORT[st->f_route % 3], C_CYAN, 1);
+        const char *ml[4] = { "FLT ENV", "F2 ENV", "KEYFOLLOW", "VEL SENS" };
         float mv[4] = {
             clamp01((st->f_env_amt + 100.0f) / 200.0f),
             clamp01((st->f2_env + 100.0f) / 200.0f),
@@ -1320,16 +1365,98 @@ static void draw_sel_panel(uint32_t *fb, const StarfishGfxState *st, int x0, int
         };
         float raw_v[4] = { st->f_env_amt, st->f2_env, st->f_keyfollow, st->vel_sens };
         uint32_t mc[4] = { C_CYAN, C_AMBER, C_GREEN, C_PINK };
+        int bw = pw - 210;
         for (int i = 0; i < 4; i++) {
-            int ry = y0 + 30 + i * 26;
-            fb_text(fb, x0 + 14, ry + 3, ml[i], C_SEC, 1);
-            int bx = x0 + 96, bw = pw - 166;
+            int ry = y0 + 28 + i * 27;
+            fb_text(fb, x0 + 12, ry + 3, ml[i], C_SEC, 1);
+            int bx = x0 + 82;
             fb_rrect(fb, bx, ry + 2, bw, 12, 3.0f, C_TRACK, 1.0f);
-            float live = clamp01(mv[i] + (i < 2 ? np * 0.14f : pk * 0.08f));
-            if ((int)(bw * live) > 2) fb_rrect(fb, bx, ry + 2, (int)(bw * live), 12, 3.0f, mc[i], 0.94f);
+            if (i < 2) {
+                int mid = bx + bw / 2;
+                fb_rect(fb, mid, ry, 1, 16, C_BORDER);
+                float bi = (mv[i] - 0.5f) * 2.0f + sinf(t * 2.6f + i) * np * 0.12f;
+                int x1 = mid, x2 = mid + (int)(bi * (bw * 0.48f));
+                if (x2 < x1) { int tmp = x1; x1 = x2; x2 = tmp; }
+                if (x2 - x1 > 1) fb_rrect(fb, x1, ry + 2, x2 - x1, 12, 2.5f, mc[i], 0.94f);
+            } else {
+                float live = clamp01(mv[i] + (i == 3 ? np * 0.18f : pk * 0.08f));
+                if ((int)(bw * live) > 2) fb_rrect(fb, bx, ry + 2, (int)(bw * live), 12, 3.0f, mc[i], 0.94f);
+            }
             char txt[16]; snprintf(txt, sizeof(txt), i < 2 ? "%+d%%" : "%d%%", (int)raw_v[i]);
-            fb_text_right(fb, x0 + pw - 14, ry + 3, txt, C_WHITE, 1);
+            fb_text_right(fb, bx + bw + 40, ry + 3, txt, C_WHITE, 1);
         }
+        /* Live Keyfollow Slope + Env Sweep card on right */
+        int rx = x0 + pw - 82, ry = y0 + 28, rw = 70, rh = ph - 40;
+        fb_rrect(fb, rx, ry, rw, rh, 4.0f, 0x050D1Bu, 1.0f);
+        fb_rrect_border(fb, rx, ry, rw, rh, 4.0f, 1.0f, C_GREEN, 0.7f);
+        fb_text_center(fb, rx + rw / 2, ry + 5, "KF SLOPE", C_GREEN, 1);
+        float kfn = clamp01(st->f_keyfollow / 100.0f);
+        float sy0 = ry + rh * 0.62f + kfn * 18.0f;
+        float sy1 = ry + rh * 0.62f - kfn * 24.0f;
+        fb_line(fb, rx + 8, sy0, rx + rw - 8, sy1, 2.2f, C_GREEN, 0.95f);
+        float dot_u = 0.5f + 0.42f * sinf(t * 1.9f);
+        float dot_x = rx + 8 + dot_u * (rw - 16);
+        float dot_y = sy0 + (sy1 - sy0) * dot_u;
+        fb_glow(fb, dot_x, dot_y, 7.0f + np * 6.0f, C_GREEN, 0.8f);
+        fb_circle(fb, dot_x, dot_y, 2.8f, C_WHITE, 1.0f);
+        char vt[16]; snprintf(vt, sizeof(vt), "VEL %d", (int)(st->vel_sens));
+        fb_text_center(fb, rx + rw / 2, ry + rh - 13, vt, C_PINK, 1);
+    } else {
+        /* 3/3 DRIFT & GLIDE (moved from LFO 5/5): Swarm drift orbs + Detune ring + Glide arc */
+        char hdr[72];
+        snprintf(hdr, sizeof(hdr), "DRIFT & GLIDE  SWM %d%%  DET %d  GLD %d", (int)(st->swarm + 0.5f), (int)(st->detune + 0.5f), (int)(st->glide + 0.5f));
+        fb_text(fb, x0 + 12, y0 + 7, hdr, C_CYAN, 1);
+        /* Left: Swarm multi-voice drift field */
+        int lx = x0 + 12, ly = y0 + 25, lw = (int)(pw * 0.54f), lh = ph - 36;
+        fb_rrect(fb, lx, ly, lw, lh, 4.0f, 0x040B16u, 1.0f);
+        fb_rrect_border(fb, lx, ly, lw, lh, 4.0f, 1.0f, 0x164E63u, 0.9f);
+        float fcx = lx + lw * 0.5f, fcy = ly + lh * 0.52f;
+        float sw_n = clamp01(st->swarm / 100.0f);
+        float det_n = clamp01(st->detune / 100.0f);
+        float spd = 0.55f + st->swarm_rate * 0.045f;
+        fb_ring(fb, fcx, fcy, 16.0f + det_n * 24.0f, 1.2f, C_CYAN, 0.45f);
+        fb_ring(fb, fcx, fcy, 10.0f + sw_n * 18.0f, 1.0f, C_SKY, 0.30f);
+        static const uint32_t ORB_C[5] = { C_CYAN, C_SKY, C_MINT, C_AMBER, C_WHITE };
+        for (int i = 0; i < 5; i++) {
+            float ang = t * spd * (0.7f + i * 0.23f) + i * 1.256f;
+            float rx_o = (8.0f + det_n * 38.0f + sw_n * 24.0f) * (0.55f + 0.45f * sinf(t * spd * 1.3f + i));
+            float ry_o = (6.0f + sw_n * 26.0f) * cosf(t * spd * 0.9f + i * 2.1f);
+            float ox = fcx + cosf(ang) * rx_o;
+            float oy = fcy + sinf(ang) * (ry_o + 12.0f);
+            fb_line(fb, fcx, fcy, ox, oy, 1.0f, ORB_C[i], 0.26f);
+            fb_glow(fb, ox, oy, 7.0f + np * 5.0f, ORB_C[i], 0.6f);
+            fb_circle(fb, ox, oy, 3.0f + (i == 0 ? 1.2f : 0.0f), ORB_C[i], 0.95f);
+        }
+        fb_text(fb, lx + 6, ly + 5, "SWARM DRIFT", C_SKY, 1);
+        /* Right: Live portamento glide curve */
+        int gx = lx + lw + 10, gw = pw - (gx - x0) - 12;
+        fb_rrect(fb, gx, ly, gw, lh, 4.0f, 0x050C18u, 1.0f);
+        fb_rrect_border(fb, gx, ly, gw, lh, 4.0f, 1.0f, 0x78350Fu, 0.9f);
+        fb_text(fb, gx + 8, ly + 5, "GLIDE CURVE", C_AMBER, 1);
+        float gn = clamp01(st->glide / 85.0f);
+        float hi_y = ly + 26.0f, lo_y = ly + lh - 14.0f;
+        float tau = 0.015f + gn * 0.42f;
+        float cur_y = lo_y, px = 0.0f, py = 0.0f;
+        int pts = 48;
+        for (int i = 0; i <= pts; i++) {
+            float nx = (float)i / (float)pts;
+            float ty = (nx < 0.22f || nx > 0.72f) ? lo_y : hi_y;
+            float alpha = 1.0f - expf(-(1.0f / (float)pts) / tau);
+            cur_y += (ty - cur_y) * alpha;
+            float xx = gx + 8 + nx * (gw - 16);
+            if (i > 0) fb_line(fb, px, py, xx, cur_y, 2.2f, C_AMBER, 0.96f);
+            px = xx; py = cur_y;
+        }
+        float gu = fmodf(t * (0.9f - gn * 0.48f), 1.0f);
+        float dot_y = lo_y;
+        for (int i = 0; i <= (int)(gu * pts); i++) {
+            float nx = (float)i / (float)pts;
+            float ty = (nx < 0.22f || nx > 0.72f) ? lo_y : hi_y;
+            dot_y += (ty - dot_y) * (1.0f - expf(-(1.0f / (float)pts) / tau));
+        }
+        float dgx = gx + 8 + gu * (gw - 16);
+        fb_glow(fb, dgx, dot_y, 8.0f, C_AMBER, 0.8f);
+        fb_circle(fb, dgx, dot_y, 3.0f, C_WHITE, 1.0f);
     }
 }
 
@@ -1395,157 +1522,79 @@ static float eval_lfo_wave(int sh, float cyc) {
 }
 
 static void draw_lfo_panel(uint32_t *fb, const StarfishGfxState *st, int x0, int y0, int pw, int ph) {
-    /* v9: 4 independent LFOs (sub 0..3) with 6 shapes & target readout + sub 4 SWARM & GLIDE */
+    /* v17: Unified 4-row LFO Assignment Matrix Table with live mini-waveforms per row */
+    static const char *const LFO_SH_NAMES[6] = { "SINE", "TRI ", "SAW ", "SQR ", "RMP ", "S&H " };
+    static const char *const LFO_TGT_SHORT[24] = {
+        "F1 CUT", "F2 CUT", "PITCH", "AMP", "PAN", "PW/WT", "DETUNE", "RESO",
+        "FX MIX", "DRIVE", "FM", "RING", "SUB", "NOISE", "SHIM", "SPREAD",
+        "OSCBAL", "OSC2", "F BAL", "F2 RES", "DLY TM", "GATE", "CHORUS", "WIDTH"
+    };
+    static const uint32_t LFO_COLS[4] = { C_GREEN, C_CYAN, C_SKY, C_ORANGE };
     float t = st->t;
-    int sub = st->sub_idx;
-    if (sub < 0) sub = 0;
-    if (sub > 4) sub = 4;
-    static const char *LFO_SH_NAMES[6] = { "SINE", "TRI", "SAW", "SQR", "RMP", "S&H" };
-    int is_swarm = (sub == 4);
-    int sh = 0;
-    float dp = st->lfo_depth, rt = st->lfo_rate;
-    uint32_t col = C_GREEN;
-    if (sub == 0) { sh = st->lfo_wave;  dp = st->lfo_depth;  rt = st->lfo_rate;  col = C_GREEN; }
-    else if (sub == 1) { sh = st->lfo2_wave; dp = st->lfo2_depth; rt = st->lfo2_rate; col = C_PURPLE; }
-    else if (sub == 2) { sh = st->lfo3_wave; dp = st->lfo3_depth; rt = st->lfo3_rate; col = C_SKY; }
-    else if (sub == 3) { sh = st->lfo4_wave; dp = st->lfo4_depth; rt = st->lfo4_rate; col = C_ORANGE; }
-    else { sh = 0; dp = st->swarm; rt = st->swarm_rate; col = C_CYAN; }
-    sh = sh % 6;
-    if (sh < 0) sh += 6;
+    int active_row = st->sub_idx & 3;
+    int shs[4] = { st->lfo_wave, st->lfo2_wave, st->lfo3_wave, st->lfo4_wave };
+    float rts[4] = { st->lfo_rate, st->lfo2_rate, st->lfo3_rate, st->lfo4_rate };
+    float dps[4] = { st->lfo_depth, st->lfo2_depth, st->lfo3_depth, st->lfo4_depth };
 
-    char hdr[72];
-    if (!is_swarm) {
-        const char *tgt = st->lfo_tgt_name[0] ? st->lfo_tgt_name : "FLT1 CUT";
-        snprintf(hdr, sizeof(hdr), "LFO %d  %s  %.1fHZ  %d%%  > %s", sub + 1, LFO_SH_NAMES[sh], rt, (int)(dp + 0.5f), tgt);
-    } else {
-        snprintf(hdr, sizeof(hdr), "SWARM %d%%  RATE %.1fHZ  GLIDE %d", (int)(st->swarm + 0.5f), st->swarm_rate * 0.05f, (int)(st->glide + 0.5f));
-    }
-    fb_text(fb, x0 + 8, y0 + 6, hdr, col, 1);
+    /* Table Header */
+    fb_text(fb, x0 + 12, y0 + 7, "LFO", C_SEC, 1);
+    fb_text(fb, x0 + 54, y0 + 7, "SHAPE", C_SEC, 1);
+    fb_text(fb, x0 + 114, y0 + 7, "DEST", C_SEC, 1);
+    fb_text(fb, x0 + 188, y0 + 7, "RATE", C_SEC, 1);
+    fb_text(fb, x0 + 252, y0 + 7, "DEPTH", C_SEC, 1);
+    fb_text(fb, x0 + 322, y0 + 7, "LIVE WAVE", C_SEC, 1);
+    fb_rect(fb, x0 + 8, y0 + 19, pw - 16, 1, C_BORDER);
 
-    int plot_w = is_swarm ? (int)(pw * 0.65f) : (int)(pw * 0.70f);
-    float mid_y = y0 + ph * 0.56f;
-    fb_rect(fb, x0 + 8, (int)mid_y, plot_w, 1, C_BORDER);
+    int row_h = (ph - 28) / 4;
+    for (int r = 0; r < 4; r++) {
+        int ry = y0 + 23 + r * row_h;
+        int is_act = (r == active_row);
+        uint32_t col = LFO_COLS[r];
+        int sh = ((shs[r] % 6) + 6) % 6;
+        int tid = ((st->lfo_tgt_all[r] % 24) + 24) % 24;
+        float rt = rts[r];
+        float dp = clamp01(dps[r] * 0.01f);
 
-    float amp = 44.0f * (0.20f + 0.80f * clamp01(dp * 0.01f));
-    float freq = is_swarm ? (1.0f + rt * 0.03f) : (1.0f + rt * 0.06f);
-    float phase_spd = is_swarm ? (0.45f + rt * 0.045f) : (0.5f + freq * 0.35f);
-    int voices = is_swarm ? 3 : 1;
-    int n = 120;
+        fb_rrect(fb, x0 + 8, ry, pw - 16, row_h - 4, 3.5f, is_act ? lerp_col(0x06101Eu, dim_c(col, 0.25f), 0.7f) : 0x050B15u, 1.0f);
+        fb_rrect_border(fb, x0 + 8, ry, pw - 16, row_h - 4, 3.5f, is_act ? 1.6f : 0.8f, is_act ? col : 0x162A42u, is_act ? 0.98f : 0.75f);
 
-    for (int vi = voices - 1; vi >= 0; vi--) {
-        uint32_t vc = (vi == 0) ? col : (vi == 1 ? C_SKY : C_AMBER);
+        int ty = ry + (row_h - 11) / 2;
+        char id_t[8], rt_t[16], dp_t[12];
+        snprintf(id_t, sizeof(id_t), "L%d", r + 1);
+        snprintf(rt_t, sizeof(rt_t), "%.1fHZ", rt);
+        snprintf(dp_t, sizeof(dp_t), "%d%%", (int)(dps[r] + 0.5f));
+
+        fb_rrect(fb, x0 + 12, ry + 4, 28, row_h - 12, 2.5f, is_act ? col : dim_c(col, 0.25f), 1.0f);
+        fb_text_center(fb, x0 + 26, ty, id_t, is_act ? 0x040812u : col, 1);
+        fb_text(fb, x0 + 54, ty, LFO_SH_NAMES[sh], is_act ? C_WHITE : C_SEC, 1);
+        fb_text(fb, x0 + 114, ty, LFO_TGT_SHORT[tid], is_act ? col : 0xCBD5E1u, 1);
+        fb_text(fb, x0 + 188, ty, rt_t, is_act ? C_WHITE : C_SEC, 1);
+        fb_text(fb, x0 + 252, ty, dp_t, dp > 0.01f ? C_WHITE : 0x475569u, 1);
+
+        /* Mini depth bar */
+        int bar_x = x0 + 286, bar_w = 28;
+        fb_rrect(fb, bar_x, ty + 2, bar_w, 5, 2.0f, C_TRACK, 1.0f);
+        if ((int)(bar_w * dp) > 1) fb_rrect(fb, bar_x, ty + 2, (int)(bar_w * dp), 5, 2.0f, col, 0.9f);
+
+        /* Live animated mini-waveform */
+        int wx = x0 + 322, ww = pw - (wx - x0) - 18;
+        float mid_y = ry + (row_h - 4) * 0.5f;
+        float amp = (row_h * 0.30f) * (0.20f + 0.80f * dp);
         float px = 0.0f, py = 0.0f;
-        float vfreq = freq * (1.0f + vi * 0.14f);
-        float vspd = phase_spd * (1.0f + vi * 0.22f);
-        float vamp = amp * (1.0f - vi * 0.18f);
-        for (int i = 0; i < n; i++) {
-            float nx = (float)i / (float)(n - 1);
-            float xx = x0 + 8 + nx * plot_w;
-            float wv = eval_lfo_wave(sh, nx * 2.0f * vfreq + t * vspd + vi * 0.31f);
-            float yy = mid_y - wv * vamp;
-            if (vi == 0 && (i % 2 == 0)) {
-                int y_top = (int)fminf(yy, mid_y), h_fill = (int)fabsf(yy - mid_y);
-                if (h_fill > 0) fb_rect_blend(fb, (int)xx, y_top, 2, h_fill, col, 0.18f);
-            }
-            if (i > 0) fb_line(fb, px, py, xx, yy, vi == 0 ? 2.4f : 1.4f, vc, vi == 0 ? 1.0f : 0.62f);
+        float freq = 1.6f + rt * 0.05f;
+        float spd = 0.35f + rt * 0.12f;
+        for (int i = 0; i <= 28; i++) {
+            float u = (float)i / 28.0f;
+            float xx = wx + u * ww;
+            float yy = mid_y - eval_lfo_wave(sh, u * freq + t * spd) * amp;
+            if (i > 0) fb_line(fb, px, py, xx, yy, is_act ? 1.8f : 1.2f, col, is_act ? 0.98f : (dp > 0.01f ? 0.72f : 0.30f));
             px = xx; py = yy;
         }
-    }
-    float u = fmodf(t * (0.28f + phase_spd * 0.15f), 1.0f);
-    float dx = x0 + 8 + plot_w * u;
-    float w_now = eval_lfo_wave(sh, u * 2.0f * freq + t * phase_spd);
-    float dy = mid_y - w_now * amp;
-    fb_glow(fb, dx, dy, 10.0f, col, 0.8f);
-    fb_circle(fb, dx, dy, 3.2f, C_WHITE, 1.0f);
-
-    if (!is_swarm) {
-        /* Dedicated live animated Destination mini-visualizer! */
-        int vx = x0 + plot_w + 18, vw = pw - (vx - x0) - 10;
-        int vy = y0 + 24, vh = ph - 34;
-        float vcx = vx + vw * 0.5f, vcy = vy + vh * 0.52f;
-        float mod_v = w_now * clamp01(dp * 0.01f);
-        int tgt_id = st->lfo_tgt_idx % 24;
-        if (tgt_id < 0) tgt_id += 24;
-        fb_rrect(fb, vx, vy, vw, vh, 4.0f, 0x050C18u, 1.0f);
-        fb_rrect_border(fb, vx, vy, vw, vh, 4.0f, 1.0f, dim_c(col, 0.7f), 1.0f);
-        fb_text_center(fb, (int)vcx, vy + 6, st->lfo_tgt_name[0] ? st->lfo_tgt_name : "DEST", col, 1);
-        if (tgt_id == 0 || tgt_id == 1 || tgt_id == 7 || tgt_id == 19) {
-            /* Filter cutoff / resonance sweep */
-            float fx = vcx + mod_v * (vw * 0.28f);
-            fb_line(fb, vx + 10, vcy + 20, fx - 6, vcy - 14 - fabsf(mod_v) * 8.0f, 2.0f, col, 1.0f);
-            fb_line(fb, fx - 6, vcy - 14 - fabsf(mod_v) * 8.0f, vx + vw - 10, vcy + 20, 2.0f, col, 1.0f);
-            fb_glow(fb, fx - 6, vcy - 14 - fabsf(mod_v) * 8.0f, 8.0f, col, 0.7f);
-        } else if (tgt_id == 2 || tgt_id == 6 || tgt_id == 17) {
-            /* Pitch / Detune / OSC2 wave wobble */
-            for (int k = 0; k < 24; k++) {
-                float kn = k / 23.0f;
-                float py0 = vcy + sinf(kn * 6.283f * (1.8f + mod_v * 0.9f)) * 18.0f;
-                float py1 = vcy + sinf(((k + 1) / 23.0f) * 6.283f * (1.8f + mod_v * 0.9f)) * 18.0f;
-                fb_line(fb, vx + 10 + kn * (vw - 20), py0, vx + 10 + ((k + 1) / 23.0f) * (vw - 20), py1, 2.0f, col, 1.0f);
-            }
-        } else if (tgt_id == 4 || tgt_id == 15 || tgt_id == 23) {
-            /* Pan / Spread / Width stereo orbit */
-            float ox = vcx + mod_v * (vw * 0.34f);
-            fb_line(fb, vx + 12, vcy, vx + vw - 12, vcy, 1.2f, C_BORDER, 1.0f);
-            fb_glow(fb, ox, vcy, 12.0f, col, 0.75f);
-            fb_circle(fb, ox, vcy, 5.0f, C_WHITE, 1.0f);
-            fb_text(fb, vx + 8, vcy + 14, "L", C_SEC, 1);
-            fb_text_right(fb, vx + vw - 8, vcy + 14, "R", C_SEC, 1);
-        } else if (tgt_id == 5) {
-            /* PW / WT morph bar */
-            float pw_x = 0.5f + mod_v * 0.38f;
-            int split = (int)((vx + 12) + pw_x * (vw - 24));
-            fb_line(fb, vx + 12, vcy + 16, vx + 12, vcy - 16, 2.0f, col, 1.0f);
-            fb_line(fb, vx + 12, vcy - 16, split, vcy - 16, 2.0f, col, 1.0f);
-            fb_line(fb, split, vcy - 16, split, vcy + 16, 2.0f, C_WHITE, 1.0f);
-            fb_line(fb, split, vcy + 16, vx + vw - 12, vcy + 16, 2.0f, col, 1.0f);
-        } else if (tgt_id == 3 || tgt_id == 12 || tgt_id == 13) {
-            /* Amp / Sub / Noise level meter */
-            float bh = (0.5f + mod_v * 0.48f) * (vh - 34);
-            fb_rrect(fb, (int)vcx - 14, (int)(vy + vh - 8 - bh), 28, (int)bh, 3.0f, col, 0.9f);
-        } else {
-            /* FX / Drive / Shimmer / Ring / FM pulsing rings */
-            float rr = 10.0f + (0.5f + mod_v * 0.5f) * 20.0f;
-            fb_glow(fb, vcx, vcy, rr + 8.0f, col, 0.5f);
-            fb_ring(fb, vcx, vcy, rr, 2.2f, col, 0.95f);
-            fb_ring(fb, vcx, vcy, rr * 0.55f, 1.5f, C_WHITE, 0.85f);
+        float du = fmodf(t * (0.3f + spd * 0.2f), 1.0f);
+        float dy = mid_y - eval_lfo_wave(sh, du * freq + t * spd) * amp;
+        if (is_act || dp > 0.05f) {
+            fb_circle(fb, wx + du * ww, dy, is_act ? 2.4f : 1.6f, C_WHITE, is_act ? 0.98f : 0.75f);
         }
-    }
-
-    if (is_swarm) {
-        /* Dedicated live GLIDE (portamento) lane: shows instant step vs smooth slew */
-        int gx0 = x0 + plot_w + 18;
-        int gw = pw - (gx0 - x0) - 10;
-        int gtop = y0 + 28, gbot = y0 + ph - 14;
-        float gn = clamp01(st->glide / 85.0f);
-        fb_rect(fb, gx0 - 6, y0 + 22, 1, ph - 30, C_BORDER);
-        fb_text(fb, gx0, y0 + 23, "GLIDE", C_AMBER, 1);
-
-        float hi_y = (float)(gtop + 20), lo_y = (float)(gbot - 8);
-        float target_y = lo_y, px = 0.0f, py = 0.0f;
-        float tau = 0.015f + gn * 0.42f;
-        float cur_y = lo_y;
-        int gn_pts = 48;
-        for (int i = 0; i <= gn_pts; i++) {
-            float nx = (float)i / (float)gn_pts;
-            target_y = (nx < 0.25f || nx > 0.72f) ? lo_y : hi_y;
-            float alpha = 1.0f - expf(-(1.0f / (float)gn_pts) / tau);
-            cur_y += (target_y - cur_y) * alpha;
-            float xx = gx0 + nx * gw;
-            if (i > 0) fb_line(fb, px, py, xx, cur_y, 2.2f, C_AMBER, 0.96f);
-            px = xx; py = cur_y;
-        }
-        float gu = fmodf(t * (0.95f - gn * 0.5f), 1.0f);
-        float cy_dot = lo_y;
-        for (int i = 0; i <= (int)(gu * gn_pts); i++) {
-            float nx = (float)i / (float)gn_pts;
-            float ty = (nx < 0.25f || nx > 0.72f) ? lo_y : hi_y;
-            float alpha = 1.0f - expf(-(1.0f / (float)gn_pts) / tau);
-            cy_dot += (ty - cy_dot) * alpha;
-        }
-        float dgx = gx0 + gu * gw;
-        fb_glow(fb, dgx, cy_dot, 9.0f, C_AMBER, 0.8f);
-        fb_circle(fb, dgx, cy_dot, 3.0f, C_WHITE, 1.0f);
     }
 }
 
@@ -2113,45 +2162,99 @@ static void draw_vu_meter(uint32_t *fb, int x, int y, int w, int h, float pl, fl
 }
 
 static void draw_home_mix(uint32_t *fb, const StarfishGfxState *st, int x0, int y0, int pw, int ph) {
-    /* Dedicated 4-track Mixer matching hardware GROUP A-D order: SYNTH, ARP, PROG, DRUMS */
+    /* v17: Vertical 4-track Mixer with FX Send % + sub-page for ARP/PROG Voices */
+    static const char *const ENG_SH[12] = {
+        "H-SAW", "SAW", "PWM", "TRI", "SYNC", "WTBL",
+        "FM2OP", "FOLD", "S-SQR", "FORM", "CHORD", "PLUCK"
+    };
+    if (st->mixer_sub == 1) {
+        fb_text(fb, x0 + 14, y0 + 8, "MIXER VOICES  (4D PUSH: LEVELS)", C_CYAN, 1);
+        fb_text_right(fb, x0 + pw - 14, y0 + 8, "SHARED 8-VOX + FX", C_SEC, 1);
+        const char *tn[3] = { "SYNTH (A)", "ARP (B)", "PROG (C)" };
+        uint32_t tc[3] = { C_CYAN, C_ORANGE, C_MINT };
+        int av = st->arp_voice, pv = st->prog_voice;
+        int cw = (pw - 36) / 3;
+        for (int i = 0; i < 3; i++) {
+            int cx = x0 + 10 + i * (cw + 8), cy = y0 + 26, ch = ph - 40;
+            fb_rrect(fb, cx, cy, cw, ch, 4.0f, 0x06101Eu, 1.0f);
+            fb_rrect_border(fb, cx, cy, cw, ch, 4.0f, 1.3f, tc[i], 0.88f);
+            fb_text_center(fb, cx + cw / 2, cy + 8, tn[i], tc[i], 1);
+            fb_rect(fb, cx + 10, cy + 21, cw - 20, 1, dim_c(tc[i], 0.45f));
+            const char *vn = (i == 0) ? (st->eng_name[0] ? st->eng_name : "SYNTH")
+                           : (i == 1 ? (av < 0 ? "SAME" : ENG_SH[av % 12])
+                                     : (pv < 0 ? "SAME" : ENG_SH[pv % 12]));
+            fb_text_center(fb, cx + cw / 2, cy + 30, vn, C_WHITE, 1);
+            char l1[24], l2[24], l3[24];
+            if (i == 0) {
+                snprintf(l1, sizeof(l1), "CUT %dHZ", (int)st->f1_cut);
+                snprintf(l2, sizeof(l2), "DEC %d%%", (int)st->dec);
+                snprintf(l3, sizeof(l3), "FX SND %d%%", (int)(st->synth_fx_send + 0.5f));
+            } else if (i == 1) {
+                snprintf(l1, sizeof(l1), "CUT %d%%", (int)(st->arp_cutoff + 0.5f));
+                snprintf(l2, sizeof(l2), "DEC %d%%", (int)(st->arp_decay + 0.5f));
+                snprintf(l3, sizeof(l3), "FX SND %d%%", (int)(st->arp_fx_send + 0.5f));
+            } else {
+                snprintf(l1, sizeof(l1), "CUT %d%%", (int)(st->prog_cutoff + 0.5f));
+                snprintf(l2, sizeof(l2), "DEC %d%%", (int)(st->prog_decay + 0.5f));
+                snprintf(l3, sizeof(l3), "FX SND %d%%", (int)(st->prog_fx_send + 0.5f));
+            }
+            fb_text_center(fb, cx + cw / 2, cy + 50, l1, C_SEC, 1);
+            fb_text_center(fb, cx + cw / 2, cy + 66, l2, C_SEC, 1);
+            fb_rrect(fb, cx + 14, cy + 84, cw - 28, 16, 3.0f, dim_c(tc[i], 0.25f), 1.0f);
+            fb_text_center(fb, cx + cw / 2, cy + 88, l3, C_WHITE, 1);
+        }
+        return;
+    }
+
+    /* Normal vertical 4-track Mixer */
     const char *lbls[4] = { "SYNTH", "ARP", "PROG", "DRUMS" };
     const char *grps[4] = { "A", "B", "C", "D" };
     float vals[4] = { st->synth_lvl, st->arp_lvl, st->prog_lvl, st->drum_lvl };
-    uint32_t cols[4] = { C_CYAN, C_ORANGE, C_PURPLE, C_GREEN };
-    float pk = clamp01(st->peak);
-    float np = clamp01(st->note_pulse);
-    float dp = clamp01(st->drum_pulse);
-    float react[4] = { np * 0.08f, np * 0.07f, pk * 0.06f, dp * 0.10f };
+    float snds[4] = { st->synth_fx_send, st->arp_fx_send, st->prog_fx_send, -1.0f };
+    uint32_t cols[4] = { C_CYAN, C_ORANGE, C_MINT, C_GREEN };
+    float pk = clamp01(st->peak), np = clamp01(st->note_pulse), dp = clamp01(st->drum_pulse);
+    float react[4] = { np * 0.14f, np * 0.12f, pk * 0.10f, dp * 0.18f };
 
-    fb_text(fb, x0 + 14, y0 + 9, "4-TRACK MIXER  (K5-8: DUCK)", C_CYAN, 1);
-    draw_vu_meter(fb, x0 + pw - 146, y0 + 8, 92, 10, st->peak_l, st->peak_r, st->lim_gr);
-    fb_text_right(fb, x0 + pw - 14, y0 + 9, st->playing ? "PLAY" : "IDLE", st->playing ? C_GREEN : C_SEC, 1);
+    fb_text(fb, x0 + 12, y0 + 7, "MIXER  4D:VOX  K5-7:SND K8:DUCK", C_CYAN, 1);
+    draw_vu_meter(fb, x0 + pw - 146, y0 + 7, 92, 10, st->peak_l, st->peak_r, st->lim_gr);
+    fb_text_right(fb, x0 + pw - 12, y0 + 7, st->playing ? "PLAY" : "IDLE", st->playing ? C_GREEN : C_SEC, 1);
 
-    int row_h = (ph - 38) / 4;
-    int bx = x0 + 98;
-    int bw = pw - 156;
+    int bar_top = y0 + 25;
+    int bar_h = ph - 62;
+    int col_w = (pw - 86) / 4;
     for (int i = 0; i < 4; i++) {
-        int ry = y0 + 30 + i * row_h;
-        int by = ry + (row_h - 14) / 2;
+        int cx = x0 + 36 + i * col_w + col_w / 2;
         int muted = (st->mute_mask & (1 << i)) != 0;
         float lvl = clamp01(vals[i] / 100.0f);
-        float live = muted ? 0.0f : clamp01(lvl * (0.94f + react[i]));
-        fb_rrect(fb, x0 + 12, by, 18, 14, 3.0f, muted ? 0x7F1D1Du : dim_c(cols[i], 0.35f), 1.0f);
-        fb_rrect_border(fb, x0 + 12, by, 18, 14, 3.0f, 1.0f, muted ? 0xEF4444u : cols[i], 0.95f);
-        fb_text_center(fb, x0 + 21, by + 3, grps[i], muted ? 0xFCA5A5u : C_WHITE, 1);
-        fb_text(fb, x0 + 36, by + 3, lbls[i], muted ? C_SEC : C_WHITE, 1);
-        fb_rrect(fb, bx, by, bw, 14, 3.0f, C_TRACK, 1.0f);
-        int fw = (int)(live * bw);
-        if (fw > 2) {
-            fb_rrect(fb, bx + 1, by + 1, fw - 2, 12, 2.5f, cols[i], 0.85f);
+        float live = muted ? 0.0f : clamp01(lvl * (0.90f + react[i]));
+        uint32_t bc = muted ? 0xEF4444u : cols[i];
+
+        /* Vertical track slot */
+        int bw = 28;
+        int bx = cx - bw / 2;
+        fb_rrect(fb, bx, bar_top, bw, bar_h, 4.0f, muted ? 0x2A0A0Au : C_TRACK, 1.0f);
+        fb_rrect_border(fb, bx, bar_top, bw, bar_h, 4.0f, 1.0f, muted ? 0xEF4444u : dim_c(cols[i], 0.55f), 0.9f);
+        int fh = (int)(live * (bar_h - 4));
+        if (fh > 2) {
+            fb_rrect(fb, bx + 2, bar_top + bar_h - 2 - fh, bw - 4, fh, 3.0f, bc, muted ? 0.45f : 0.92f);
         }
-        int cap_x = bx + (int)(lvl * (bw - 3));
-        fb_rect(fb, cap_x, by + 1, 2, 12, muted ? 0x64748Bu : C_WHITE);
-        char pct[16];
-        if (muted) snprintf(pct, sizeof(pct), "MUTE");
-        else snprintf(pct, sizeof(pct), "%d%%", (int)(vals[i] + 0.5f));
-        fb_text_right(fb, x0 + pw - 14, by + 3, pct, muted ? 0xF87171u : C_WHITE, 1);
+        /* White fader cap line showing exact knob level */
+        int cap_y = bar_top + 2 + (int)((1.0f - lvl) * (bar_h - 6));
+        fb_rect(fb, bx - 2, cap_y, bw + 4, 2, muted ? 0x991B1Bu : C_WHITE);
+
+        /* Label, level/mute & FX Send % badge underneath */
+        char lt[16], stxt[16];
+        snprintf(lt, sizeof(lt), "%s:%s", grps[i], lbls[i]);
+        fb_text_center(fb, cx, bar_top + bar_h + 4, lt, muted ? 0xF87171u : C_WHITE, 1);
+        if (muted) snprintf(stxt, sizeof(stxt), "MUTE");
+        else if (snds[i] >= 0.0f) snprintf(stxt, sizeof(stxt), "%d%% S%d", (int)(vals[i] + 0.5f), (int)(snds[i] + 0.5f));
+        else snprintf(stxt, sizeof(stxt), "%d%% DRY", (int)(vals[i] + 0.5f));
+        fb_text_center(fb, cx, bar_top + bar_h + 17, stxt, muted ? 0xEF4444u : cols[i], 1);
     }
+    /* Crisp left dB scale ticks */
+    fb_text(fb, x0 + 10, bar_top, " 0", C_SEC, 1);
+    fb_text(fb, x0 + 10, bar_top + bar_h / 2 - 3, "-6", C_SEC, 1);
+    fb_text(fb, x0 + 6, bar_top + bar_h - 8, "-INF", 0x475569u, 1);
 }
 
 static void draw_rec_panel(uint32_t *fb, const StarfishGfxState *st, int x0, int y0, int pw, int ph) {
@@ -2298,10 +2401,10 @@ static void draw_save_panel(uint32_t *fb, const StarfishGfxState *st, int x0, in
     float t = st->t;
     int slot = ((st->save_slot % 128) + 128) % 128;
     int used = st->bank_x_used[slot];
-    char hdr[56];
-    snprintf(hdr, sizeof(hdr), "SAVE TO BANK X%03d  %s", slot, used ? "[OVERWRITES]" : "[EMPTY]");
+    char hdr[64];
+    snprintf(hdr, sizeof(hdr), "%sBANK X%03d  %s", st->save_bank_x_only ? "SAVE " : "SAVE TO ", slot, used ? "[OVERWRITES]" : "[EMPTY]");
     fb_text(fb, x0 + 12, y0 + 8, hdr, used ? C_AMBER : C_GREEN, 1);
-    fb_text_right(fb, x0 + pw - 12, y0 + 8, "PRESS SAVE / PUSH", C_SEC, 1);
+    fb_text_right(fb, x0 + pw - 12, y0 + 8, st->save_bank_x_only ? "BANK X ONLY | PUSH: SAVE" : "PRESS SAVE / PUSH", C_SEC, 1);
 
     /* Compact 16x8 = 128-slot Bank X overview matrix */
     int cols = 16, rows = 8;
@@ -2398,163 +2501,278 @@ static void draw_lock_panel(uint32_t *fb, const StarfishGfxState *st, int x0, in
     fb_text_center(fb, x0 + pw / 2, y0 + ph - 12, ftr, mcol, 1);
 }
 
-/* ==================== MODERN 8-VOICE DRUM RESONANCE VISUALIZER (SEQ) ==================== */
+/* ==================== ANIMATED NON-PURPLE YANTRA DRUM VISUALIZER (SEQ) ==================== */
 
 static void draw_starfish_band(uint32_t *fb, const StarfishGfxState *st, int x0, int y0, int pw, int ph) {
     static const char *const DN[8] = { "BD", "SD", "CH", "OH", "LT", "HT", "CP", "RS" };
+    /* 5 curated NON-PURPLE rotating palettes (cyan/ice, amber/gold, emerald/mint, coral/sunset, ocean/sky) */
+    static const uint32_t Y_BG[5]  = { 0x020A12u, 0x0C0702u, 0x020B07u, 0x0D0404u, 0x020810u };
+    static const uint32_t Y_C1[5]  = { 0x22D3EEu, 0xFBBF24u, 0x34D399u, 0xFB7185u, 0x38BDF8u };
+    static const uint32_t Y_C2[5]  = { 0x67E8F9u, 0xF97316u, 0x2DD4BFu, 0xFDBA74u, 0x0EA5E9u };
+    static const uint32_t Y_C3[5]  = { 0xE0F2FEu, 0xFEF08Au, 0xA7F3D0u, 0xFECDD3u, 0x7DD3FCu };
+
     float t = st->t;
     float d[8];
     float total_e = 0.0f;
-    for (int v = 0; v < 8; v++) {
-        d[v] = clamp01(st->drum_hits[v]);
-        total_e += d[v];
-    }
-    float avg_e = clamp01(total_e * 0.28f);
-    float kick_e = d[0];
-    float snare_e = d[1];
-    float hat_e = clamp01(d[2] * 0.65f + d[3] * 0.9f);
-    float clap_e = d[6];
+    for (int v = 0; v < 8; v++) { d[v] = clamp01(st->drum_hits[v]); total_e += d[v]; }
+    float avg_e = clamp01(total_e * 0.25f);
+    float kick_e = d[0], snare_e = d[1], hat_e = clamp01(d[2] * 0.65f + d[3] * 0.9f), clap_e = d[6];
     int sv = st->sel_drum & 7;
 
-    int stage_h = ph - 24;
+    /* Smooth rotating non-purple palette blend */
+    float p_pos = fmodf(t * 0.055f + (float)st->vis_hue / 72.0f, 5.0f);
+    int pi0 = ((int)p_pos) % 5, pi1 = (pi0 + 1) % 5;
+    float pf = p_pos - floorf(p_pos);
+    uint32_t bg_tint = lerp_col(Y_BG[pi0], Y_BG[pi1], pf);
+    uint32_t col1 = lerp_col(Y_C1[pi0], Y_C1[pi1], pf);
+    uint32_t col2 = lerp_col(Y_C2[pi0], Y_C2[pi1], pf);
+    uint32_t col3 = lerp_col(Y_C3[pi0], Y_C3[pi1], pf);
+
+    int stage_h = ph - 22;
     float cx = x0 + pw * 0.5f;
-    float cy = y0 + stage_h * 0.54f;
+    float cy = y0 + stage_h * 0.52f;
+    float outer_r = (float)stage_h * 0.47f;
 
-    /* Sleek deep studio chamber backdrop */
-    fb_vgrad(fb, x0 + 2, y0 + 2, pw - 4, ph - 4, 0x030712u, 0x071326u);
+    /* Deep tinted stage background */
+    fb_vgrad(fb, x0 + 2, y0 + 2, pw - 4, ph - 4, 0x010307u, bg_tint);
 
-    /* Subtle architectural grid lines */
-    for (int gx = 36; gx < pw - 16; gx += 40) {
-        fb_rect(fb, x0 + gx, y0 + 4, 1, stage_h - 6, 0x0B1A30u);
-    }
-    for (int gy = 20; gy < stage_h; gy += 22) {
-        fb_rect(fb, x0 + 4, y0 + gy, pw - 8, 1, 0x0B1A30u);
-    }
-
-    /* Ambient energy glow behind the central acoustic core */
-    if (avg_e > 0.04f) {
-        fb_glow(fb, cx, cy, 44.0f + kick_e * 30.0f + avg_e * 20.0f, lerp_col(0x06B6D4u, DRUM_COLS[sv], 0.45f), 0.18f + avg_e * 0.30f);
-    }
-    fb_glow(fb, cx, cy, 34.0f + kick_e * 18.0f, 0x0EA5E9u, 0.16f + kick_e * 0.34f);
-
-    /* Horizon harmonic phase wave spanning full stage width */
-    float prev_wx = (float)(x0 + 8);
-    float prev_wy = cy;
-    int wave_segs = 56;
-    for (int i = 1; i <= wave_segs; i++) {
-        float u = (float)i / (float)wave_segs;
-        float wx = x0 + 8.0f + u * (pw - 16.0f);
-        float env = sinf(u * (float)M_PI);
-        float amp = (2.0f + kick_e * 12.0f) * sinf(u * 6.28f * 1.5f + t * 5.0f)
-                  + (snare_e * 7.5f + clap_e * 5.0f) * sinf(u * 6.28f * 4.5f - t * 11.0f)
-                  + hat_e * 4.5f * sinf(u * 6.28f * 11.0f + t * 19.0f);
-        float wy = cy + amp * env;
-        fb_line(fb, prev_wx, prev_wy, wx, wy, 1.3f, lerp_col(0x1E3A5Fu, 0x38BDF8u, clamp01(avg_e + 0.2f)), 0.38f + avg_e * 0.45f);
-        prev_wx = wx;
-        prev_wy = wy;
+    /* Subtle starfield dust */
+    for (int i = 0; i < 24; i++) {
+        float h1 = sinf((float)i * 12.9898f) * 43758.5453f;
+        float h2 = sinf((float)i * 78.233f) * 19283.123f;
+        float sx = x0 + 12.0f + (h1 - floorf(h1)) * (pw - 24.0f);
+        float sy = y0 + 6.0f + (h2 - floorf(h2)) * (stage_h - 12.0f);
+        float tw = 0.25f + 0.55f * (0.5f + 0.5f * sinf(t * (1.8f + (i & 3) * 0.7f) + i));
+        fb_circle(fb, sx, sy, 1.0f + (i % 3 == 0 ? 0.6f : 0.0f), (i & 1) ? col3 : col1, tw * (0.5f + avg_e * 0.5f));
     }
 
-    /* Concentric radar / shockwave rings reacting to kick, snare, clap & open hat */
-    float base_r = 22.0f + kick_e * 7.0f;
-    fb_ring(fb, cx, cy, base_r, 1.0f, 0x1E3A5Fu, 0.65f);
-    fb_ring(fb, cx, cy, 42.0f + snare_e * 5.0f, 1.0f, 0x172E4Cu, 0.62f);
-    fb_ring(fb, cx, cy, 60.0f + avg_e * 4.0f, 0.9f, 0x132640u, 0.50f);
-    if (kick_e > 0.08f) fb_ring(fb, cx, cy, 20.0f + (1.0f - kick_e) * 44.0f, 1.9f, DRUM_COLS[0], kick_e * 0.85f);
-    if (snare_e > 0.10f) fb_ring(fb, cx, cy, 18.0f + (1.0f - snare_e) * 38.0f, 1.5f, DRUM_COLS[1], snare_e * 0.80f);
-    if (clap_e > 0.10f) fb_ring(fb, cx, cy, 16.0f + (1.0f - clap_e) * 34.0f, 1.3f, DRUM_COLS[6], clap_e * 0.78f);
-    if (d[3] > 0.10f) fb_ring(fb, cx, cy, 24.0f + (1.0f - d[3]) * 42.0f, 1.2f, DRUM_COLS[3], d[3] * 0.72f);
-
-    /* Symmetrical left/right mirrored FFT-style drum voice resonance columns */
-    static const int ORDER_L[4] = { 0, 4, 5, 1 }; /* BD, LT, HT, SD */
-    static const int ORDER_R[4] = { 6, 7, 2, 3 }; /* CP, RS, CH, OH */
-    float max_bar_h = (float)(stage_h * 0.35f);
+    /* Corner concentric outer satellite rings reacting to drum pairs */
+    float sat_e[4] = { kick_e, snare_e, hat_e, clamp01(clap_e + d[4] * 0.5f + d[5] * 0.5f + d[7] * 0.6f) };
+    float sat_x[4] = { x0 + 28.0f, x0 + pw - 28.0f, x0 + 36.0f, x0 + pw - 36.0f };
+    float sat_y[4] = { y0 + 36.0f, y0 + 36.0f, y0 + stage_h - 16.0f, y0 + stage_h - 16.0f };
+    float sat_r[4] = { 14.0f, 13.0f, 12.0f, 14.0f };
     for (int i = 0; i < 4; i++) {
-        int vl = ORDER_L[i];
-        int vr = ORDER_R[i];
-        float lv_l = d[vl];
-        float lv_r = d[vr];
-        float idle_l = st->playing ? (0.06f + 0.03f * sinf(t * 4.2f + i)) : 0.04f;
-        float idle_r = st->playing ? (0.06f + 0.03f * sinf(t * 4.2f + i + 1.5f)) : 0.04f;
-        float hl = (idle_l + lv_l * 0.94f) * max_bar_h;
-        float hr = (idle_r + lv_r * 0.94f) * max_bar_h;
-
-        int lx = x0 + 28 + i * 28;
-        int rx = x0 + pw - 42 - (3 - i) * 28;
-        uint32_t cl = DRUM_COLS[vl];
-        uint32_t cr = DRUM_COLS[vr];
-
-        /* Track spine */
-        fb_rrect(fb, lx, (int)(cy - max_bar_h), 12, (int)(max_bar_h * 2.0f), 2.5f, 0x0A1628u, 0.9f);
-        fb_rrect(fb, rx, (int)(cy - max_bar_h), 12, (int)(max_bar_h * 2.0f), 2.5f, 0x0A1628u, 0.9f);
-
-        /* Mirrored luminous bars */
-        if (lv_l > 0.14f) fb_glow(fb, lx + 6.0f, cy, 14.0f + lv_l * 10.0f, cl, lv_l * 0.34f);
-        fb_rrect(fb, lx, (int)(cy - hl), 12, (int)(hl * 2.0f), 2.5f, lerp_col(dim_c(cl, 0.42f), cl, clamp01(lv_l + 0.18f)), 0.96f);
-        fb_rect(fb, lx + 1, (int)(cy - hl), 10, 2, lerp_col(cl, C_WHITE, 0.65f));
-        fb_rect(fb, lx + 1, (int)(cy + hl - 2.0f), 10, 2, lerp_col(cl, C_WHITE, 0.65f));
-        if (vl == sv) fb_rrect_border(fb, lx - 1, (int)(cy - max_bar_h - 1.0f), 14, (int)(max_bar_h * 2.0f + 2.0f), 3.0f, 1.1f, C_WHITE, 0.72f);
-
-        if (lv_r > 0.14f) fb_glow(fb, rx + 6.0f, cy, 14.0f + lv_r * 10.0f, cr, lv_r * 0.34f);
-        fb_rrect(fb, rx, (int)(cy - hr), 12, (int)(hr * 2.0f), 2.5f, lerp_col(dim_c(cr, 0.42f), cr, clamp01(lv_r + 0.18f)), 0.96f);
-        fb_rect(fb, rx + 1, (int)(cy - hr), 10, 2, lerp_col(cr, C_WHITE, 0.65f));
-        fb_rect(fb, rx + 1, (int)(cy + hr - 2.0f), 10, 2, lerp_col(cr, C_WHITE, 0.65f));
-        if (vr == sv) fb_rrect_border(fb, rx - 1, (int)(cy - max_bar_h - 1.0f), 14, (int)(max_bar_h * 2.0f + 2.0f), 3.0f, 1.1f, C_WHITE, 0.72f);
+        float sr = sat_r[i] + sat_e[i] * 5.0f;
+        uint32_t sc = (i & 1) ? col2 : col1;
+        fb_circle(fb, sat_x[i], sat_y[i], sr, 0x02060Bu, 0.90f);
+        fb_ring(fb, sat_x[i], sat_y[i], sr, 1.2f, sc, 0.45f + sat_e[i] * 0.50f);
+        fb_ring(fb, sat_x[i], sat_y[i], sr * 0.66f, 1.0f, col3, 0.30f + sat_e[i] * 0.55f);
+        fb_circle(fb, sat_x[i], sat_y[i], 3.2f + sat_e[i] * 3.8f, lerp_col(sc, C_WHITE, sat_e[i] * 0.7f), 0.75f + sat_e[i] * 0.25f);
     }
 
-    /* 8-Voice Harmonic Mandala polygon + radiating voice spokes */
-    float rot = st->playing ? t * 0.24f : t * 0.08f;
-    float nx[8], ny[8];
-    for (int v = 0; v < 8; v++) {
-        float ang = rot - (float)M_PI * 0.5f + v * ((float)M_PI * 0.25f);
-        float rad = 24.0f + d[v] * 26.0f + (st->playing ? 1.5f * sinf(t * 5.0f + v) : 0.0f);
-        nx[v] = cx + cosf(ang) * rad;
-        ny[v] = cy + sinf(ang) * rad;
+    /* Deep Obsidian Yantra circular stage */
+    fb_glow(fb, cx, cy, outer_r + 14.0f + kick_e * 12.0f, col1, 0.14f + avg_e * 0.24f);
+    fb_circle(fb, cx, cy, outer_r, 0x020408u, 0.96f);
+    fb_ring(fb, cx, cy, outer_r, 1.5f + kick_e * 0.8f, lerp_col(col1, col3, kick_e * 0.5f), 0.65f + avg_e * 0.35f);
+
+    /* Thin rotating corner polygon + glowing vertices inside obsidian circle */
+    float p_rot = t * (st->playing ? 0.18f : 0.05f);
+    float vx[4], vy[4];
+    float pr = outer_r * (0.76f + kick_e * 0.08f);
+    for (int k = 0; k < 4; k++) {
+        float ang = p_rot + k * 1.5708f + 0.7854f;
+        vx[k] = cx + cosf(ang) * pr;
+        vy[k] = cy + sinf(ang) * pr;
     }
-    /* Translucent polygonal resonance web */
-    for (int v = 0; v < 8; v++) {
-        int nxt = (v + 1) & 7;
-        uint32_t vc = DRUM_COLS[v];
-        float seg_e = clamp01((d[v] + d[nxt]) * 0.65f);
-        fb_tri(fb, cx, cy, nx[v], ny[v], nx[nxt], ny[nxt], vc, 0.08f + seg_e * 0.24f);
-    }
-    /* Outer mandala rim + spokes + precision voice nodes */
-    for (int v = 0; v < 8; v++) {
-        int nxt = (v + 1) & 7;
-        uint32_t vc = DRUM_COLS[v];
-        float lv = d[v];
-        fb_line(fb, nx[v], ny[v], nx[nxt], ny[nxt], 1.2f + lv * 1.1f, lerp_col(vc, C_WHITE, lv * 0.55f), 0.55f + lv * 0.45f);
-        fb_line(fb, cx, cy, nx[v], ny[v], 1.0f + lv * 1.8f, vc, 0.42f + lv * 0.55f);
-        if (lv > 0.14f) fb_glow(fb, nx[v], ny[v], 9.0f + lv * 8.0f, vc, lv * 0.50f);
-        float nr = 3.0f + lv * 3.0f;
-        fb_circle(fb, nx[v], ny[v], nr, lerp_col(vc, C_WHITE, lv * 0.6f), 0.98f);
-        if (v == sv) fb_ring(fb, nx[v], ny[v], nr + 2.6f, 1.1f, C_WHITE, 0.92f);
+    for (int k = 0; k < 4; k++) {
+        int nk = (k + 1) & 3;
+        fb_line(fb, vx[k], vy[k], vx[nk], vy[nk], 0.9f, col2, 0.28f + avg_e * 0.45f);
+        fb_glow(fb, vx[k], vy[k], 6.0f + sat_e[k] * 8.0f, col3, 0.45f + sat_e[k] * 0.5f);
+        fb_circle(fb, vx[k], vy[k], 2.2f + sat_e[k] * 1.8f, C_WHITE, 0.90f);
     }
 
-    /* Central acoustic pulse core */
-    float core_r = 6.5f + kick_e * 5.0f + avg_e * 2.5f;
-    fb_circle(fb, cx, cy, core_r + 2.5f, 0x06101Eu, 0.92f);
-    fb_ring(fb, cx, cy, core_r + 2.2f, 1.4f, lerp_col(0x38BDF8u, DRUM_COLS[sv], 0.45f), 0.95f);
-    fb_circle(fb, cx, cy, core_r * 0.65f, lerp_col(0x38BDF8u, C_WHITE, clamp01(kick_e + avg_e * 0.5f)), 0.98f);
+    /* Layered glowing polar star-waves with 5 fading echo trails (the signature Yantra look!) */
+    int pts = 72;
+    int petals = 8;
+    for (int layer = 4; layer >= 0; layer--) {
+        float lf = (float)layer / 4.0f;
+        float alpha = (layer == 0) ? 0.96f : (0.14f + (1.0f - lf) * 0.26f);
+        float lw = (layer == 0) ? 1.9f : 1.0f;
+        uint32_t lc = (layer == 0) ? col3 : lerp_col(col1, col2, lf);
+        float l_rot = t * (st->playing ? 0.34f : 0.10f) - (float)layer * 0.11f;
+        float base_rr = outer_r * (0.40f + kick_e * 0.10f - lf * 0.03f);
+        float p_amp = outer_r * (0.19f + avg_e * 0.20f + snare_e * 0.08f) * (1.0f - lf * 0.10f);
+        float px0 = 0.0f, py0 = 0.0f, fx0 = 0.0f, fy0 = 0.0f;
+        for (int i = 0; i <= pts; i++) {
+            float u = (float)i / (float)pts;
+            float ang = u * 6.283185f;
+            int di = ((int)(u * 8.0f)) & 7;
+            float mod = d[di] * 0.24f * outer_r;
+            float star = sinf(ang * (float)petals + l_rot * 2.2f) * 0.72f
+                       + cosf(ang * 4.0f - l_rot * 1.5f) * (0.28f + hat_e * 0.22f);
+            float rr = base_rr + star * p_amp + mod * (0.45f + 0.55f * sinf(ang * 8.0f));
+            float px = cx + cosf(ang + l_rot * 0.3f) * rr;
+            float py = cy + sinf(ang + l_rot * 0.3f) * rr;
+            if (i == 0) { fx0 = px; fy0 = py; }
+            else fb_line(fb, px0, py0, px, py, lw, lc, alpha);
+            px0 = px; py0 = py;
+        }
+        fb_line(fb, px0, py0, fx0, fy0, lw, lc, alpha);
+    }
 
-    /* Subtle top-right hold-rec hint */
-    fb_text_right(fb, x0 + pw - 10, y0 + 8, "HOLD REC: CLR ALL", 0x94A3B8u, 1);
+    /* Subtle Yantra label + top-right hold-rec hint with clear breathing room */
+    fb_text_center(fb, (int)cx, y0 + 18, "Y A N T R A", col3, 1);
+    fb_text_right(fb, x0 + pw - 8, y0 + 6, "HOLD REC: CLR ALL", 0x94A3B8u, 1);
 
     /* Clean modern bottom drum activity meter strip (BD..RS) */
     for (int v = 0; v < 8; v++) {
         float lv = d[v];
         int dx = x0 + 24 + v * 54;
-        int my_bar = y0 + ph - 19;
+        int my_bar = y0 + ph - 18;
         uint32_t vc = DRUM_COLS[v];
         int is_sel = (v == sv);
         fb_rrect(fb, dx, my_bar, 44, 13, 2.5f, lerp_col(0x091322u, dim_c(vc, 0.72f), lv), 1.0f);
-        /* Crisp 2px bottom LED bar so exact peak level reads cleanly without splitting text */
         int fw = (int)(40.0f * clamp01(lv));
-        if (fw > 1) {
-            fb_rect(fb, dx + 2, my_bar + 10, fw, 2, lerp_col(vc, C_WHITE, lv * 0.45f));
-        }
+        if (fw > 1) fb_rect(fb, dx + 2, my_bar + 10, fw, 2, lerp_col(vc, C_WHITE, lv * 0.45f));
         fb_rrect_border(fb, dx, my_bar, 44, 13, 2.5f, is_sel ? 1.6f : 0.9f, is_sel ? C_WHITE : dim_c(vc, 0.62f), 0.95f);
         fb_text_center(fb, dx + 22, my_bar + 2, DN[v], lv > 0.72f ? 0x040812u : C_WHITE, 1);
     }
+}
+
+/* ==================== v17 KEYBOARD / CHORD PIANO VISUALISER ==================== */
+
+static void draw_piano_ribbon(uint32_t *fb, const StarfishGfxState *st, int x0, int y0, int pw, int ph) {
+    int is_chord = st->chord_mode && !st->kb_mode;
+    uint32_t ac = is_chord ? C_AMBER : C_CYAN;
+    const char *title = is_chord ? "CHORD PLAY" : "KEYBOARD PLAY";
+    fb_text(fb, x0 + 12, y0 + 8, title, ac, 1);
+    if (is_chord && st->chord_last_name[0]) {
+        fb_text_center(fb, x0 + pw / 2, y0 + 8, st->chord_last_name, C_WHITE, 1);
+    } else if (!is_chord) {
+        char oc[24]; snprintf(oc, sizeof(oc), "%d ACTIVE", st->active_note_count);
+        fb_text_center(fb, x0 + pw / 2, y0 + 8, oc, C_WHITE, 1);
+    }
+    fb_text_right(fb, x0 + pw - 12, y0 + 8, is_chord ? "K5-8: CHORD" : "OCT: LEFT/RIGHT", C_SEC, 1);
+
+    /* 2-octave piano ribbon covering C3..B4 (24 semitones; active MIDI wrapped mod 24) */
+    uint32_t held_mask = 0u;
+    int cnt = st->active_note_count;
+    if (cnt > 16) cnt = 16;
+    for (int i = 0; i < cnt; i++) {
+        int m = ((int)st->active_notes[i]) % 24;
+        if (m < 0) m += 24;
+        held_mask |= (1u << m);
+    }
+    static const int W_SEMI[14] = { 0,2,4,5,7,9,11, 12,14,16,17,19,21,23 };
+    static const int B_SEMI[10] = { 1,3,6,8,10, 13,15,18,20,22 };
+    static const int B_POS[10]  = { 0,1,3,4,5,  7,8,10,11,12 };
+    int kx = x0 + 14, ky = y0 + 26, kw = pw - 28, kh = ph - 48;
+    int ww = kw / 14;
+    for (int i = 0; i < 14; i++) {
+        int on = (held_mask & (1u << W_SEMI[i])) != 0;
+        int sx = kx + i * ww;
+        fb_rrect(fb, sx + 1, ky, ww - 2, kh, 3.0f, on ? ac : 0xDCE6F2u, 1.0f);
+        if (on) fb_glow(fb, sx + ww * 0.5f, ky + kh * 0.65f, 16.0f, ac, 0.45f);
+        fb_rrect_border(fb, sx + 1, ky, ww - 2, kh, 3.0f, 1.0f, on ? C_WHITE : 0x64748Bu, 0.85f);
+    }
+    int bw = (int)(ww * 0.62f), bh = (int)(kh * 0.58f);
+    for (int i = 0; i < 10; i++) {
+        int on = (held_mask & (1u << B_SEMI[i])) != 0;
+        int sx = kx + (B_POS[i] + 1) * ww - bw / 2;
+        fb_rrect(fb, sx, ky, bw, bh, 2.5f, on ? lerp_col(ac, C_WHITE, 0.25f) : 0x0A1322u, 1.0f);
+        fb_rrect_border(fb, sx, ky, bw, bh, 2.5f, 1.0f, on ? C_WHITE : 0x1E293Bu, 0.95f);
+    }
+    fb_text_center(fb, x0 + pw / 2, y0 + ph - 14, is_chord ? "PADS 1-16: HARMONISED CHORDS  |  CHORD: EXIT" : "PADS / BT MIDI KEYBOARD  |  KB: EXIT", C_SEC, 1);
+}
+
+/* ==================== v17 DUAL-SCREEN PANORAMIC 960x272 AUTO-JAM VISUAL ==================== */
+
+static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side) {
+    /* Seamless 960x272 generative world: left = x 0..480, right = x 480..960 */
+    static const char *const SCENES[16] = {
+        "AMBIENT", "DOWNTEMPO", "LO-FI", "HOUSE", "TECHNO", "IDM", "ACID", "DNB",
+        "DUB", "CINEMATIC", "TRANCE", "GLITCH", "BREAK", "SHIMMER", "MINIMAL", "DRIFT"
+    };
+    static const char *const PHASES[4] = { "AMBIENT", "BUILD", "PEAK", "DROP" };
+    /* Rotating NON-PURPLE palettes */
+    static const uint32_t AJ_TOP[4] = { 0x01050Eu, 0x040A0Cu, 0x0A0501u, 0x020A07u };
+    static const uint32_t AJ_BOT[4] = { 0x062030u, 0x0B2D2Cu, 0x261205u, 0x082B1Au };
+    static const uint32_t AJ_C1[4]  = { 0x22D3EEu, 0x2DD4BFu, 0xFBBF24u, 0x34D399u };
+    static const uint32_t AJ_C2[4]  = { 0x38BDF8u, 0xFDBA74u, 0xFB7185u, 0x7DD3FCu };
+
+    float t = st->t;
+    int sc = st->autojam_scene & 15;
+    int ph = st->autojam_phase & 3;
+    float p_pos = fmodf(t * 0.04f + sc * 0.35f, 4.0f);
+    int i0 = ((int)p_pos) & 3, i1 = (i0 + 1) & 3;
+    float pf = p_pos - floorf(p_pos);
+    uint32_t top_c = lerp_col(AJ_TOP[i0], AJ_TOP[i1], pf);
+    uint32_t bot_c = lerp_col(AJ_BOT[i0], AJ_BOT[i1], pf);
+    uint32_t c1 = lerp_col(AJ_C1[i0], AJ_C1[i1], pf);
+    uint32_t c2 = lerp_col(AJ_C2[i0], AJ_C2[i1], pf);
+
+    float en = clamp01(st->autojam_energy);
+    float pk = clamp01(st->peak);
+    float dp = clamp01(st->drum_pulse);
+    float ox = (float)(side * SF_W); /* global panorama x offset */
+
+    fb_vgrad(fb, 0, 0, SF_W, SF_H, top_c, bot_c);
+
+    /* Giant luminous horizon orb right across the 960px seam (x = 480)! */
+    float orb_x = 480.0f - ox;
+    float orb_y = 118.0f - en * 14.0f;
+    float orb_r = 46.0f + pk * 22.0f + en * 18.0f;
+    fb_glow(fb, orb_x, orb_y, orb_r * 2.1f, c1, 0.22f + en * 0.18f);
+    fb_circle(fb, orb_x, orb_y, orb_r, lerp_col(c1, C_WHITE, 0.35f), 0.72f);
+    fb_ring(fb, orb_x, orb_y, orb_r + 14.0f + dp * 14.0f, 1.5f, c2, 0.55f);
+
+    /* Seamless starfield particles spanning 0..960 */
+    for (int i = 0; i < 42; i++) {
+        float h1 = sinf((float)i * 12.9898f) * 43758.5453f;
+        float h2 = sinf((float)i * 78.233f) * 19283.123f;
+        float gx = fmodf((h1 - floorf(h1)) * 960.0f + t * (4.0f + en * 14.0f), 960.0f);
+        float gy = 26.0f + (h2 - floorf(h2)) * 128.0f;
+        float lx = gx - ox;
+        if (lx >= -6.0f && lx <= SF_W + 6.0f) {
+            float tw = 0.25f + 0.6f * (0.5f + 0.5f * sinf(t * 2.5f + i));
+            fb_circle(fb, lx, gy, 1.0f + (i % 4 == 0 ? 1.0f : 0.0f), (i & 1) ? c2 : C_WHITE, tw);
+        }
+    }
+
+    /* 4 continuous flowing panoramic mountain/wave layers spanning 0..960 */
+    for (int l = 0; l < 4; l++) {
+        float ly_base = 112.0f + l * 22.0f;
+        uint32_t lc = lerp_col(c1, c2, (float)l / 3.0f);
+        float spd = 0.22f + l * 0.12f + en * 0.55f;
+        float amp = 10.0f + l * 5.0f + en * 12.0f + pk * 8.0f;
+        float px0 = 0.0f, py0 = 0.0f;
+        for (int s = 0; s <= 48; s++) {
+            float lx = (float)s * (SF_W / 48.0f);
+            float gx = lx + ox;
+            float u = gx / 960.0f;
+            float y = ly_base
+                    + sinf(u * 6.283f * (1.5f + l * 0.7f) + t * spd) * amp
+                    + cosf(u * 6.283f * (3.2f + l * 0.9f) - t * spd * 0.65f) * amp * 0.42f;
+            if (s > 0) fb_line(fb, px0, py0, lx, y, (l == 3) ? 2.2f : 1.4f, lc, 0.55f + l * 0.12f);
+            if (y < 200.0f) fb_rect_blend(fb, (int)lx, (int)y, 10, (int)(200.0f - y), dim_c(lc, 0.25f), 0.18f);
+            px0 = lx; py0 = y;
+        }
+    }
+
+    /* Clean top overlay bar across panorama */
+    if (side == 0) {
+        char hdr[48];
+        snprintf(hdr, sizeof(hdr), "AUTO-JAM  %s", SCENES[sc]);
+        fb_text(fb, 10, 10, hdr, C_WHITE, 1);
+        fb_text_right(fb, SF_W - 10, 10, "LOCK: FREEZE", c1, 1);
+    } else {
+        char phdr[48];
+        snprintf(phdr, sizeof(phdr), "ARC: %s  %d%%", PHASES[ph], (int)(st->autojam_bar_prog * 100.0f));
+        fb_text(fb, 10, 10, phdr, c2, 1);
+        char bpm_s[16];
+        snprintf(bpm_s, sizeof(bpm_s), "%d BPM", st->bpm);
+        fb_text_right(fb, SF_W - 10, 10, bpm_s, C_GREEN, 1);
+    }
+    /* Continuous progress ribbon across the bottom above knobs */
+    float bar_x0 = (side == 0) ? 10.0f : 0.0f;
+    float bar_x1 = (side == 0) ? (float)SF_W : (float)(SF_W - 10);
+    fb_rect(fb, (int)bar_x0, 198, (int)(bar_x1 - bar_x0), 2, 0x102032u);
+    float total_fill = clamp01(st->autojam_bar_prog) * 940.0f;
+    float local_fill = clamp01((total_fill - (side * 480.0f)) / 480.0f);
+    if (local_fill > 0.002f) {
+        fb_rect(fb, (int)bar_x0, 198, (int)((bar_x1 - bar_x0) * local_fill), 2, c1);
+    }
+    draw_kstrip(fb, st, side * 4, side * 4 + 1, side == 0 ? c1 : c2);
 }
 
 /* ==================== ANATOMICAL KOI + 30 VISUAL KITS (SCREEN 2) ==================== */
@@ -3223,7 +3441,7 @@ static void draw_visual_kit(uint32_t *fb, const StarfishGfxState *st, int sx, in
 
 /* ==================== PUBLIC C ABI ==================== */
 
-int mp_gfx_version(void) { return 13; }
+int mp_gfx_version(void) { return 14; }
 
 void mp_gfx_clear(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int buf_len) {
     fb_clear(g_fb_a, 0x000000u);
@@ -3234,6 +3452,22 @@ void mp_gfx_render_left(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int
     uint32_t *fb = g_fb_a;
     if (st->boot_pct >= 0.0f) {
         draw_boot_left(fb, st);
+        blit_buf(fb, dst, stride, dst_x, dst_y, buf_len);
+        return;
+    }
+    if (st->autojam_mode) {
+        draw_autojam_pano(fb, st, 0);
+        if (st->file_active) {
+            fb_rrect(fb, 24, 96, SF_W - 48, 48, 5.0f, 0x1A0F04u, 0.96f);
+            fb_rrect_border(fb, 24, 96, SF_W - 48, 48, 5.0f, 2.0f, 0xF59E0Bu, 1.0f);
+            char msg[40]; snprintf(msg, sizeof(msg), "HOLD FILE: EXIT IN %.1fS", st->file_rem);
+            fb_text_center(fb, SF_W / 2, 108, msg, 0xFDE68Au, 1);
+            fb_rrect(fb, 40, 126, (int)((SF_W - 80) * clamp01(st->file_pct)), 8, 3.0f, 0xF59E0Bu, 1.0f);
+        } else if (st->hud_active && st->hud_text[0]) {
+            fb_rrect(fb, 110, 104, SF_W - 220, 32, 5.0f, 0x040914u, 0.94f);
+            fb_rrect_border(fb, 110, 104, SF_W - 220, 32, 5.0f, 1.5f, C_CYAN, 1.0f);
+            fb_text_center(fb, SF_W / 2, 116, st->hud_text, C_WHITE, 1);
+        }
         blit_buf(fb, dst, stride, dst_x, dst_y, buf_len);
         return;
     }
@@ -3248,7 +3482,11 @@ void mp_gfx_render_left(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int
     char hdr[32], bpm[16];
     static const char *PG_NM[12] = { "HOME", "FX", "SEL", "ENV", "LFO", "EDIT", "GLO", "ARP", "SEQ", "SAVE", "LOCK", "REC" };
     if (st->mixer_open) {
-        snprintf(hdr, sizeof(hdr), "MIXER");
+        snprintf(hdr, sizeof(hdr), st->mixer_sub ? "VOICES" : "MIXER");
+    } else if (st->kb_mode) {
+        snprintf(hdr, sizeof(hdr), "KB");
+    } else if (st->chord_mode) {
+        snprintf(hdr, sizeof(hdr), "CHORD");
     } else {
         const char *pn = PG_NM[st->page >= 0 && st->page < 12 ? st->page : 0];
         if (st->sub_count > 1) snprintf(hdr, sizeof(hdr), "%s %d/%d", pn, st->sub_idx + 1, st->sub_count);
@@ -3258,30 +3496,36 @@ void mp_gfx_render_left(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int
     if (fabsf(bex - floorf(bex + 0.5f)) >= 0.05f) snprintf(bpm, sizeof(bpm), "%.1f", bex);
     else snprintf(bpm, sizeof(bpm), "%d BPM", (int)(bex + 0.5f));
     fb_text(fb, 8, 31, hdr, accent, 1);
-    fb_text(fb, 88, 31, st->preset_name, C_WHITE, 1);
-    /* Compact live stereo L/R VU meter in top bar */
-    draw_vu_meter(fb, SF_W - 148, 30, 44, 10, st->peak_l, st->peak_r, st->lim_gr);
-    if (st->chord_mode) {
-        fb_rrect(fb, SF_W - 224, 29, 40, 13, 3.0f, 0x312E81u, 0.96f);
-        fb_rrect_border(fb, SF_W - 224, 29, 40, 13, 3.0f, 1.0f, C_PURPLE, 0.95f);
-        fb_text_center(fb, SF_W - 204, 31, st->chord_last_name[0] ? st->chord_last_name : "CHRD", C_WHITE, 1);
-    } else if (fabsf(st->pitch_bend) > 0.05f || st->mod_wheel > 0.05f) {
-        char pm[12];
-        if (fabsf(st->pitch_bend) > 0.05f) snprintf(pm, sizeof(pm), "PB%+d", (int)(st->pitch_bend * 2.0f + (st->pitch_bend > 0 ? 0.5f : -0.5f)));
-        else snprintf(pm, sizeof(pm), "MW%d", (int)(st->mod_wheel * 99.0f));
-        fb_rrect(fb, SF_W - 220, 29, 36, 13, 3.0f, 0x0C4A6Eu, 0.95f);
-        fb_rrect_border(fb, SF_W - 220, 29, 36, 13, 3.0f, 1.0f, C_CYAN, 0.95f);
-        fb_text_center(fb, SF_W - 202, 31, pm, C_WHITE, 1);
+
+    /* v17: Centered bold patch name + tiny compact PB/MW meters right beside it */
+    char short_nm[22];
+    snprintf(short_nm, sizeof(short_nm), "%.20s", st->preset_name[0] ? st->preset_name : "STARFISH");
+    int name_cx = SF_W / 2 - 22;
+    fb_text_center(fb, name_cx, 31, short_nm, C_WHITE, 1);
+    int pbx = name_cx + (int)strlen(short_nm) * 3 + 8;
+    if (pbx < SF_W - 186) {
+        /* Tiny PB center-zero bar (18x5) */
+        fb_rrect(fb, pbx, 33, 18, 5, 1.5f, 0x0B1526u, 1.0f);
+        fb_rect(fb, pbx + 9, 32, 1, 7, 0x475569u);
+        int pbt = pbx + 9 + (int)(fmaxf(-1.0f, fminf(1.0f, st->pitch_bend)) * 8.0f);
+        fb_rect(fb, pbt - 1, 32, 2, 7, fabsf(st->pitch_bend) > 0.04f ? C_CYAN : C_SEC);
+        /* Tiny MW vertical fill (4x9) */
+        int mwx = pbx + 22;
+        fb_rrect(fb, mwx, 31, 4, 9, 1.0f, 0x0B1526u, 1.0f);
+        int mwh = (int)(clamp01(st->mod_wheel) * 9.0f);
+        if (mwh > 0) fb_rect(fb, mwx, 40 - mwh, 4, mwh, C_AMBER);
     }
+
+    /* Compact live stereo L/R VU meter in top bar */
+    draw_vu_meter(fb, SF_W - 128, 30, 44, 10, st->peak_l, st->peak_r, st->lim_gr);
     if (st->fixed_vel) {
-        fb_rrect(fb, SF_W - 180, 29, 26, 13, 3.0f, 0x78350Fu, 0.95f);
-        fb_rrect_border(fb, SF_W - 180, 29, 26, 13, 3.0f, 1.0f, C_AMBER, 0.9f);
-        fb_text_center(fb, SF_W - 167, 31, "FIX", 0xFDE68Au, 1);
+        fb_rrect(fb, SF_W - 160, 29, 26, 13, 3.0f, 0x78350Fu, 0.95f);
+        fb_text_center(fb, SF_W - 147, 31, "FIX", 0xFDE68Au, 1);
     }
     if (st->recording) {
         float rp = 0.6f + 0.4f * sinf(st->t * 7.5f);
-        fb_rrect(fb, SF_W - 99, 29, 30, 13, 3.0f, 0x7F1D1Du, rp);
-        fb_text_center(fb, SF_W - 84, 31, "REC", 0xFCA5A5u, 1);
+        fb_rrect(fb, SF_W - 81, 29, 26, 13, 3.0f, 0x7F1D1Du, rp);
+        fb_text_center(fb, SF_W - 68, 31, "REC", 0xFCA5A5u, 1);
     }
     fb_text_right(fb, SF_W - 8, 31, bpm, st->playing ? C_GREEN : th_ac, 1);
     fb_rect(fb, 8, 46, SF_W - 16, 1, th_bd);
@@ -3291,13 +3535,18 @@ void mp_gfx_render_left(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int
     fb_rrect_border(fb, x0, y0, pw, ph, 4.0f, 1.0f, th_bd, 0.92f);
 
     if (st->mixer_open) {
-        /* Dedicated M+ MIXER button overlay takes over Screen 1 */
         draw_home_mix(fb, st, x0, y0, pw, ph);
     } else if (st->page == PG_REC) {
         draw_rec_panel(fb, st, x0, y0, pw, ph);
     } else if (st->page == PG_SEQ) {
-        /* Cute animated Starfish Drummer & Sidekick band */
         draw_starfish_band(fb, st, x0, y0, pw, ph);
+    } else if (st->page == PG_SAVE) {
+        draw_save_panel(fb, st, x0, y0, pw, ph);
+    } else if (st->page == PG_LOCK) {
+        draw_lock_panel(fb, st, x0, y0, pw, ph);
+    } else if (st->kb_mode || st->chord_mode) {
+        /* v17: Screen 1 takes over with live piano/pad note visualiser! */
+        draw_piano_ribbon(fb, st, x0, y0, pw, ph);
     } else if (st->page == PG_FX && st->sub_idx == 0) {
         draw_fx_rack(fb, st, x0, y0, pw, ph);
     } else if (st->page == PG_FX && st->sub_idx == 1) {
@@ -3314,17 +3563,12 @@ void mp_gfx_render_left(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int
         draw_arp_panel(fb, st, x0, y0, pw, ph);
     } else if (st->page == PG_GLO) {
         draw_glo_panel(fb, st, x0, y0, pw, ph);
-    } else if (st->page == PG_SAVE) {
-        draw_save_panel(fb, st, x0, y0, pw, ph);
-    } else if (st->page == PG_LOCK) {
-        draw_lock_panel(fb, st, x0, y0, pw, ph);
     } else if (st->page == PG_HOME && st->sub_idx == 0) {
-        /* OG HOME 1/2: animated dual filter cutoff & resonance controls */
         draw_dual_filter(fb, st, x0, y0, pw, ph, 0);
     } else if (st->page == PG_HOME && st->sub_idx == 1) {
         draw_home_stage(fb, st, x0, y0, pw, ph);
     } else if (st->page == PG_SEL) {
-        draw_sel_panel(fb, st, x0, y0, pw, ph, st->sub_idx == 1);
+        draw_sel_panel(fb, st, x0, y0, pw, ph, st->sub_idx);
     } else {
         draw_dual_filter(fb, st, x0, y0, pw, ph, 0);
     }
@@ -3377,8 +3621,8 @@ void mp_gfx_render_left(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int
             }
         }
     }
-    /* Smart Strip overlay badge along bottom of card when PITCH or MOD strip mode is selected */
-    if (st->strip_mode == 1 || st->strip_mode == 2) {
+    /* v17: Show bottom strip badge only while actively touching strip (PB/MW stay compact in top bar) */
+    if ((st->strip_mode == 1 || st->strip_mode == 2) && st->strip_touch_active) {
         static const char *const MDEST[8] = { "CUTOFF", "VIBRATO", "RESO", "DRIVE", "CHORUS", "PW/WT", "PITCH", "TREMOLO" };
         int sy = y0 + ph - 20;
         fb_rrect(fb, x0 + 12, sy, pw - 24, 15, 3.0f, 0x06101Eu, 0.94f);
@@ -3434,6 +3678,11 @@ void mp_gfx_render_right(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, in
     uint32_t *fb = g_fb_b;
     if (st->boot_pct >= 0.0f) {
         draw_boot_right(fb, st);
+        blit_buf(fb, dst, stride, dst_x, dst_y, buf_len);
+        return;
+    }
+    if (st->autojam_mode) {
+        draw_autojam_pano(fb, st, 1);
         blit_buf(fb, dst, stride, dst_x, dst_y, buf_len);
         return;
     }
