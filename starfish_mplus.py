@@ -79,8 +79,12 @@ P_MOD_DEST, P_PERF_FX = 91, 92
 P_SYNTH_FX_SEND, P_ARP_FX_SEND, P_PROG_FX_SEND = 93, 94, 95
 P_ARP_VOICE, P_ARP_CUTOFF, P_ARP_DECAY = 96, 97, 98
 P_PROG_VOICE, P_PROG_CUTOFF, P_PROG_DECAY = 99, 100, 101
+# v18: independent per-track Delay send, Reverb send, and Drive
+P_SYNTH_DLY_SEND, P_ARP_DLY_SEND, P_PROG_DLY_SEND = 102, 103, 104
+P_SYNTH_REV_SEND, P_ARP_REV_SEND, P_PROG_REV_SEND = 105, 106, 107
+P_SYNTH_DRIVE, P_ARP_DRIVE, P_PROG_DRIVE = 108, 109, 110
 
-# Page IDs matching native/starfish_gfx.c (v14)
+# Page IDs matching native/starfish_gfx.c (v15)
 PG_HOME, PG_FX, PG_SEL, PG_ENV, PG_LFO, PG_EDIT, PG_GLO, PG_ARP, PG_SEQ, PG_SAVE, PG_LOCK, PG_REC = range(12)
 PAGE_IDS = {
     "HOME": PG_HOME, "FX": PG_FX, "SEL": PG_SEL, "ENV": PG_ENV, "LFO": PG_LFO,
@@ -631,6 +635,13 @@ class StarfishGfxState(ctypes.Structure):
         ("undo_depth", ctypes.c_int32),
         ("redo_depth", ctypes.c_int32),
         ("strip_touch_active", ctypes.c_int32),
+        # v18: per-track FX target, independent ARP/PROG preset names, Auto-Jam dashboard/stems
+        ("fx_target", ctypes.c_int32),
+        ("arp_preset_name", ctypes.c_char * 24),
+        ("prog_preset_name", ctypes.c_char * 24),
+        ("autojam_drums_pct", ctypes.c_int32),
+        ("autojam_stems", ctypes.c_float * 4),
+        ("autojam_key_info", ctypes.c_char * 32),
     ]
 
 
@@ -1270,8 +1281,9 @@ class StarfishApp:
         self.file_bits = [b for b in (getattr(nimh, "FILE", None), btn_upper.get("FILE")) if b is not None]
         self.unknown_btn_logs = 0
 
-        # v17: UI navigation stack, long-press timers, ERASE+GROUP combo, undo/redo ring, MIXER sub, AUTO-JAM
+        # v17/v18: UI navigation stack, long-press timers, ERASE+GROUP combo, undo/redo ring, MIXER sub, FX target, AUTO-JAM
         self.mixer_sub = 0
+        self.fx_target = 0  # 0=SYNTH, 1=ARP, 2=PROG
         self.page_stack = []
         self.save_bank_x_only = False
         self.save_prev_page = "HOME"
@@ -1293,9 +1305,23 @@ class StarfishApp:
         self.autojam_bar_start = time.monotonic()
         self.autojam_next_t = 0.0
         self.autojam_prev_page = "HOME"
+        self.autojam_saved_mute_mask = None
+        self.autojam_stems = [0.0, 0.0, 0.0, 0.0]
+        self.autojam_motif = []
+        self.autojam_motif_step = 0
+        self.autojam_mel_note = None
+        self.autojam_mel_off_t = 0.0
+        self.autojam_next_mel_t = 0.0
+        self.autojam_last_chord = ""
         self.autojam_knobs = {
-            "energy": 55.0, "density": 50.0, "evolve": 45.0, "space": 50.0,
-            "harmony": 50.0, "movement": 45.0, "glitch": 20.0, "vis": 65.0,
+            "prog_key": 1.0,  # K1: progression / key mood (1..15)
+            "melody": 55.0,   # K2: scale-quantized motif melody activity
+            "drums": 0.0,     # K3: drums % (0 = pure ambient, NO drums!)
+            "mutate": 35.0,   # K4: Marbles/Turing phrase mutation rate
+            "space": 65.0,    # K5: reverb / delay / shimmer
+            "density": 42.0,  # K6: sparse ambient -> flowing arps
+            "feel": 55.0,     # K7: human velocity swell + swing + breath
+            "mood": 45.0,     # K8: dark minor -> suspended -> euphoric
         }
 
         self.params = {
@@ -1312,11 +1338,18 @@ class StarfishApp:
             P_SYNTH_FX_SEND: 100.0, P_ARP_FX_SEND: 60.0, P_PROG_FX_SEND: 40.0,
             P_ARP_VOICE: -1.0, P_ARP_CUTOFF: 75.0, P_ARP_DECAY: 45.0,
             P_PROG_VOICE: -1.0, P_PROG_CUTOFF: 55.0, P_PROG_DECAY: 85.0,
+            P_SYNTH_DLY_SEND: 80.0, P_ARP_DLY_SEND: 100.0, P_PROG_DLY_SEND: 25.0,
+            P_SYNTH_REV_SEND: 75.0, P_ARP_REV_SEND: 45.0, P_PROG_REV_SEND: 100.0,
+            P_SYNTH_DRIVE: 0.0, P_ARP_DRIVE: 0.0, P_PROG_DRIVE: 0.0,
         }
         self.ui = {
             "gain_db": 0.0, "tilt": 0, "width": 100.0, "punch": 20.0,
             "prog_lvl": 72.0, "arp_lvl": 80.0,
             "synth_fx_send": 100.0, "arp_fx_send": 60.0, "prog_fx_send": 40.0,
+            "synth_dly_send": 80.0, "arp_dly_send": 100.0, "prog_dly_send": 25.0,
+            "synth_rev_send": 75.0, "arp_rev_send": 45.0, "prog_rev_send": 100.0,
+            "synth_drive": 0.0, "arp_drive": 0.0, "prog_drive": 0.0,
+            "arp_preset": -1, "prog_preset": -1,
             "arp_voice": -1, "arp_cutoff": 75.0, "arp_decay": 45.0, "arp_oct_off": 0,
             "prog_voice": -1, "prog_cutoff": 55.0, "prog_decay": 85.0, "prog_oct_off": 0,
             "shimmer": 34.0, "cloud": 40.0, "feedback": 36.0,
@@ -1997,6 +2030,16 @@ class StarfishApp:
         self.set_param(P_PROG_VOICE, float(int(self.ui.get("prog_voice", -1))))
         self.set_param(P_PROG_CUTOFF, float(self.ui.get("prog_cutoff", 55.0)))
         self.set_param(P_PROG_DECAY, float(self.ui.get("prog_decay", 85.0)))
+        # v18: Independent per-track Delay send, Reverb send, and Drive
+        self.set_param(P_SYNTH_DLY_SEND, float(self.ui.get("synth_dly_send", 80.0)))
+        self.set_param(P_ARP_DLY_SEND, float(self.ui.get("arp_dly_send", 100.0)))
+        self.set_param(P_PROG_DLY_SEND, float(self.ui.get("prog_dly_send", 25.0)))
+        self.set_param(P_SYNTH_REV_SEND, float(self.ui.get("synth_rev_send", 75.0)))
+        self.set_param(P_ARP_REV_SEND, float(self.ui.get("arp_rev_send", 45.0)))
+        self.set_param(P_PROG_REV_SEND, float(self.ui.get("prog_rev_send", 100.0)))
+        self.set_param(P_SYNTH_DRIVE, float(self.ui.get("synth_drive", 0.0)))
+        self.set_param(P_ARP_DRIVE, float(self.ui.get("arp_drive", 0.0)))
+        self.set_param(P_PROG_DRIVE, float(self.ui.get("prog_drive", 0.0)))
         self._push_drum_voice_params()
         self.apply_master_gain()
 
@@ -2071,23 +2114,80 @@ class StarfishApp:
                 self._clear_drum_step_fx(dv)
             self.show_hud("ERASED: ALL DRUMS (4 BAR)", 1.2)
 
+    def _apply_track_preset(self, track, pr_idx):
+        """v18: Independently assign any of the 288 ROM presets to ARP or PROG without touching SYNTH."""
+        p_key = f"{track}_preset"
+        v_key = f"{track}_voice"
+        c_key = f"{track}_cutoff"
+        d_key = f"{track}_decay"
+        pid_v = P_ARP_VOICE if track == "arp" else P_PROG_VOICE
+        pid_c = P_ARP_CUTOFF if track == "arp" else P_PROG_CUTOFF
+        pid_d = P_ARP_DECAY if track == "arp" else P_PROG_DECAY
+        if pr_idx < 0 or not self.presets:
+            self.ui[p_key] = -1
+            self.ui[v_key] = -1
+            self.set_param(pid_v, -1.0)
+            self.show_hud(f"{track.upper()}: SAME AS SYNTH", 1.0)
+            return
+        pr_idx = int(pr_idx) % len(self.presets)
+        p = self.presets[pr_idx]
+        self.ui[p_key] = pr_idx
+        ow = int(p.get("oscWave", 0)) % max(1, len(self.engines))
+        hz = max(40.0, min(12500.0, float(p.get("f1Cutoff", 3000.0))))
+        cut_pct = max(5.0, min(100.0, 100.0 * math.log(hz / 40.0) / math.log(12500.0 / 40.0)))
+        dec_pct = max(10.0, min(150.0, float(p.get("decay", 50.0)) * 1.15 + 15.0))
+        self.ui[v_key] = ow
+        self.ui[c_key] = cut_pct
+        self.ui[d_key] = dec_pct
+        self.set_param(pid_v, float(ow))
+        self.set_param(pid_c, float(cut_pct))
+        self.set_param(pid_d, float(dec_pct))
+        self.show_hud(f"{track.upper()}: {str(p.get('name', 'PRESET'))[:16]}", 1.1)
+
+    def _stop_autojam_mel_note(self):
+        if self.autojam_mel_note is not None:
+            self.lib.mp_note_track(int(self.autojam_mel_note), 0, 0)
+            self.autojam_mel_note = None
+
+    def _build_autojam_motif(self):
+        rng = self.arp_rng
+        root = 60 + (int(self.ui.get("root", 0)) % 12)
+        sc_idx = int(self.ui.get("scale", 2)) % 12
+        sc = OG_SCALES[sc_idx - 1] if sc_idx > 0 else [0, 2, 3, 5, 7, 8, 10]
+        length = rng.choice((4, 6, 8))
+        pool = [root + s for s in sc] + [root + 12 + s for s in sc[:5]]
+        motif = []
+        idx = rng.randrange(min(4, len(pool)))
+        for _ in range(length):
+            if rng.random() < 0.22:
+                motif.append(None)  # musical rest / breathing space
+            else:
+                step = rng.choice((-2, -1, 1, 1, 2, 0))
+                idx = max(0, min(len(pool) - 1, idx + step))
+                motif.append(pool[idx])
+        if all(x is None for x in motif):
+            motif[0] = pool[0]
+        self.autojam_motif = motif
+        self.autojam_motif_step = 0
+
     def _apply_autojam_scene(self, s_idx, silent=False):
         s_idx = int(s_idx) % len(AUTOJAM_SCENES)
         self.autojam_scene = s_idx
         name, en, dn, ev, sp, hm, mv, gl, vs, p_id, scale_id = AUTOJAM_SCENES[s_idx]
-        self.autojam_knobs["energy"] = float(en)
-        self.autojam_knobs["density"] = float(dn)
-        self.autojam_knobs["evolve"] = float(ev)
+        self.autojam_knobs["prog_key"] = float((int(p_id) % max(1, len(PROG_STYLES) - 1)) + 1)
+        self.autojam_knobs["melody"] = float(max(25.0, min(90.0, 35.0 + hm * 0.55)))
+        # Keep drums strictly optional — never force drums ON!
+        self.autojam_knobs["mutate"] = float(ev)
         self.autojam_knobs["space"] = float(sp)
-        self.autojam_knobs["harmony"] = float(hm)
-        self.autojam_knobs["movement"] = float(mv)
-        self.autojam_knobs["glitch"] = float(gl)
-        self.autojam_knobs["vis"] = float(vs)
+        self.autojam_knobs["density"] = float(dn)
+        self.autojam_knobs["feel"] = float(max(25.0, min(95.0, 40.0 + (100 - gl) * 0.45)))
+        self.autojam_knobs["mood"] = float(hm)
         self.ui["scale"] = int(scale_id) % len(SCALE_NAMES)
-        self.ui["prog_style"] = (int(p_id) % (len(PROG_STYLES) - 1)) + 1
+        self.ui["prog_style"] = int(self.autojam_knobs["prog_key"])
         self.ui["prog_mode"] = 1
         self.vis_intens = int(max(20, min(100, vs)))
-        self.vis_chaos = int(max(15, min(95, 20 + gl * 0.75)))
+        self.vis_chaos = int(max(12, min(85, 16 + gl * 0.65)))
+        self._build_autojam_motif()
         self.autojam_next_t = time.monotonic()
         if not silent:
             self.show_hud(f"AUTO-JAM: {name}", 1.1)
@@ -2095,6 +2195,7 @@ class StarfishApp:
     def enter_autojam(self):
         self._push_undo()
         self.autojam_prev_page = self.page
+        self.autojam_saved_mute_mask = int(self.mute_mask)
         self.autojam_mode = True
         self.mixer_open = False
         self.browser_open = False
@@ -2110,6 +2211,11 @@ class StarfishApp:
         self.set_param(P_PITCH_BEND, 0.0)
         self.chain_holding = False
         self._release_pad_synth_notes()
+        # Always start pure melodic/ambient with NO mandatory drums (K3 DRUMS = 0%)
+        self.autojam_knobs["drums"] = 0.0
+        self.mute_mask = int(self.mute_mask) | (1 << 3)
+        if hasattr(self.lib, "mp_set_track_mute"):
+            self.lib.mp_set_track_mute(self.mute_mask)
         self._apply_autojam_scene(self.autojam_scene, silent=True)
         self.ui["arp_on"] = 1
         self.ui["arp_latch"] = 1
@@ -2118,12 +2224,21 @@ class StarfishApp:
             self.rec_loop_start = time.monotonic()
             self.prog_start_t = self.rec_loop_start
             self.lib.mp_set_playing(1)
-        self.autojam_bar_start = time.monotonic()
-        self.autojam_next_t = time.monotonic()
-        self.show_hud(f"AUTO-JAM: {AUTOJAM_SCENES[self.autojam_scene][0]}", 1.2)
+        now = time.monotonic()
+        self.autojam_bar_start = now
+        self.autojam_next_t = now
+        self.autojam_next_mel_t = now + 0.12
+        self.show_hud("AUTO-JAM ON (K3:DRUMS 0%)", 1.3)
 
     def exit_autojam(self, to_page=None, msg="AUTO-JAM OFF"):
+        self._stop_autojam_mel_note()
+        if self.autojam_saved_mute_mask is not None:
+            self.mute_mask = int(self.autojam_saved_mute_mask)
+            self.autojam_saved_mute_mask = None
+            if hasattr(self.lib, "mp_set_track_mute"):
+                self.lib.mp_set_track_mute(self.mute_mask)
         self.autojam_mode = False
+        self.autojam_stems = [0.0, 0.0, 0.0, 0.0]
         self.page = to_page if to_page else (self.autojam_prev_page if self.autojam_prev_page else "HOME")
         self.show_hud(msg, 1.0)
 
@@ -2134,69 +2249,122 @@ class StarfishApp:
     def tick_autojam(self, now):
         if not self.autojam_mode:
             return
+        if self.autojam_mel_note is not None and now >= self.autojam_mel_off_t:
+            self._stop_autojam_mel_note()
         bpm = max(40.0, float(self.bpm))
         bar_dur = max(0.4, (60.0 / bpm) * 4.0)
         elapsed_bars = (now - self.autojam_bar_start) / bar_dur
         cycle_pos = elapsed_bars % 16.0
         self.autojam_phase = int(cycle_pos // 4.0) & 3
         self.autojam_bar_prog = (cycle_pos % 4.0) / 4.0
-        if not self.playing or now < self.autojam_next_t:
-            return
+
         ak = self.autojam_knobs
-        evolve = ak["evolve"] / 100.0
-        interval = max(0.35, bar_dur * (2.0 - evolve * 1.45))
-        self.autojam_next_t = now + interval
-        en = ak["energy"] / 100.0
-        dn = ak["density"] / 100.0
+        mel_amt = ak["melody"] / 100.0
+        drm_amt = ak["drums"] / 100.0
+        mutate = ak["mutate"] / 100.0
         sp = ak["space"] / 100.0
-        hm = ak["harmony"] / 100.0
-        mv = ak["movement"] / 100.0
-        gl = ak["glitch"] / 100.0
-        vs = ak["vis"] / 100.0
-        ph_boost = (0.72, 0.92, 1.15, 0.85)[self.autojam_phase]
-        eff_en = max(0.15, min(1.0, en * ph_boost))
-        # Smooth filter & space breathing
-        cut = 280.0 + (eff_en ** 1.35) * 6800.0 + math.sin(now * (0.4 + mv * 2.2)) * (mv * 1600.0)
-        self.set_param(P_F1_CUTOFF, max(120.0, min(11500.0, cut)))
-        self.set_param(P_REVERB, max(5.0, min(95.0, 12.0 + sp * 78.0)))
-        self.set_param(P_DELAY_MIX, max(0.0, min(75.0, 5.0 + sp * 58.0)))
-        self.ui["arp_density"] = max(20.0, min(100.0, 25.0 + dn * 72.0))
-        self.ui["arp_cutoff"] = max(15.0, min(100.0, 25.0 + eff_en * 70.0))
-        self.ui["prog_cutoff"] = max(15.0, min(95.0, 22.0 + hm * 62.0))
-        self.ui["arp_fx_send"] = max(10.0, min(100.0, 25.0 + sp * 70.0))
-        self.ui["prog_fx_send"] = max(15.0, min(100.0, 30.0 + sp * 65.0))
-        self.vis_intens = int(max(18, min(100, 18 + vs * 78.0 * ph_boost)))
-        self.vis_hue = (self.vis_hue + int(4 + vs * 14.0)) % 360
-        # Gentle drum & harmony evolution
+        dn = ak["density"] / 100.0
+        feel = ak["feel"] / 100.0
+        mood = ak["mood"] / 100.0
+        ph_boost = (0.72, 0.90, 1.12, 0.84)[self.autojam_phase]
+
+        # Enforce optional drums immediately: DRUMS == 0% => ZERO drums!
+        if drm_amt <= 0.005:
+            if not (self.mute_mask & (1 << 3)):
+                self.mute_mask |= (1 << 3)
+                if hasattr(self.lib, "mp_set_track_mute"):
+                    self.lib.mp_set_track_mute(self.mute_mask)
+            self.autojam_stems[3] *= 0.78
+        else:
+            if (self.mute_mask & (1 << 3)):
+                self.mute_mask &= ~(1 << 3)
+                if hasattr(self.lib, "mp_set_track_mute"):
+                    self.lib.mp_set_track_mute(self.mute_mask)
+
+        # Gentle stem meter decay for smooth dashboard animation
+        for si in range(3):
+            self.autojam_stems[si] *= 0.92
+        self.autojam_stems[0] = max(self.autojam_stems[0], (0.35 + mood * 0.45) * (0.75 + 0.25 * math.sin(now * 1.1)))
+        if self.ui.get("arp_on"):
+            self.autojam_stems[1] = max(self.autojam_stems[1], (0.20 + dn * 0.65) * (0.65 + 0.35 * math.sin(now * 2.7)))
+
+        if not self.playing:
+            return
+
+        # Melodic motif engine: expressive scale-quantized notes with rests & gentle mutation
+        if not self.autojam_motif:
+            self._build_autojam_motif()
+        if mel_amt > 0.04 and now >= self.autojam_next_mel_t:
+            beat_dur = 60.0 / bpm
+            step_mult = 1.5 if dn < 0.28 else (1.0 if dn < 0.58 else (0.5 if dn < 0.82 else 0.75))
+            swing_off = (feel * 0.14 * beat_dur) if (self.autojam_motif_step & 1) else 0.0
+            self.autojam_next_mel_t = now + max(0.16, beat_dur * step_mult + swing_off)
+            rng = self.arp_rng
+            note = self.autojam_motif[self.autojam_motif_step % len(self.autojam_motif)]
+            if note is not None and rng.random() < (0.30 + mel_amt * 0.68):
+                self._stop_autojam_mel_note()
+                # Subtle octave breath guided by mood
+                oct_shift = 12 if (mood > 0.68 and rng.random() < 0.25) else (-12 if (mood < 0.25 and rng.random() < 0.22) else 0)
+                play_m = max(48, min(88, int(self._quantize_to_scale(note + oct_shift))))
+                vel = int(max(42, min(116, 62 + mel_amt * 34 + (rng.random() - 0.35) * feel * 38)))
+                self.lib.mp_note_track(play_m, vel, 0)
+                self.autojam_mel_note = play_m
+                self.autojam_mel_off_t = now + max(0.12, beat_dur * step_mult * (0.65 + feel * 0.65))
+                self.autojam_stems[2] = min(1.0, 0.45 + (vel / 127.0) * 0.55)
+            self.autojam_motif_step = (self.autojam_motif_step + 1) % len(self.autojam_motif)
+            if self.autojam_motif_step == 0 and rng.random() < (0.18 + mutate * 0.78):
+                # Marbles/Turing style: softly mutate 1-2 notes of the phrase!
+                root = 60 + (int(self.ui.get("root", 0)) % 12)
+                sc_idx = int(self.ui.get("scale", 2)) % 12
+                sc = OG_SCALES[sc_idx - 1] if sc_idx > 0 else [0, 2, 3, 5, 7, 8, 10]
+                pool = [root + s for s in sc] + [root + 12 + s for s in sc[:5]]
+                for _ in range(1 + (1 if mutate > 0.6 else 0)):
+                    mi = rng.randrange(len(self.autojam_motif))
+                    self.autojam_motif[mi] = None if rng.random() < (0.28 - dn * 0.14) else rng.choice(pool)
+
+        if now < self.autojam_next_t:
+            return
+        interval = max(0.45, bar_dur * (2.0 - mutate * 1.25))
+        self.autojam_next_t = now + interval
+
+        eff_en = max(0.18, min(1.0, (0.25 + mood * 0.55 + dn * 0.25) * ph_boost))
+        # Smooth harmonic filter & lush space breathing
+        cut = 320.0 + (eff_en ** 1.25) * 5800.0 + math.sin(now * (0.35 + mood * 1.4)) * (1100.0 * (0.3 + feel * 0.7))
+        self.set_param(P_F1_CUTOFF, max(180.0, min(10500.0, cut)))
+        self.set_param(P_REVERB, max(10.0, min(95.0, 18.0 + sp * 74.0)))
+        self.set_param(P_DELAY_MIX, max(0.0, min(70.0, 6.0 + sp * 52.0)))
+        self.ui["shimmer"] = max(5.0, min(95.0, 12.0 + sp * 72.0))
+        self.set_param(P_SHIMMER, float(self.ui["shimmer"]))
+        self.ui["arp_density"] = max(20.0, min(100.0, 22.0 + dn * 76.0))
+        self.ui["arp_cutoff"] = max(20.0, min(96.0, 28.0 + mood * 60.0))
+        self.ui["prog_cutoff"] = max(18.0, min(90.0, 26.0 + mood * 52.0))
+        self.ui["swing"] = max(50.0, min(68.0, 50.0 + feel * 14.0))
+        self.set_param(P_SWING, float(self.ui["swing"]))
+        self.ui["prog_style"] = max(1, min(len(PROG_STYLES) - 1, int(round(ak["prog_key"]))))
+        self.ui["prog_mode"] = 1
+        self.vis_intens = int(max(20, min(100, 22 + eff_en * 72.0)))
+        self.vis_hue = (self.vis_hue + int(3 + mutate * 10.0)) % 360
+
         rng = self.arp_rng
-        if rng.random() < (0.25 + evolve * 0.65):
+        if drm_amt > 0.005 and rng.random() < (0.28 + mutate * 0.55):
             vb = rng.randrange(4)
             dv = rng.randrange(8)
             if dv == 0 and self.autojam_phase in (1, 2):
-                hits = 4 if dn > 0.35 else 2
+                hits = 4 if drm_amt > 0.45 else 2
             elif dv == 1:
-                hits = 2 if dn > 0.3 else 0
+                hits = 2 if drm_amt > 0.30 else 0
             else:
-                hits = int(round(rng.uniform(0.0, 1.0) * (1.5 + dn * 7.5 * ph_boost)))
+                hits = int(round(rng.uniform(0.0, 1.0) * (1.2 + drm_amt * 6.8 * ph_boost)))
             hits = max(0, min(12, hits))
             rot = rng.randrange(8)
             for s in range(16):
                 on = 1 if (hits > 0 and (((s + rot) % 16) * hits) % 16 < hits) else 0
                 self.lib.mp_set_drum_step(dv, vb * 16 + s, on)
-        if self.autojam_phase == 2 and rng.random() < (0.2 + gl * 0.55):
-            self.ui["arp_rate"] = rng.choice((7, 8, 9, 10, 11))
+            self.autojam_stems[3] = min(1.0, drm_amt * (0.65 + 0.35 * rng.random()))
+        if self.autojam_phase == 2 and rng.random() < (0.2 + dn * 0.45):
+            self.ui["arp_rate"] = rng.choice((6, 7, 8, 9))
         elif self.autojam_phase == 0:
-            self.ui["arp_rate"] = rng.choice((3, 5, 6, 8))
-        if rng.random() < (0.08 + evolve * 0.25):
-            self.ui["arp_voice"] = rng.choice((-1, 0, 2, 5, 6, 11))
-            self.set_param(P_ARP_VOICE, float(self.ui["arp_voice"]))
-        if rng.random() < (0.06 + hm * 0.20):
-            self.ui["prog_style"] = 1 + rng.randrange(len(PROG_STYLES) - 1)
-            self.ui["prog_voice"] = rng.choice((-1, 0, 2, 3, 9))
-            self.set_param(P_PROG_VOICE, float(self.ui["prog_voice"]))
-        if self.autojam_phase == 3 and gl > 0.35 and rng.random() < gl * 0.5:
-            self.drum_kit = rng.randrange(max(1, len(self.drum_kits)))
-            self.set_param(P_DRUM_KIT, float(self.drum_kit))
+            self.ui["arp_rate"] = rng.choice((3, 5, 6, 7))
 
     def jump_bank(self, step):
         if not self.bank_list:
@@ -2298,8 +2466,11 @@ class StarfishApp:
         self.seq_plocked_pads.clear()
         if self.chain_active or self.chain_holding:
             self.cancel_chain("STOP + CHAIN OFF")
-        if kill_all:
+        if self.autojam_mode:
+            self.exit_autojam(msg="AUTO-JAM STOPPED")
+        elif kill_all:
             self.ui["arp_on"] = 0
+            self.ui["arp_latch"] = 0
             self.latch_notes.clear()
             self.latch_clear_next = False
             self.held_notes.clear()
@@ -2376,21 +2547,29 @@ class StarfishApp:
                 self.page = "SAVE"
                 self.save_flash_until = now + 0.5
                 self.show_hud("SAVE BANK X (4D: SLOT)", 1.3)
-        # v17: Long-press ARP (>=0.6s) latches ARP ON immediately (or exits ARP back to prev_page)
+        # v18: Long-press ARP (>=0.6s) stops BOTH ARP + LATCH when active, or latches BOTH ON when off
         if self.arp_hold_since is not None and not self.arp_hold_fired:
             if (now - self.arp_hold_since) >= 0.6:
                 self.arp_hold_fired = True
-                if self.page == "ARP" and self.ui.get("arp_on") and self.ui.get("arp_latch"):
-                    ret_p = self.arp_prev_page if self.arp_prev_page and self.arp_prev_page != "ARP" else self._pop_page("HOME")
-                    self.page = ret_p
-                    self.show_hud(f"ARP EXIT > {ret_p}", 1.0)
+                if self.ui.get("arp_on") or self.ui.get("arp_latch"):
+                    self.ui["arp_on"] = 0
+                    self.ui["arp_latch"] = 0
+                    self.latch_notes.clear()
+                    self.latch_clear_next = False
+                    self._stop_arp_note()
+                    if self.page == "ARP":
+                        ret_p = self.arp_prev_page if self.arp_prev_page and self.arp_prev_page != "ARP" else self._pop_page("HOME")
+                        self.page = ret_p
+                    self.show_hud("ARP + LATCH OFF", 1.1)
                 else:
-                    self._push_page("ARP")
-                    self.arp_prev_page = self.page if self.page != "ARP" else (self.arp_prev_page or "HOME")
-                    self.mixer_open = False
-                    self.browser_open = False
-                    self.autojam_mode = False
-                    self.page = "ARP"
+                    if self.autojam_mode:
+                        self.exit_autojam(to_page="ARP", msg="ARP + LATCH ON")
+                    else:
+                        self._push_page("ARP")
+                        self.arp_prev_page = self.page if self.page != "ARP" else (self.arp_prev_page or "HOME")
+                        self.mixer_open = False
+                        self.browser_open = False
+                        self.page = "ARP"
                     self.ui["arp_on"] = 1
                     self.ui["arp_latch"] = 1
                     self.arp_next_t = now
@@ -2430,6 +2609,8 @@ class StarfishApp:
         cur_bar = self._current_prog_bar(now)
         self.prog_cur_bar = cur_bar
         prog_info = resolve_prog_bar(pstyle, cur_bar, pbars, root, scale, pvoice)
+        if prog_info.get("name"):
+            self.autojam_last_chord = str(prog_info["name"])
         if pstyle == 0:
             if self.prog_playing_notes:
                 self._stop_prog_notes()
@@ -2709,11 +2890,12 @@ class StarfishApp:
     def subpage_knobs(self, page, sub):
         """EXACT K1-K4 order of appearance matching src/types/starfish.ts (getStarfishSubPageKnobs)."""
         if page == "FX":
+            pfx = ("synth", "arp", "prog")[self.fx_target % 3]
             if sub == 1:
                 return [("DELAY MIX", "p", P_DELAY_MIX, 0, 100, "%"),
                         ("DELAY FB", "ui", "feedback", 0, 95, "%"),
                         ("SPACE", "ui", "space_era", 0, 4, "SE"),
-                        ("SATURATION", "ui", "sat_mode", 0, 3, "SA")]
+                        ("TRK DRV", "ui", f"{pfx}_drive", 0, 100, "%")]
             if sub == 2:
                 return [("SHAPE", "ui", "gate_shape", 0, 11, "GS"),
                         ("DEPTH", "ui", "gate_depth", 0, 100, "%"),
@@ -2721,8 +2903,8 @@ class StarfishApp:
                         ("RATE", "ui", "gate_rate", 0, 3, "GR")]
             return [("SHIMMER", "ui", "shimmer", 0, 100, "%"),
                     ("CHORUS", "ui", "cloud", 0, 100, "%"),
-                    ("DELAY", "p", P_DELAY_TIME, 5, 100, "DT"),
-                    ("REVERB", "p", P_REVERB, 0, 100, "%")]
+                    ("DLY SND", "ui", f"{pfx}_dly_send", 0, 100, "%"),
+                    ("REV SND", "ui", f"{pfx}_rev_send", 0, 100, "%")]
         if page == "SEL":
             if sub == 1:
                 return [("FLT ENV", "p", P_F_ENV_AMT, -100, 100, "%"),
@@ -2884,25 +3066,27 @@ class StarfishApp:
                     ("PROG SEND", "ui", "prog_fx_send", 0, 100, "%"),
                     ("DUCK AMT", "ui", "duck_amt", 0, 100, "%")]
         if page == "MIXER_VOICES_L":
-            return [("ARP VOICE", "ui", "arp_voice", -1, len(self.engines) - 1, "AV"),
+            max_pr = max(0, len(self.presets) - 1)
+            return [("ARP PRST", "ui", "arp_preset", -1, max_pr, "PRST"),
                     ("ARP CUT", "ui", "arp_cutoff", 0, 100, "%"),
                     ("ARP DEC", "ui", "arp_decay", 10, 150, "%"),
-                    ("ARP OCT", "ui", "arp_oct_off", -2, 2, "SM")]
+                    ("ARP SND", "ui", "arp_fx_send", 0, 100, "%")]
         if page == "MIXER_VOICES_R":
-            return [("PROG VOICE", "ui", "prog_voice", -1, len(self.engines) - 1, "AV"),
+            max_pr = max(0, len(self.presets) - 1)
+            return [("PROG PRST", "ui", "prog_preset", -1, max_pr, "PRST"),
                     ("PROG CUT", "ui", "prog_cutoff", 0, 100, "%"),
                     ("PROG DEC", "ui", "prog_decay", 10, 150, "%"),
-                    ("PROG OCT", "ui", "prog_oct_off", -2, 2, "SM")]
+                    ("PROG SND", "ui", "prog_fx_send", 0, 100, "%")]
         if page == "AUTOJAM_L":
-            return [("ENERGY", "aj", "energy", 0, 100, "%"),
-                    ("DENSITY", "aj", "density", 0, 100, "%"),
-                    ("EVOLVE", "aj", "evolve", 0, 100, "%"),
-                    ("SPACE", "aj", "space", 0, 100, "%")]
+            return [("PROG/KEY", "aj", "prog_key", 1, max(1, len(PROG_STYLES) - 1), "PS"),
+                    ("MELODY", "aj", "melody", 0, 100, "%"),
+                    ("DRUMS", "aj", "drums", 0, 100, "%"),
+                    ("MUTATE", "aj", "mutate", 0, 100, "%")]
         if page == "AUTOJAM_R":
-            return [("HARMONY", "aj", "harmony", 0, 100, "%"),
-                    ("MOVEMENT", "aj", "movement", 0, 100, "%"),
-                    ("GLITCH", "aj", "glitch", 0, 100, "%"),
-                    ("VIS SYNC", "aj", "vis", 0, 100, "%")]
+            return [("SPACE", "aj", "space", 0, 100, "%"),
+                    ("DENSITY", "aj", "density", 0, 100, "%"),
+                    ("FEEL", "aj", "feel", 0, 100, "%"),
+                    ("MOOD", "aj", "mood", 0, 100, "%")]
         if page == "SAVE":
             return [("BANK X", "ui", "save_slot", 0, BANK_X_SLOTS - 1, "SL"),
                     ("DUCK SRC", "ui", "duck_src", 0, 3, "DS"),
@@ -3046,6 +3230,10 @@ class StarfishApp:
         if unit == "OC": return f"{iv} OCT"
         if unit == "V": return f"{iv}V"
         if unit == "AV": return "SAME" if iv < 0 else self.engines[iv % len(self.engines)][:8]
+        if unit == "PRST":
+            if iv < 0 or not self.presets:
+                return "SAME"
+            return str(self.presets[iv % len(self.presets)].get("name", "PRST"))[:10]
         if unit == "B": return str(iv)
         return f"{iv}{unit}"
 
@@ -3067,7 +3255,7 @@ class StarfishApp:
         discrete_units = (
             "FT", "RT", "SE", "SA", "SW", "GS", "GR", "LT", "LW", "AM", "AR", "PS", "PV", "PM",
             "BR", "VB", "DL", "BV", "AF", "DS", "DBU", "BK", "RK", "SC", "CR", "CX", "VC", "PMD", "LMD",
-            "TH", "VM", "AT", "ST", "CH", "CD", "BT", "OM", "OF", "OC", "V", "AV", "LS", "LA", "LQ",
+            "TH", "VM", "AT", "ST", "CH", "CD", "BT", "OM", "OF", "OC", "V", "AV", "PRST", "LS", "LA", "LQ",
             "RB", "RM", "RTG", "CND", "MD", "RSY", "RCI", "VK", "PT", "RN",
         )
         is_discrete = (unit in discrete_units) or (key in ("drum_pat", "rand_trig", "euc_hits"))
@@ -3119,8 +3307,14 @@ class StarfishApp:
                 self.vis_chaos = max(0, min(100, self.vis_chaos + steps * 2))
             return
         if kind == "aj":
-            nv = max(lo, min(hi, self.autojam_knobs[key] + steps * 2.0))
-            self.autojam_knobs[key] = nv
+            if key == "prog_key":
+                nv = max(lo, min(hi, round(self.autojam_knobs[key] + (1 if steps > 0 else -1))))
+                self.autojam_knobs[key] = nv
+                self.ui["prog_style"] = int(nv)
+                self.show_hud(f"PROG: {PROG_STYLES[int(nv) % len(PROG_STYLES)]}", 0.9)
+            else:
+                nv = max(lo, min(hi, self.autojam_knobs[key] + steps * 2.0))
+                self.autojam_knobs[key] = nv
             return
         if key == "rand_trig":
             self._push_undo()
@@ -3231,8 +3425,19 @@ class StarfishApp:
                 "prog_voice": (P_PROG_VOICE, float(int(nv))),
                 "prog_cutoff": (P_PROG_CUTOFF, float(nv)),
                 "prog_decay": (P_PROG_DECAY, float(nv)),
+                "synth_dly_send": (P_SYNTH_DLY_SEND, float(nv)),
+                "arp_dly_send": (P_ARP_DLY_SEND, float(nv)),
+                "prog_dly_send": (P_PROG_DLY_SEND, float(nv)),
+                "synth_rev_send": (P_SYNTH_REV_SEND, float(nv)),
+                "arp_rev_send": (P_ARP_REV_SEND, float(nv)),
+                "prog_rev_send": (P_PROG_REV_SEND, float(nv)),
+                "synth_drive": (P_SYNTH_DRIVE, float(nv)),
+                "arp_drive": (P_ARP_DRIVE, float(nv)),
+                "prog_drive": (P_PROG_DRIVE, float(nv)),
             }
-            if key in ui_to_dsp:
+            if key in ("arp_preset", "prog_preset"):
+                self._apply_track_preset("arp" if key == "arp_preset" else "prog", int(nv))
+            elif key in ui_to_dsp:
                 pid, pval = ui_to_dsp[key]
                 self.set_param(pid, pval)
                 if key == "mod_dest":
@@ -3595,6 +3800,15 @@ class StarfishApp:
                         if self.erase_down:
                             self.erase_used_combo = True
                             self._erase_group(t_idx)
+                        elif self.shift_down and t_idx in (0, 1, 2):
+                            self.fx_target = t_idx
+                            self.mixer_open = False
+                            if self.autojam_mode:
+                                self.exit_autojam(to_page="FX", msg=f"FX TARGET: {TRACK_NAMES[t_idx]}")
+                            else:
+                                self.page = "FX"
+                                self.browser_open = False
+                                self.show_hud(f"FX TARGET: {TRACK_NAMES[t_idx]}", 1.0)
                         else:
                             self.mute_mask ^= (1 << t_idx)
                             if hasattr(self.lib, "mp_set_track_mute"):
@@ -3602,37 +3816,25 @@ class StarfishApp:
                             is_muted = bool(self.mute_mask & (1 << t_idx))
                             self.show_hud(f"{TRACK_NAMES[t_idx]} {'MUTED' if is_muted else 'ON'}", 0.95)
                     elif ev in PAGE_IDS and ev not in ("SAVE", "LOCK", "REC"):
+                        # v18: Main mode buttons cleanly override ALL overlapping overlays so player is never trapped!
                         was_mix = self.mixer_open
+                        was_aj = self.autojam_mode
                         self.mixer_open = False
-                        self.autojam_mode = False
+                        self.save_bank_x_only = False
+                        if self.autojam_mode:
+                            self.exit_autojam(to_page=ev, msg=ev)
                         if self.page == "LOCK":
                             self.chain_holding = False
-                        if ev == "HOME" and (self.notes_mode or self.perform_mode or self.chord_mode):
-                            self.notes_mode = False
-                            self.perform_mode = False
-                            self.chord_mode = False
-                            self.perform_fx = 0
-                            self.perform_held_pads.clear()
-                            self.set_param(P_PERF_FX, 0.0)
-                            self._release_pad_synth_notes()
-                            self.page = "HOME"
-                            self.browser_open = False
-                            self.show_hud("HOME", 0.9)
-                        elif ev == "SEQ" and (self.notes_mode or self.perform_mode or self.chord_mode or self.kb_mode):
-                            self.notes_mode = False
-                            self.perform_mode = False
-                            self.chord_mode = False
+                        if self.kb_mode or self.chord_mode or self.notes_mode or self.perform_mode:
                             self.kb_mode = False
+                            self.chord_mode = False
+                            self.notes_mode = False
+                            self.perform_mode = False
                             self.perform_fx = 0
                             self.perform_held_pads.clear()
                             self.set_param(P_PERF_FX, 0.0)
                             self._release_pad_synth_notes()
-                            self._push_page("SEQ")
-                            self.page = "SEQ"
-                            self.browser_open = False
-                            subs = self.subs_for("SEQ")
-                            self.show_hud(f"SEQ {self.cur_sub('SEQ') + 1}/{len(subs)} {subs[self.cur_sub('SEQ')]}", 0.9)
-                        elif not was_mix and self.page == ev and not self.browser_open:
+                        if not was_mix and not was_aj and self.page == ev and not self.browser_open:
                             subs = self.subs_for(ev)
                             self.sub_idx[ev] = (self.cur_sub(ev) + 1) % max(1, len(subs))
                             self.show_hud(f"{ev} {self.sub_idx[ev] + 1}/{len(subs)} {subs[self.sub_idx[ev]]}", 1.1)
@@ -3771,13 +3973,24 @@ class StarfishApp:
             if "SAVE_BTN" in self.btn_down and "SAVE_BTN" not in pressed:
                 self.settings_hold_since = None
                 self.settings_hold_fired = False
-            # v17: Short-release ARP opens/cycles ARP page cleanly (long-press latches/exits)
+            # v18: Short-release ARP cleanly overrides overlays & opens/cycles ARP page
             if "ARP_BTN" in self.btn_down and "ARP_BTN" not in pressed:
                 if self.arp_hold_since is not None and not self.arp_hold_fired:
                     was_mix = self.mixer_open
+                    was_aj = self.autojam_mode
                     self.mixer_open = False
-                    self.autojam_mode = False
-                    if not was_mix and self.page == "ARP" and not self.browser_open:
+                    if self.autojam_mode:
+                        self.exit_autojam(to_page="ARP", msg="ARP")
+                    if self.kb_mode or self.chord_mode or self.notes_mode or self.perform_mode:
+                        self.kb_mode = False
+                        self.chord_mode = False
+                        self.notes_mode = False
+                        self.perform_mode = False
+                        self.perform_fx = 0
+                        self.perform_held_pads.clear()
+                        self.set_param(P_PERF_FX, 0.0)
+                        self._release_pad_synth_notes()
+                    if not was_mix and not was_aj and self.page == "ARP" and not self.browser_open:
                         subs = self.subs_for("ARP")
                         self.sub_idx["ARP"] = (self.cur_sub("ARP") + 1) % max(1, len(subs))
                         self.show_hud(f"ARP {self.sub_idx['ARP'] + 1}/{len(subs)} {subs[self.sub_idx['ARP']]}", 1.0)
@@ -3945,6 +4158,9 @@ class StarfishApp:
                             self.ui["view_bar"] = vb
                             self.ui["bar_view"] = 1  # pin automatically when manually stepping bars
                             self.show_hud(f"VIEW BAR {vb + 1}/4 (PIN)", 0.9)
+                        elif self.page == "FX" and not self.browser_open and not self.mixer_open:
+                            self.fx_target = (self.fx_target + (1 if ev == "right" else -1)) % 3
+                            self.show_hud(f"FX TARGET: {TRACK_NAMES[self.fx_target]}", 1.0)
                         else:
                             self.jump_bank(1 if ev == "right" else -1)
             self.nav_down = nav
@@ -4187,7 +4403,11 @@ class StarfishApp:
             bname = n.BUTTONS.get(btn)
             led = n.LEDS.get(bname) if bname else None
             if led is not None:
-                leds[led] = n.led_byte(cs if d_idx == self.sel_drum else cb, n.BRIGHT if d_idx == self.sel_drum else n.DIM)
+                # v18: 8 vertical column buttons OFF completely when SEQ is not active
+                if self.page == "SEQ":
+                    leds[led] = n.led_byte(cs if d_idx == self.sel_drum else cb, n.BRIGHT if d_idx == self.sel_drum else n.DIM)
+                else:
+                    leds[led] = 0
         # v15: GROUP A-D ALL GREEN when active, RED when muted!
         g_palette = (cp, cp, cp, cp)
         for btn, t_idx in self.mute_map.items():
@@ -4664,18 +4884,35 @@ class StarfishApp:
         st.autojam_mode = 1 if self.autojam_mode else 0
         st.autojam_scene = int(self.autojam_scene) & 15
         st.autojam_phase = int(self.autojam_phase) & 3
-        st.autojam_energy = float(self.autojam_knobs["energy"])
-        st.autojam_density = float(self.autojam_knobs["density"])
-        st.autojam_evolve = float(self.autojam_knobs["evolve"])
-        st.autojam_space = float(self.autojam_knobs["space"])
-        st.autojam_harmony = float(self.autojam_knobs["harmony"])
-        st.autojam_movement = float(self.autojam_knobs["movement"])
-        st.autojam_glitch = float(self.autojam_knobs["glitch"])
-        st.autojam_vis = float(self.autojam_knobs["vis"])
         st.autojam_bar_prog = float(max(0.0, min(1.0, self.autojam_bar_prog)))
+        st.autojam_energy = float(max(0.0, min(1.0, (self.autojam_knobs["melody"] + self.autojam_knobs["density"] + self.autojam_knobs["mood"]) / 300.0)))
+        st.autojam_density = float(self.autojam_knobs["density"])
+        st.autojam_evolve = float(self.autojam_knobs["mutate"])
+        st.autojam_space = float(self.autojam_knobs["space"])
+        st.autojam_harmony = float(self.autojam_knobs["mood"])
+        st.autojam_movement = float(self.autojam_knobs["feel"])
+        st.autojam_glitch = float(self.autojam_knobs["drums"])
+        st.autojam_vis = float(self.vis_intens)
         st.undo_depth = len(self.undo_stack)
         st.redo_depth = len(self.redo_stack)
         st.strip_touch_active = 1 if self.strip_touch_active else 0
+        # v18 fields
+        st.fx_target = int(self.fx_target) % 3
+        ap_idx = int(self.ui.get("arp_preset", -1))
+        pp_idx = int(self.ui.get("prog_preset", -1))
+        ap_nm = str(self.presets[ap_idx % len(self.presets)].get("name", "")) if (ap_idx >= 0 and self.presets) else ""
+        pp_nm = str(self.presets[pp_idx % len(self.presets)].get("name", "")) if (pp_idx >= 0 and self.presets) else ""
+        st.arp_preset_name = _cstr(ap_nm, 24)
+        st.prog_preset_name = _cstr(pp_nm, 24)
+        st.autojam_drums_pct = int(round(self.autojam_knobs["drums"]))
+        for si in range(4):
+            st.autojam_stems[si] = float(max(0.0, min(1.0, self.autojam_stems[si])))
+        r_nm = ROOT_NAMES[int(self.ui.get("root", 0)) % 12]
+        sc_nm = SCALE_NAMES[int(self.ui.get("scale", 2)) % len(SCALE_NAMES)][:6]
+        ps_nm = PROG_STYLES[int(self.ui.get("prog_style", 0)) % len(PROG_STYLES)][:10]
+        ch_nm = self.autojam_last_chord[:8] if self.autojam_last_chord else ""
+        info_s = f"{r_nm} {sc_nm} | {ps_nm}" + (f" | {ch_nm}" if ch_nm else "")
+        st.autojam_key_info = _cstr(info_s, 32)
         return st
 
 
@@ -4706,8 +4943,8 @@ def main():
 
     nimh = load_demo()
     lib = ctypes.CDLL(so_path)
-    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 14:
-        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v14). Re-upload & rebuild via GitHub Actions.")
+    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 15:
+        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v15). Re-upload & rebuild via GitHub Actions.")
         sys.exit(1)
 
     lib.mp_set_gain.argtypes = (ctypes.c_float,)
