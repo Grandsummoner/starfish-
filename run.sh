@@ -80,6 +80,23 @@ clear_fbs
 unblank_fbs
 
 mkdir -p "$HERE/results"
-echo "[STARFISH] Starting dual-screen synth (hold FILE 1.5s or Ctrl-C to quit)..."
+echo "[STARFISH] Starting dual-screen synth (hold FILE 1.5s for SYSTEM MENU, or Ctrl-C to quit)..."
 # Do NOT use exec here — bash must stay alive so trap restore_maschine runs on exit!
-python3 "$HERE/starfish_mplus.py" --stats 10 --log "$HERE/results/starfish-run.log" "$@" || true
+while true; do
+  set +e
+  python3 "$HERE/starfish_mplus.py" --stats 10 --log "$HERE/results/starfish-run.log" "$@"
+  RC=$?
+  set -e
+  if [ "$RC" -eq 42 ]; then
+    echo "[STARFISH] Restarting..."
+    unblank_fbs
+    sleep 0.3
+    continue
+  fi
+  if [ "$RC" -eq 43 ]; then
+    echo "[STARFISH] Shutting down Maschine+..."
+    sync || true
+    systemctl poweroff || poweroff || true
+  fi
+  break
+done

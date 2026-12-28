@@ -19,6 +19,10 @@
 
 #ifndef NO_ALSA
 #include <alsa/asoundlib.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
 #endif
 
 #ifndef M_PI
@@ -103,10 +107,10 @@ enum {
     P_FEEDBACK    = 43, /* 0..95 */
     P_SPACE_ERA   = 44, /* 0=PLATE 1=HALL 2=COSMOS 3=ARENA 4=FREEZE */
     P_SAT_MODE    = 45, /* 0=SOFT 1=TUBE 2=HARD 3=OFF */
-    P_GATE_SHAPE  = 46, /* 0..11 */
+    P_GATE_SHAPE  = 46, /* 0..19 */
     P_GATE_DEPTH  = 47, /* 0..100 */
     P_GATE_SMOOTH = 48, /* 0..90 */
-    P_GATE_RATE   = 49, /* 0=1/8 1=1/16 2=1/16T 3=1/32 */
+    P_GATE_RATE   = 49, /* 0=1/2 1=1/4 2=3/16D 3=1/8 4=1/8T 5=1/16 6=1/16T 7=1/32 */
     P_TILT        = 50, /* -7..7 */
     P_WIDTH       = 51, /* 0..200 */
     P_PUNCH       = 52, /* 0..100 */
@@ -223,8 +227,8 @@ typedef struct {
     float bp_s1, bp_s2;
 } DrumHit;
 
-/* Trance gate 16-step patterns matching Python GATE_SHAPES[12] */
-static const float GATE_PATS[12][16] = {
+/* Trance Gate 16-step patterns matching Python GATE_SHAPES[20] (v19: +8 IDM/Euclid/Poly shapes) */
+static const float GATE_PATS[20][16] = {
     {1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1}, /* 0 OFF */
     {0,0.35f,0.85f,1, 0,0.35f,0.85f,1, 0,0.35f,0.85f,1, 0,0.35f,0.85f,1}, /* 1 1/16 PMP */
     {1,0,1,1, 0,1,1,0, 1,0,1,1, 0,1,0,1}, /* 2 TRANCE 1 */
@@ -236,7 +240,15 @@ static const float GATE_PATS[12][16] = {
     {0,0,1,1, 0,0,1,1, 0,0,1,1, 0,0,1,1}, /* 8 OFFBEAT */
     {1,0,1,0, 1,0,0,1, 1,0,1,0, 1,0,0,1}, /* 9 GALLOP */
     {0,1,0,1, 1,0,1,0, 0,1,1,0, 1,0,1,1}, /* 10 SYNCOP */
-    {1,1,1,0, 1,0,1,1, 1,1,0,1, 1,0,0,0}  /* 11 HLD CHOP */
+    {1,1,1,0, 1,0,1,1, 1,1,0,1, 1,0,0,0}, /* 11 HLD CHOP */
+    {1,0,1,0.3f, 0,1,1,0, 0.4f,0,1,0, 1,1,0.2f,1}, /* 12 IDM GLIT */
+    {1,0,0,1, 0,0,1,0, 0,1,0,0, 1,0,0,0}, /* 13 EUC 5/16 */
+    {1,0,1,0, 1,0,0,1, 0,1,0,1, 0,1,0,0}, /* 14 EUC 7/16 */
+    {0.06f,0.18f,0.42f,0.95f, 0,0.20f,0.52f,1, 0.08f,0.25f,0.60f,1, 0,0.30f,0.72f,1}, /* 15 REV SWEL */
+    {1,0,0,0, 0.7f,0,1,0, 0,0.45f,0,1, 0,0,0.85f,0}, /* 16 SCATTER */
+    {0,0,1,0, 0.55f,0,0.25f,0, 0,0,1,0, 0.65f,0,0.35f,0.15f}, /* 17 DUB CHOP */
+    {1,0.2f,1,0, 0.85f,0,1,0.4f, 1,0,0.7f,1, 0,1,0.25f,0.9f}, /* 18 ACID SQ */
+    {1,0,0,0.8f, 0,1,0.65f,0, 0,1,0,0.9f, 1,0,0.6f,0}  /* 19 POLY 3:4 */
 };
 
 /* Chord interval tables (semitones above root) for ENG_CHORD */
@@ -608,7 +620,7 @@ static void init_default_params(void) {
     g_params[P_GATE_SHAPE]  = 0.0f;
     g_params[P_GATE_DEPTH]  = 80.0f;
     g_params[P_GATE_SMOOTH] = 25.0f;
-    g_params[P_GATE_RATE]   = 1.0f;
+    g_params[P_GATE_RATE]   = 5.0f;
     g_params[P_TILT]        = 0.0f;
     g_params[P_WIDTH]       = 100.0f;
     g_params[P_PUNCH]       = 20.0f;
@@ -863,10 +875,11 @@ static void render_block(float *out_lr, int frames) {
     int sat_mode = ((int)g_params[P_SAT_MODE]) & 3;
     float drive_base = 1.0f + (g_params[P_DRIVE] / 100.0f) * 3.8f;
 
-    int gate_shape = ((int)g_params[P_GATE_SHAPE]) % 12;
+    int gate_shape = ((int)g_params[P_GATE_SHAPE]) % 20;
+    if (gate_shape < 0) gate_shape += 20;
     float gate_dep_base = clampf(g_params[P_GATE_DEPTH] / 100.0f, 0.0f, 1.0f);
     float gate_smooth = clampf(g_params[P_GATE_SMOOTH] / 90.0f, 0.0f, 1.0f);
-    int gate_rate = ((int)g_params[P_GATE_RATE]) & 3;
+    int gate_rate = ((int)g_params[P_GATE_RATE]) & 7;
 
     float synth_lvl = clampf(g_params[P_SYNTH_LVL] / 100.0f, 0.0f, 1.0f);
     float prog_lvl  = clampf(g_params[P_PROG_LVL] / 100.0f, 0.0f, 1.0f);
@@ -933,8 +946,8 @@ static void render_block(float *out_lr, int frames) {
         g_perf_prev = perf_fx;
     }
 
-    /* Gate step frequency synced to BPM (1/8, 1/16, 1/16T, 1/32) */
-    static const float GATE_MULT[4] = {0.5f, 1.0f, 1.5f, 2.0f};
+    /* Gate step frequency synced to BPM (1/2, 1/4, 3/16D, 1/8, 1/8T, 1/16, 1/16T, 1/32) */
+    static const float GATE_MULT[8] = {0.125f, 0.25f, 0.333333f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f};
     float gate_step_hz = (bpm / 60.0f) * 4.0f * GATE_MULT[gate_rate];
     float gate_slew = 1.0f - expf(-1.0f / ((0.0015f + gate_smooth * 0.045f) * SAMPLE_RATE));
 
@@ -1935,6 +1948,27 @@ static void *audio_loop(void *arg) {
     }
     snd_pcm_prepare(pcm);
 
+    /* v20: Opt-in Nightjar-style UDP stereo PCM output (48kHz S16_LE) to DAW/PC over LAN.
+       Set MP_NET_AUDIO_HOST=<ip> (optional MP_NET_AUDIO_PORT=4010). Zero CPU when unset. */
+    int net_fd = -1;
+    struct sockaddr_in net_addr;
+    memset(&net_addr, 0, sizeof(net_addr));
+    const char *net_host = getenv("MP_NET_AUDIO_HOST");
+    if (net_host && net_host[0]) {
+        const char *port_s = getenv("MP_NET_AUDIO_PORT");
+        int net_port = (port_s && port_s[0]) ? atoi(port_s) : 4010;
+        if (net_port < 1 || net_port > 65535) net_port = 4010;
+        net_fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (net_fd >= 0) {
+            net_addr.sin_family = AF_INET;
+            net_addr.sin_port = htons((uint16_t)net_port);
+            if (inet_pton(AF_INET, net_host, &net_addr.sin_addr) != 1) {
+                close(net_fd);
+                net_fd = -1;
+            }
+        }
+    }
+
     float fbuf[BLOCK_FRAMES * 2];
     int16_t sbuf[BLOCK_FRAMES * 2];
     while (g_running) {
@@ -1942,6 +1976,10 @@ static void *audio_loop(void *arg) {
         render_block(fbuf, BLOCK_FRAMES);
         for (int i = 0; i < BLOCK_FRAMES * 2; i++) {
             sbuf[i] = (int16_t)clampf(fbuf[i] * 32767.0f, -32768.0f, 32767.0f);
+        }
+        if (net_fd >= 0) {
+            (void)sendto(net_fd, sbuf, sizeof(sbuf), MSG_DONTWAIT,
+                         (const struct sockaddr *)&net_addr, sizeof(net_addr));
         }
         uint64_t dt = now_us() - t0;
         if (dt > g_worst_us) g_worst_us = (uint32_t)dt;
@@ -1953,6 +1991,7 @@ static void *audio_loop(void *arg) {
             snd_pcm_recover(pcm, (int)wrote, 1);
         }
     }
+    if (net_fd >= 0) close(net_fd);
     snd_pcm_drop(pcm);
     snd_pcm_close(pcm);
     return NULL;
@@ -2335,6 +2374,14 @@ void mp_get_meters(float *out_6) {
 void mp_set_track_mute(int mask) {
     pthread_mutex_lock(&g_lock);
     g_mute_mask = mask & 0x0F;
+    pthread_mutex_unlock(&g_lock);
+}
+
+void mp_set_drum_mute(int mask) {
+    pthread_mutex_lock(&g_lock);
+    for (int v = 0; v < DRUM_VOICES; v++) {
+        g_drum_mute[v] = (mask & (1 << v)) ? 1 : 0;
+    }
     pthread_mutex_unlock(&g_lock);
 }
 
