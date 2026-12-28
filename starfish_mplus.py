@@ -361,6 +361,7 @@ NI_LED_FALLBACK = {
     "LED_FUCHSIA": 16, "LED_ROSE": 16, "LED_WHITE": 17,
 }
 GROUP_LED_COLORS = ("LED_CYAN", "LED_ORANGE", "LED_PURPLE", "LED_GREEN")
+GROUP_E_ALIASES = ("GROUP_E", "GROUPE", "GRP_E", "GROUP_5", "E")
 FIXED_VEL_ALIASES = ("FIXED_VEL", "FIXED_VELOCITY", "FIX_VEL", "FIX_VELOCITY", "FIXEDVEL", "FIXED")
 MIXER_ALIASES = ("MIXER", "MIX", "CHANNEL_MIX", "MIXER_VIEW")
 VOLUME_ALIASES = ("VOLUME", "VOL", "MASTER_VOL", "MST_VOL")
@@ -1369,6 +1370,8 @@ class StarfishApp:
             b = btn_upper.get(k.upper())
             if b is not None and b not in self.button_map and b not in self.vert_map and b not in self.mute_map:
                 self.mute_map[b] = v
+        self.group_e_bits = [b for b in (btn_upper.get(k) for k in GROUP_E_ALIASES)
+                             if b is not None and b not in self.button_map and b not in self.vert_map and b not in self.mute_map]
         self.fixed_vel_bits = [b for b in (btn_upper.get(k) for k in FIXED_VEL_ALIASES) if b is not None]
         self.mixer_bits = [b for b in (btn_upper.get(k) for k in MIXER_ALIASES) if b is not None]
         self.vol_bits = [b for b in (btn_upper.get(k) for k in VOLUME_ALIASES) if b is not None]
@@ -1446,6 +1449,7 @@ class StarfishApp:
         self.notes_var = 0
         self.notes_sched_q = []
         self.notes_pad_extra = {}
+        self.notes_last_label = ""
 
         self.params = {
             P_OSC_WAVE: 0.0, P_UNISON: 3.0, P_DETUNE: 28.0, P_PW: 50.0,
@@ -2008,7 +2012,7 @@ class StarfishApp:
                 self.apply_preset(int(a) % len(self.presets))
 
     def _build_notes_mode_midi(self, pnum):
-        """v21 NOTES mode: Row 1 (SCENE) & Row 2 (PATTERN) give two distinct 16-pad harmonized sets."""
+        """v22 NOTES mode: Bass mixed harmoniously across audible C2..C4 (MIDI 36..60); melody follows scale."""
         root = int(self.ui.get("root", 0)) % 12
         sc_idx = int(self.ui.get("scale", 2)) % 12
         sc = OG_SCALES[0] if sc_idx == 0 else OG_SCALES[max(0, min(10, sc_idx - 1))]
@@ -2016,33 +2020,45 @@ class StarfishApp:
         col = pnum % 4
         alt = (self.notes_var == 1)
         if col == 0:
-            # 4 vertical pads = 4 harmonized bass roots (Row 2 shifts to complementary 5th/3rd inversions)
-            if alt:
-                inv = sc[(row * 2) % len(sc)]
-                return max(24, min(96, 36 + max(-1, self.octave) * 12 + root + inv + (row // 2) * 12))
-            return max(24, min(96, 24 + (row + max(-1, self.octave)) * 12 + root))
-        # Remaining 12 pads = harmonized melody set A (SCENE) or upper-harmony set B (PATTERN)
+            # Mix bass degrees across rows (never sub-audible below C2 / MIDI 36!)
+            bass_deg = (2, 4, 5, 6)[row] if alt else (0, 3, 4, 0)[row]
+            di = bass_deg % len(sc)
+            oct_base = 48 if row in (1, 2, 3) else 36
+            midi = oct_base + root + sc[di]
+            while midi < 36:
+                midi += 12
+            while midi > 60:
+                midi -= 12
+            return midi
+        # Remaining 12 pads = harmonized melody set A (ROW1) or upper-harmony set B (ROW2)
         mel_idx = row * 3 + (col - 1) + (2 if alt else 0)
         oct_i = mel_idx // len(sc)
         deg_i = mel_idx % len(sc)
-        base_oct = 60 + (self.octave + (1 if alt and row >= 2 else 0)) * 12
-        return max(36, min(108, base_oct + root + sc[deg_i] + oct_i * 12))
+        midi = 60 + root + sc[deg_i] + oct_i * 12
+        while midi > 96:
+            midi -= 12
+        return max(36, midi)
+
+    def _notes_event_label(self, midi, is_bass):
+        nm = f"{ROOT_NAMES[midi % 12]}{(midi // 12) - 1}"
+        v = int(self.notes_var) & 7
+        tag = ("", " ALT", " OCT", " 5TH", " STRUM", " CHRD", " RIFF", " OCTBS")[v]
+        return f"{'BASS ' if is_bass and v in (0, 1) else ''}{nm}{tag}"[:24]
 
     def _build_notes_events(self, pnum, base_vel):
-        """v21: Build (offset_s, midi, vel, dur_s) note list for active NOTES variation (0..7)."""
+        """v22: Build (offset_s, midi, vel, dur_s) note list for active NOTES variation (0..7), bass >= C2."""
         root_m = self._build_notes_mode_midi(pnum)
         v = int(self.notes_var) & 7
         sc_idx = int(self.ui.get("scale", 2)) % 12
         sc = OG_SCALES[0] if sc_idx == 0 else OG_SCALES[max(0, min(10, sc_idx - 1))]
         root_pc = int(self.ui.get("root", 0)) % 12
         def sc_step(base, semis_up):
-            # Find nearest scale degree above base
             rel = (base - root_pc) % 12
             idx = min(range(len(sc)), key=lambda i: abs(sc[i] - rel))
             ni = idx + semis_up
             oct_d = ni // len(sc)
             di = ni % len(sc)
-            return max(24, min(108, base - rel + sc[di] + oct_d * 12))
+            return max(36, min(108, base - rel + sc[di] + oct_d * 12))
         n3 = sc_step(root_m, 2)
         n5 = sc_step(root_m, 4)
         n7 = sc_step(root_m, 6)
@@ -2074,11 +2090,12 @@ class StarfishApp:
                 (0.09, n3, int(vel * 0.88), 0.14),
                 (0.18, n5, int(vel * 0.96), 0.0),
             ]
-        # v == 7: MUTE: Octave Bass Bounce + 5th
-        b_lo = max(24, root_m - 12)
+        # v == 7: MUTE: Audible Octave Bass Bounce + 5th (never below MIDI 36 C2!)
+        b_lo = root_m - 12 if root_m >= 48 else root_m
+        b_hi = min(96, b_lo + 12)
         return [
             (0.00, b_lo, int(vel * 0.95), 0.18),
-            (0.14, root_m, int(vel * 0.84), 0.18),
+            (0.14, b_hi, int(vel * 0.84), 0.18),
             (0.28, n5, int(vel * 0.74), 0.0),
         ]
 
@@ -2432,7 +2449,11 @@ class StarfishApp:
     def enter_autojam(self):
         self._push_undo()
         self.autojam_prev_page = self.page
-        self.autojam_saved_mute_mask = None
+        # v22: Save mute mask; UI shows A/B/C RED (muted) & D optional Drums; DSP keeps Track 0 unmuted for Pad Mode voice!
+        self.autojam_saved_mute_mask = int(self.mute_mask)
+        self.mute_mask = 0x0F
+        if hasattr(self.lib, "mp_set_track_mute"):
+            self.lib.mp_set_track_mute(0x06 | (self.mute_mask & 8))
         self.autojam_mode = True
         self.mixer_open = False
         self.browser_open = False
@@ -2458,7 +2479,7 @@ class StarfishApp:
         self.autojam_next_mel_t = now + 0.14
         self.autojam_next_chord_t = now
         self.autojam_chord_step = 0
-        self.show_hud("PAD VISUALS (4D: VOICE)", 1.3)
+        self.show_hud("PAD MODE ON (E:EXIT  D:DRMS)", 1.3)
 
     def exit_autojam(self, to_page=None, msg="PAD VISUALS OFF"):
         self._stop_autojam_voices()
@@ -3393,10 +3414,11 @@ class StarfishApp:
                         ("CHAOS", "ui", "rand_chaos", 20, 100, "%"),
                         ("BANK X", "ui", "save_slot", 0, BANK_X_SLOTS - 1, "SL")]
             if sub == 3:
+                # v22: PAN MODE & LIM MODE moved to MIXER 2/3 (MASTER BUS); replaced with OUT TRIM & BT MODE
                 return [("SYNTH CH", "ui", "midi_synth_ch", 0, 16, "CH"),
                         ("DRUM CH", "ui", "midi_drum_ch", 0, 16, "CD"),
-                        ("PAN MODE", "ui", "pan_mode", 0, 2, "PMD"),
-                        ("LIM MODE", "ui", "lim_mode", 0, 2, "LMD")]
+                        ("OUT TRIM", "ui", "out_mode", 0, len(OUT_MODES) - 1, "OM"),
+                        ("BT MODE", "ui", "bt_mode", 0, 3, "BT")]
             return [("ROOT", "ui", "root", 0, 11, "RK"),
                     ("SCALE", "ui", "scale", 0, len(SCALE_NAMES) - 1, "SC"),
                     ("MST TUNE", "ui", "master_tune", -12, 12, "SM"),
@@ -3416,13 +3438,33 @@ class StarfishApp:
                     ("AUTO ARM", "ui", "rec_auto_arm", 0, 1, "OF"),
                     ("REC MODE", "ui", "rec_quant", 0, 1, "RM"),
                     ("METRO", "ui", "metro_on", 0, 1, "OF")]
-        # Dedicated M+ MIXER overlay (sub 0: K1-K4 levels, K5-K8 sends+duck; sub 1: ARP/PROG voice setup)
-        # v21: MIXER 1/2 Screen 1 (K1-K4) = Drum Ducking; Screen 2 (K5-K8) = Visual Stage!
+        # v22: 3-page MIXER (0=LEVELS, 1=MASTER BUS, 2=DRUM DUCK)
         if page == "MIXER":
+            return [("SYNTH LVL", "p", P_SYNTH_LVL, 0, 100, "%"),
+                    ("ARP LVL", "ui", "arp_lvl", 0, 100, "%"),
+                    ("PROG LVL", "ui", "prog_lvl", 0, 100, "%"),
+                    ("DRM LVL", "p", P_DRUM_LVL, 0, 100, "%")]
+        if page == "MIXER_BUS_L":
+            return [("TILT EQ", "ui", "tilt", -7, 7, "TQ"),
+                    ("M/S WIDTH", "ui", "width", 0, 200, "%"),
+                    ("PUNCH", "ui", "punch", 0, 100, "%"),
+                    ("PATCH GN", "ui", "gain_db", -12, 12, "DB")]
+        if page == "MIXER_BUS_R":
+            max_pr = max(0, len(self.presets) - 1)
+            return [("PAN MODE", "ui", "pan_mode", 0, 2, "PMD"),
+                    ("LIM MODE", "ui", "lim_mode", 0, 2, "LMD"),
+                    ("ARP PRST", "ui", "arp_preset", -1, max_pr, "PRST"),
+                    ("PROG PRST", "ui", "prog_preset", -1, max_pr, "PRST")]
+        if page == "MIXER_DUCK_L":
             return [("DUCK AMT", "ui", "duck_amt", 0, 100, "%"),
                     ("DUCK SRC", "ui", "duck_src", 0, 3, "DS"),
                     ("DUCK REL", "ui", "duck_rel", 60, 480, "MS"),
                     ("DRM BUS", "ui", "drm_bus", 0, 3, "DBU")]
+        if page == "MIXER_DUCK_R":
+            return [("ARP CUT", "ui", "arp_cutoff", 0, 100, "%"),
+                    ("ARP DEC", "ui", "arp_decay", 10, 150, "%"),
+                    ("PROG CUT", "ui", "prog_cutoff", 0, 100, "%"),
+                    ("PROG DEC", "ui", "prog_decay", 10, 150, "%")]
         if page == "MIXER_SEND":
             return [("DUCK AMT", "ui", "duck_amt", 0, 100, "%"),
                     ("DUCK SRC", "ui", "duck_src", 0, 3, "DS"),
@@ -3470,7 +3512,9 @@ class StarfishApp:
         if self.autojam_mode:
             return self.subpage_knobs("AUTOJAM_R", 0)
         if self.mixer_open and self.mixer_sub == 1:
-            return self.subpage_knobs("MIXER_VOICES_R", 0)
+            return self.subpage_knobs("MIXER_BUS_R", 0)
+        if self.mixer_open and self.mixer_sub == 2:
+            return self.subpage_knobs("MIXER_DUCK_R", 0)
         if self.chord_mode:
             return self.subpage_knobs("CHORD", 0)
         if self.page == "SEQ" and not self.browser_open:
@@ -3606,7 +3650,7 @@ class StarfishApp:
         if self.autojam_mode:
             k14_page = "AUTOJAM_L"
         elif self.mixer_open:
-            k14_page = "MIXER_VOICES_L" if self.mixer_sub == 1 else "MIXER"
+            k14_page = ("MIXER", "MIXER_BUS_L", "MIXER_DUCK_L")[self.mixer_sub % 3]
         else:
             k14_page = self.page
         specs = self.subpage_knobs(k14_page, 0 if (self.mixer_open or self.autojam_mode) else self.cur_sub()) if knob < 4 else self.active_k58()
@@ -3888,6 +3932,8 @@ class StarfishApp:
             for btn, t_idx in self.mute_map.items():
                 if _bit_set(d, btn):
                     pressed.add(f"MUTE_{t_idx}")
+            if any(_bit_set(d, b) for b in self.group_e_bits):
+                pressed.add("GROUP_E")
             if any(_bit_set(d, b) for b in self.fixed_vel_bits):
                 pressed.add("FIXED_VEL")
             if any(_bit_set(d, b) for b in self.mixer_bits):
@@ -3960,7 +4006,7 @@ class StarfishApp:
                                 and bbit not in self.notes_bits and bbit not in self.pitch_bits \
                                 and bbit not in self.mod_bits and bbit not in self.swing_bits \
                                 and bbit not in self.save_bits and bbit not in self.undo_bits \
-                                and bbit not in self.redo_bits:
+                                and bbit not in self.redo_bits and bbit not in self.group_e_bits:
                             if bname not in ("PAD_MODE", "KEYBOARD", "PLAY", "STOP", "RESTART", "RECORD", "REC", "ERASE", "LOCK", "LEFT", "RIGHT", "FILE"):
                                 if bname not in self.btn_down:
                                     self.unknown_btn_logs += 1
@@ -4137,14 +4183,14 @@ class StarfishApp:
                         self.arp_hold_fired = False
                     elif ev == "MIXER":
                         if self.shift_down and self.mixer_open:
-                            self.mixer_sub = 1 - self.mixer_sub
-                            self.show_hud("MIXER: VOICES" if self.mixer_sub else "MIXER: LEVELS & SENDS", 1.0)
+                            self.mixer_sub = (self.mixer_sub + 1) % 3
+                            self.show_hud(("MIXER 1/3: LEVELS", "MIXER 2/3: MASTER BUS", "MIXER 3/3: DRUM DUCK")[self.mixer_sub], 1.0)
                         else:
                             self.mixer_open = not self.mixer_open
                             if self.mixer_open:
                                 self.autojam_mode = False
                                 self.browser_open = False
-                                self.show_hud("MIXER (4D PUSH: VOICES)", 1.0)
+                                self.show_hud("MIXER 1/3 (4D: BUS/DUCK)", 1.0)
                             else:
                                 self.show_hud("MIXER OFF", 0.9)
                     elif ev == "FIXED_VEL":
@@ -4182,20 +4228,33 @@ class StarfishApp:
                                 self.lib.mp_trigger_drum(d_idx, 112 if self.fixed_vel else 96)
                                 self.show_hud(f"DRUM {d_idx + 1}: {self.drum_names[d_idx]}", 0.9)
                         # v21: Disabled everywhere else (except SEQ & NOTES)!
+                    elif ev == "GROUP_E":
+                        # v22: GROUP E toggles standalone Pad Mode (mutes A/B/C, D drums optional!)
+                        if self.autojam_mode:
+                            self.exit_autojam()
+                        else:
+                            self.enter_autojam()
                     elif ev.startswith("MUTE_"):
                         t_idx = int(ev.split("_")[1]) & 3
-                        if self.erase_down:
+                        if self.autojam_mode:
+                            # v22: In Pad Mode, A/B/C stay forced muted (RED); only D (Drums) toggles freely!
+                            if t_idx == 3:
+                                self.mute_mask ^= (1 << 3)
+                                if hasattr(self.lib, "mp_set_track_mute"):
+                                    self.lib.mp_set_track_mute(0x06 | (self.mute_mask & 8))
+                                is_muted = bool(self.mute_mask & 8)
+                                self.show_hud(f"PAD DRUMS {'MUTED' if is_muted else 'ON'}", 0.9)
+                            else:
+                                self.show_hud(f"{TRACK_NAMES[t_idx]} MUTED (E:EXIT)", 0.85)
+                        elif self.erase_down:
                             self.erase_used_combo = True
                             self._erase_group(t_idx)
                         elif self.shift_down and t_idx in (0, 1, 2):
                             self.fx_target = t_idx
                             self.mixer_open = False
-                            if self.autojam_mode:
-                                self.exit_autojam(to_page="FX", msg=f"FX TARGET: {TRACK_NAMES[t_idx]}")
-                            else:
-                                self.page = "FX"
-                                self.browser_open = False
-                                self.show_hud(f"FX TARGET: {TRACK_NAMES[t_idx]}", 1.0)
+                            self.page = "FX"
+                            self.browser_open = False
+                            self.show_hud(f"FX TARGET: {TRACK_NAMES[t_idx]}", 1.0)
                         else:
                             self.mute_mask ^= (1 << t_idx)
                             if hasattr(self.lib, "mp_set_track_mute"):
@@ -4525,8 +4584,8 @@ class StarfishApp:
                             self.lib.mp_set_playing(1 if self.playing else 0)
                             self.show_hud("AUTO-JAM PLAY" if self.playing else "AUTO-JAM PAUSE", 0.9)
                         elif self.mixer_open:
-                            self.mixer_sub = 1 - self.mixer_sub
-                            self.show_hud("MIXER: VOICES" if self.mixer_sub else "MIXER: LEVELS & SENDS", 1.0)
+                            self.mixer_sub = (self.mixer_sub + 1) % 3
+                            self.show_hud(("MIXER 1/3: LEVELS", "MIXER 2/3: MASTER BUS", "MIXER 3/3: DRUM DUCK")[self.mixer_sub], 1.0)
                         elif self.page == "SAVE" and self.save_bank_x_only:
                             self.save_bank_x_slot(int(self.ui["save_slot"]))
                             self.save_bank_x_only = False
@@ -4578,6 +4637,9 @@ class StarfishApp:
                             self.ui["view_bar"] = vb
                             self.ui["bar_view"] = 1  # pin automatically when manually stepping bars
                             self.show_hud(f"VIEW BAR {vb + 1}/4 (PIN)", 0.9)
+                        elif self.mixer_open and not self.browser_open:
+                            self.mixer_sub = (self.mixer_sub + (1 if ev == "right" else -1)) % 3
+                            self.show_hud(("MIXER 1/3: LEVELS", "MIXER 2/3: MASTER BUS", "MIXER 3/3: DRUM DUCK")[self.mixer_sub], 1.0)
                         elif self.page == "FX" and not self.browser_open and not self.mixer_open:
                             self.fx_target = (self.fx_target + (1 if ev == "right" else -1)) % 3
                             self.show_hud(f"FX TARGET: {TRACK_NAMES[self.fx_target]}", 1.0)
@@ -4700,6 +4762,7 @@ class StarfishApp:
                                 midi = evs[0][1]
                                 self.notes_pad_map[pnum] = midi
                                 self.notes_pad_extra[pnum] = [m for _, m, _, _ in evs]
+                                self.notes_last_label = self._notes_event_label(midi, (pnum % 4) == 0)
                                 if self.ui["prog_style"] > 0 and int(self.ui["prog_mode"]) == 0:
                                     self.prog_key_trig_bar = (self.prog_key_trig_bar + 1) % max(4, int(self.ui["prog_bars"]))
                                 for off_s, nm, nv, dur_s in evs:
@@ -4888,13 +4951,26 @@ class StarfishApp:
             bname = n.BUTTONS.get(btn)
             led = n.LEDS.get(bname) if bname else None
             if led is not None:
-                muted = bool(self.mute_mask & (1 << t_idx))
-                if muted:
-                    leds[led] = n.led_byte(cr, n.BRIGHT)
-                elif self.page == "FX" and t_idx < 3 and t_idx == (self.fx_target % 3):
-                    leds[led] = n.led_byte(fx_tgt_cols[t_idx], fx_pulse)
+                if self.autojam_mode:
+                    # v22: Pad Mode forces A/B/C RED (muted); D Drums toggles GREEN/RED!
+                    if t_idx < 3:
+                        leds[led] = n.led_byte(cr, n.BRIGHT)
+                    else:
+                        leds[led] = n.led_byte(cr if (self.mute_mask & 8) else cp, n.BRIGHT)
                 else:
-                    leds[led] = n.led_byte(cp, n.BRIGHT if self.page != "FX" else n.DIM)
+                    muted = bool(self.mute_mask & (1 << t_idx))
+                    if muted:
+                        leds[led] = n.led_byte(cr, n.BRIGHT)
+                    elif self.page == "FX" and t_idx < 3 and t_idx == (self.fx_target % 3):
+                        leds[led] = n.led_byte(fx_tgt_cols[t_idx], fx_pulse)
+                    else:
+                        leds[led] = n.led_byte(cp, n.BRIGHT if self.page != "FX" else n.DIM)
+        for b in self.group_e_bits:
+            bname = n.BUTTONS.get(b)
+            led = n.LEDS.get(bname) if bname else None
+            if led is not None:
+                # v22: GROUP E default RED (DIM when off); GREEN (BRIGHT) when Pad Mode ON!
+                leds[led] = n.led_byte(cp, n.BRIGHT) if self.autojam_mode else n.led_byte(cr, n.DIM)
         for b in self.vol_bits:
             bname = n.BUTTONS.get(b)
             led = n.LEDS[bname] if (bname and bname in n.LEDS) else None
@@ -5125,7 +5201,7 @@ class StarfishApp:
         if self.autojam_mode:
             k14 = self.subpage_knobs("AUTOJAM_L", 0)
         elif self.mixer_open:
-            k14 = self.subpage_knobs("MIXER_VOICES_L" if self.mixer_sub == 1 else "MIXER", 0)
+            k14 = self.subpage_knobs(("MIXER", "MIXER_BUS_L", "MIXER_DUCK_L")[self.mixer_sub % 3], 0)
         else:
             k14 = self.subpage_knobs(self.page, st.sub_idx)
         k58 = self.active_k58()
@@ -5363,7 +5439,7 @@ class StarfishApp:
             st.active_notes[ai] = an_sorted[ai] if ai < len(an_sorted) else 0
         for li in range(4):
             st.lfo_tgt_all[li] = int(self.ui.get(tgt_keys[li], 0)) % len(LFO_TARGETS)
-        st.mixer_sub = int(self.mixer_sub) & 1
+        st.mixer_sub = int(self.mixer_sub) & 3
         st.synth_fx_send = float(self.ui.get("synth_fx_send", 100.0))
         st.arp_fx_send = float(self.ui.get("arp_fx_send", 60.0))
         st.prog_fx_send = float(self.ui.get("prog_fx_send", 40.0))
@@ -5397,15 +5473,30 @@ class StarfishApp:
         pp_nm = str(self.presets[pp_idx % len(self.presets)].get("name", "")) if (pp_idx >= 0 and self.presets) else ""
         st.arp_preset_name = _cstr(ap_nm, 24)
         st.prog_preset_name = _cstr(pp_nm, 24)
-        st.autojam_drums_pct = int(round(self.autojam_knobs["drums"]))
+        if self.notes_mode and not self.autojam_mode:
+            # v22: Reuse autojam scratch fields in zero-ABI-break fashion for live NOTES 4x4 GFX!
+            pmask = 0
+            for pad_i, is_dn in enumerate(self.pad_down):
+                if is_dn and pad_i < len(self.n.PAD_NUMBER):
+                    pn = self.n.PAD_NUMBER[pad_i] - 1
+                    if 0 <= pn < 16:
+                        pmask |= (1 << pn)
+            for pn in self.notes_pad_map:
+                if 0 <= pn < 16:
+                    pmask |= (1 << pn)
+            st.autojam_scene = int(self.notes_var) & 7
+            st.autojam_drums_pct = int(pmask)
+            st.autojam_key_info = _cstr(self.notes_last_label, 32)
+        else:
+            st.autojam_drums_pct = int(round(self.autojam_knobs["drums"]))
+            r_nm = ROOT_NAMES[int(self.ui.get("root", 0)) % 12]
+            sc_nm = SCALE_NAMES[int(self.ui.get("scale", 2)) % len(SCALE_NAMES)][:6]
+            ps_nm = PROG_STYLES[int(self.ui.get("prog_style", 0)) % len(PROG_STYLES)][:10]
+            ch_nm = self.autojam_last_chord[:8] if self.autojam_last_chord else ""
+            info_s = f"{r_nm} {sc_nm} | {ps_nm}" + (f" | {ch_nm}" if ch_nm else "")
+            st.autojam_key_info = _cstr(info_s, 32)
         for si in range(4):
             st.autojam_stems[si] = float(max(0.0, min(1.0, self.autojam_stems[si])))
-        r_nm = ROOT_NAMES[int(self.ui.get("root", 0)) % 12]
-        sc_nm = SCALE_NAMES[int(self.ui.get("scale", 2)) % len(SCALE_NAMES)][:6]
-        ps_nm = PROG_STYLES[int(self.ui.get("prog_style", 0)) % len(PROG_STYLES)][:10]
-        ch_nm = self.autojam_last_chord[:8] if self.autojam_last_chord else ""
-        info_s = f"{r_nm} {sc_nm} | {ps_nm}" + (f" | {ch_nm}" if ch_nm else "")
-        st.autojam_key_info = _cstr(info_s, 32)
         return st
 
 
