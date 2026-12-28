@@ -607,7 +607,7 @@ static void init_default_params(void) {
     g_params[P_GLIDE]       = 0.0f;
     g_params[P_AT_DEST]     = 0.0f;
     g_params[P_POLY_MAX]    = 8.0f;
-    g_params[P_PROG_LVL]    = 72.0f;
+    g_params[P_PROG_LVL]    = 46.0f;
     g_params[P_ARP_LVL]     = 80.0f;
     g_params[P_OSC_BAL]     = 35.0f;
     g_params[P_OSC2_SEMI]   = 0.0f;
