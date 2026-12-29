@@ -95,8 +95,19 @@ while true; do
   fi
   if [ "$RC" -eq 43 ]; then
     echo "[STARFISH] Shutting down Maschine+..."
+    trap - EXIT INT TERM
+    clear_fbs
     sync || true
-    systemctl poweroff || poweroff || true
+    systemctl --force --force poweroff 2>/dev/null \
+      || systemctl poweroff --no-block 2>/dev/null \
+      || /sbin/poweroff -f 2>/dev/null \
+      || /usr/sbin/poweroff -f 2>/dev/null \
+      || /sbin/shutdown -h now 2>/dev/null \
+      || poweroff 2>/dev/null \
+      || { echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; } \
+      || true
+    sleep 5
+    exit 0
   fi
   break
 done

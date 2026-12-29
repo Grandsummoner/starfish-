@@ -214,7 +214,7 @@ PAD_VIS_KNOBS = [
 # v21: 8 vertical radio variations in NOTES mode (0=SCENE..7=MUTE)
 NOTES_VAR_NAMES = ("ROW1 SNGL", "ROW2 ALT", "OCTAVE", "SOFT 5TH", "STRUM", "CHORD", "RIFF", "OCT BASS")
 SAVE_MODES = ("NEW", "OVRWRT")
-LFO_GATE_BAR_LABELS = ("8BAR", "4BAR", "2BAR", "1BAR", "1/2B", "1/4B")
+LFO_GATE_BAR_LABELS = ("1/4B", "1/2B", "1BAR", "2BAR", "4BAR", "8BAR")
 REC_BAR_OPTS = [1, 2, 4, 8, 16]
 REC_MODE_OPTS = ["QUANT", "FREE"]
 REC_SYNC_OPTS = ["IMMED", "BEAT", "BAR"]
@@ -1445,7 +1445,13 @@ class StarfishApp:
             "mood": 62.0,
         }
         self.pendulum_prev_signs = [1] * 21
+        self.vis_trig_state = [0] * 32
+        self.vis_trig_prev = [0.0] * 32
+        self.vis_trig_primed = False
+        self.autojam_saved_params = None
+        self.autojam_saved_preset = -1
         self._lfo_gate_last_bucket = -1
+        self._lfo_gate_origin = None
         self.notes_var = 0
         self.notes_sched_q = []
         self.notes_pad_extra = {}
@@ -2409,8 +2415,11 @@ class StarfishApp:
         self.vis_intens = int(max(20, min(100, vs)))
         self.vis_chaos = int(max(12, min(85, 16 + gl * 0.65)))
         self.pendulum_prev_signs = [1] * 21
+        self.vis_trig_state = [0] * 32
+        self.vis_trig_prev = [0.0] * 32
+        self.vis_trig_primed = False
         self._build_autojam_motif()
-        self.autojam_next_t = time.monotonic()
+        self.autojam_next_t = 0.0
         if not silent:
             self.show_hud(f"VIS {s_idx + 1}: {name[:14]}", 1.1)
 
@@ -2449,6 +2458,15 @@ class StarfishApp:
     def enter_autojam(self):
         self._push_undo()
         self.autojam_prev_page = self.page
+        # Save synth shaping params so Pad Mode can sculpt aggressively without permanently altering patch
+        self.autojam_saved_preset = int(self.preset_idx)
+        self.autojam_saved_params = {
+            pid: float(self.params.get(pid, 0.0))
+            for pid in (
+                P_F1_CUTOFF, P_F1_RES, P_ATK, P_DEC, P_SUS, P_REL,
+                P_REVERB, P_DELAY_MIX, P_DELAY_TIME, P_SHIMMER, P_CLOUD, P_FEEDBACK, P_SPREAD,
+            )
+        }
         # v22: Save mute mask; UI shows A/B/C RED (muted) & D optional Drums; DSP keeps Track 0 unmuted for Pad Mode voice!
         self.autojam_saved_mute_mask = int(self.mute_mask)
         self.mute_mask = 0x0F
@@ -2475,14 +2493,22 @@ class StarfishApp:
         self._apply_autojam_scene(self.autojam_scene, silent=True)
         now = time.monotonic()
         self.autojam_bar_start = now
-        self.autojam_next_t = now
+        self.autojam_next_t = 0.0
         self.autojam_next_mel_t = now + 0.14
         self.autojam_next_chord_t = now
         self.autojam_chord_step = 0
-        self.show_hud("PAD MODE ON (E:EXIT  D:DRMS)", 1.3)
+        self.show_hud("PAD MODE ON (PLAY / 4D:VOICE)", 1.3)
 
     def exit_autojam(self, to_page=None, msg="PAD VISUALS OFF"):
         self._stop_autojam_voices()
+        if self.autojam_saved_params is not None and int(self.preset_idx) == int(self.autojam_saved_preset):
+            for pid, pval in self.autojam_saved_params.items():
+                self.set_param(pid, pval)
+            self.ui["shimmer"] = float(self.autojam_saved_params.get(P_SHIMMER, self.ui.get("shimmer", 35.0)))
+            self.ui["cloud"] = float(self.autojam_saved_params.get(P_CLOUD, self.ui.get("cloud", 28.0)))
+            self.ui["feedback"] = float(self.autojam_saved_params.get(P_FEEDBACK, self.ui.get("feedback", 45.0)))
+            self.ui["spread"] = float(self.autojam_saved_params.get(P_SPREAD, self.ui.get("spread", 45.0)))
+        self.autojam_saved_params = None
         if self.autojam_saved_mute_mask is not None:
             self.mute_mask = int(self.autojam_saved_mute_mask)
             self.autojam_saved_mute_mask = None
@@ -2497,8 +2523,23 @@ class StarfishApp:
         self._push_undo()
         self.exit_autojam(to_page="SEQ", msg="EXIT > SEQ")
 
+    def _aj_fire(self, now, midi, vel, dur, stem=0, also=()):
+        """Play a single Pad Mode note (plus optional chord tones) strictly on Synth Track 0."""
+        m0 = max(32, min(96, int(midi)))
+        v0 = max(24, min(122, int(vel)))
+        d0 = max(0.08, min(3.8, float(dur)))
+        self.lib.mp_note_track(m0, v0, 0)
+        self.autojam_chord_ring.append((now + d0, m0))
+        for off in also:
+            mc = max(32, min(96, int(m0 + off)))
+            vc = max(20, min(112, int(v0 * 0.78)))
+            self.lib.mp_note_track(mc, vc, 0)
+            self.autojam_chord_ring.append((now + d0 * 1.08, mc))
+        self.autojam_stems[stem & 3] = min(1.0, v0 / 115.0)
+        self.autojam_last_chord = f"{ROOT_NAMES[m0 % 12]}{m0 // 12 - 1}"
+
     def tick_autojam(self, now):
-        """v21: Drives 16 Lucid Rhythms polyrhythmic visual instruments strictly on Synth voice (Track 0)."""
+        """v23: All 16 Lucid Rhythms visuals produce sound directly from exact phase-synced geometric trigger points."""
         if not self.autojam_mode:
             return
         if self.autojam_mel_note is not None and now >= self.autojam_mel_off_t:
@@ -2514,117 +2555,312 @@ class StarfishApp:
                     keep.append((off_t, cm))
             self.autojam_chord_ring = keep
 
-        # Gentle stem meter decay
         for si in range(4):
             self.autojam_stems[si] *= 0.90
 
+        sc_id = int(self.autojam_scene) & 15
         ak = self.autojam_knobs
         en = max(0.0, min(1.0, ak["energy"] / 100.0))
         dn = max(0.0, min(1.0, ak["density"] / 100.0))
         mv = max(0.0, min(1.0, ak.get("movement", 55.0) / 100.0))
+        ev = max(0.0, min(1.0, ak.get("evolve", 50.0) / 100.0))
         sp = max(0.0, min(1.0, ak["space"] / 100.0))
         hm = max(0.0, min(1.0, ak["harmony"] / 100.0))
         gl = max(0.0, min(1.0, ak["glitch"] / 100.0))
         vs = max(0.0, min(1.0, ak.get("vis", 68.0) / 100.0))
 
-        # Keep Space/Reverb/Delay live with K5/K8 visual knobs
+        # Sculpt Synth voice character dramatically per visual & live K1-K8 knobs
         if now >= self.autojam_next_t:
-            self.autojam_next_t = now + 0.35
-            self.set_param(P_REVERB, max(12.0, min(90.0, 22.0 + max(sp, vs) * 64.0)))
-            self.set_param(P_DELAY_MIX, max(0.0, min(62.0, 8.0 + sp * 46.0)))
-            self.ui["shimmer"] = max(5.0, min(92.0, 14.0 + vs * 66.0))
+            self.autojam_next_t = now + 0.14
+            # Distinct per-visual synthesis archetype: (base_cut, res, atk, dec, sus, rel, dly_t)
+            archetypes = (
+                (2600, 18, 6,  42, 32, 38, 38),  # 0 Space Pendulum: balanced bell-bass
+                (4400, 26, 1,  22, 10, 16, 26),  # 1 Hammer Waves: snappy woody marimba
+                (1400, 22, 58, 72, 76, 82, 62),  # 2 Fading Scapes: vast slow ambient pad
+                (5200, 16, 1,  30, 12, 26, 33),  # 3 Void Harp: crisp plucked strings
+                (6800, 28, 1,  18, 6,  22, 44),  # 4 Rain Serenade: glassy delicate droplets
+                (1900, 44, 10, 56, 36, 62, 58),  # 5 Golden Cave: hollow resonant fifths
+                (680,  38, 42, 82, 80, 88, 72),  # 6 Black Hole: dark sub-bass gravity drone
+                (3600, 34, 1,  16, 8,  14, 22),  # 7 Sine Rhythms: tight polyrhythmic clicks
+                (2900, 20, 32, 60, 62, 66, 48),  # 8 Mandala Drift: blooming velvet lotus
+                (2200, 24, 38, 66, 68, 74, 54),  # 9 Glass Tides: airy sweeping ocean wash
+                (4800, 20, 8,  52, 48, 56, 42),  # 10 Solar Orbit: bright triumphant chords
+                (2800, 40, 2,  26, 16, 30, 66),  # 11 Echo Canyon: dub-delay canyon stabs
+                (7600, 36, 2,  34, 18, 44, 36),  # 12 Crystal Bloom: sparkling prism highs
+                (820,  46, 18, 48, 30, 52, 50),  # 13 Submerged: deep underwater dub-sonar
+                (6000, 24, 1,  38, 14, 46, 30),  # 14 Phase Chimes: pure metallic chimes
+                (5800, 22, 2,  24, 14, 34, 40),  # 15 Starlight Pulse: twinkling cosmos
+            )
+            bc, br, ba, bd, bs, brel, bdt = archetypes[sc_id]
+            cut = max(220.0, min(11500.0, bc * (0.35 + mv * 1.15 + vs * 0.45)))
+            res = max(4.0, min(78.0, br + ev * 26.0))
+            atk = max(0.5, min(92.0, ba * (0.45 + (1.0 - gl) * 0.95)))
+            dec = max(8.0, min(95.0, bd * (0.45 + gl * 1.25)))
+            rel = max(8.0, min(95.0, brel * (0.45 + max(sp, gl) * 1.05)))
+            self.set_param(P_F1_CUTOFF, cut)
+            self.set_param(P_F1_RES, res)
+            self.set_param(P_ATK, atk)
+            self.set_param(P_DEC, dec)
+            self.set_param(P_SUS, float(max(0.0, min(92.0, bs * (0.5 + ev * 0.65)))))
+            self.set_param(P_REL, rel)
+            self.set_param(P_REVERB, max(5.0, min(96.0, 12.0 + sp * 82.0)))
+            self.set_param(P_DELAY_MIX, max(0.0, min(74.0, 4.0 + sp * 48.0 + vs * 18.0)))
+            self.set_param(P_DELAY_TIME, max(12.0, min(92.0, bdt * (0.7 + (1.0 - en) * 0.5))))
+            self.ui["shimmer"] = max(0.0, min(96.0, 6.0 + vs * 86.0))
+            self.ui["cloud"] = max(0.0, min(88.0, 8.0 + sp * 54.0))
+            self.ui["feedback"] = max(12.0, min(86.0, 22.0 + sp * 54.0))
+            self.ui["spread"] = max(10.0, min(96.0, 24.0 + ev * 64.0))
             self.set_param(P_SHIMMER, float(self.ui["shimmer"]))
+            self.set_param(P_CLOUD, float(self.ui["cloud"]))
+            self.set_param(P_FEEDBACK, float(self.ui["feedback"]))
+            self.set_param(P_SPREAD, float(self.ui["spread"]))
 
         if not self.playing:
+            self.vis_trig_primed = False
             return
 
         root = int(self.ui.get("root", 0)) % 12
         sc_idx = int(self.ui.get("scale", 2)) % 12
         sc = OG_SCALES[0] if sc_idx == 0 else OG_SCALES[max(0, min(10, sc_idx - 1))]
-        # Space Pendulum (Pad 0): real zero-crossing triggers for 7 outer bass + 14 inner chime pendulums!
-        if self.autojam_scene == 0:
+        n_sc = len(sc)
+
+        def note_at(base_oct, deg, oct_span=0):
+            d = int(deg)
+            return max(32, min(96, base_oct + root + sc[d % n_sc] + (d // n_sc + oct_span) * 12))
+
+        def harm_intervals(h_val, kind=0):
+            if kind == 1 or h_val > 0.72:
+                return (7, 12) if kind == 0 else (4 if sc_idx in (1, 3, 5) else 3, 7)
+            if h_val > 0.42:
+                return (7,)
+            return ()
+
+        # Exact C timebase: Space Pendulum uses tempo=0.18+en*1.45; others use k_spd=0.35+en*1.55
+        if sc_id == 0:
             tempo = 0.18 + en * 1.45
             phase_d = 0.005 + dn * 0.035
             sim_t = now * tempo
             decay_s = 0.4 + gl * 2.2
-            mix_bc = hm  # 0=more bass, 1=more chimes
-            # 7 outer bass pendulums
+            mix_bc = hm
             for i in range(7):
                 omega = 0.62 + i * (0.045 + phase_d * 10.0)
                 s = 1 if math.sin(omega * sim_t) >= 0.0 else -1
-                if s != self.pendulum_prev_signs[i]:
+                if not self.vis_trig_primed:
+                    self.pendulum_prev_signs[i] = s
+                elif s != self.pendulum_prev_signs[i]:
                     self.pendulum_prev_signs[i] = s
                     if (1.0 - mix_bc) > 0.08:
-                        deg = i % len(sc)
-                        oct_i = i // len(sc)
-                        midi = max(36, min(72, 36 + root + sc[deg] + oct_i * 12))
-                        vel = int(max(34, min(110, (54 + 48 * (1.0 - mix_bc * 0.65)) * (0.7 + 0.3 * mv))))
-                        dur = 0.65 + decay_s * 0.55
-                        self.lib.mp_note_track(midi, vel, 0)
-                        self.autojam_chord_ring.append((now + dur, midi))
-                        self.autojam_stems[0] = min(1.0, vel / 115.0)
-                        self.autojam_last_chord = f"{ROOT_NAMES[midi % 12]}{midi // 12 - 1}"
-            # 14 inner chime pendulums
+                        midi = note_at(36, i)
+                        vel = int(max(36, min(116, (56 + 52 * (1.0 - mix_bc * 0.6)) * (0.65 + 0.35 * mv))))
+                        also = (12,) if (mv > 0.78 and i < 2) else ()
+                        self._aj_fire(now, midi, vel, 0.55 + decay_s * 0.65, 0, also)
             for i in range(14):
                 idx = 7 + i
                 omega = 1.08 + i * (0.06 + phase_d * 13.0)
                 s = 1 if math.sin(omega * sim_t) >= 0.0 else -1
-                if s != self.pendulum_prev_signs[idx]:
+                if not self.vis_trig_primed:
                     self.pendulum_prev_signs[idx] = s
-                    if mix_bc > 0.06 and self.arp_rng.random() < (0.35 + dn * 0.55):
-                        deg = i % len(sc)
-                        oct_i = (i // len(sc)) % 2
-                        midi = max(55, min(96, 60 + root + sc[deg] + oct_i * 12))
-                        vel = int(max(26, min(96, (38 + 46 * mix_bc) * (0.65 + 0.35 * mv))))
-                        dur = 0.35 + decay_s * 0.42
-                        self.lib.mp_note_track(midi, vel, 0)
-                        self.autojam_chord_ring.append((now + dur, midi))
-                        self.autojam_stems[1] = min(1.0, vel / 110.0)
+                elif s != self.pendulum_prev_signs[idx]:
+                    self.pendulum_prev_signs[idx] = s
+                    if mix_bc > 0.06:
+                        midi = note_at(60, i, 0 if i < 10 else 1)
+                        vel = int(max(26, min(102, (36 + 54 * mix_bc) * (0.55 + 0.45 * mv))))
+                        self._aj_fire(now, midi, vel, 0.25 + decay_s * 0.45, 1)
+            self.vis_trig_primed = True
             return
 
-        # Other 15 Lucid Rhythms visuals: expressive polyrhythmic Synth voice (Track 0 only!)
-        if now >= self.autojam_next_mel_t:
-            bpm = max(40.0, float(self.bpm))
-            beat_dur = 60.0 / bpm
-            rate_scale = 0.45 + en * 1.45
-            step_gap = max(0.14, beat_dur * (1.25 - dn * 0.72) / rate_scale)
-            swing_off = (mv * 0.14 * step_gap) if (self.autojam_motif_step & 1) else 0.0
-            self.autojam_next_mel_t = now + step_gap + swing_off
-            idx = self.autojam_motif_step
-            self.autojam_motif_step = (idx + 1) % 32
-            # Polyrhythmic accent/rest feel driven by visual index + density
-            gate_prob = 0.32 + dn * 0.62
-            if self.arp_rng.random() < gate_prob:
-                base_oct = 48 if (idx % (3 + (self.autojam_scene % 3)) == 0) else 60
-                deg_i = (idx + self.autojam_scene * 2 + int(hm * 4)) % len(sc)
-                oct_add = 12 if (hm > 0.55 and (idx & 3) == 2) else 0
-                midi = max(36, min(96, base_oct + root + sc[deg_i] + oct_add))
-                vel = int(max(30, min(114, 48 + mv * 38 + (18 if base_oct == 48 else 0) + (self.arp_rng.random() - 0.5) * gl * 28)))
-                dur = max(0.18, step_gap * (0.85 + gl * 1.35))
-                self.lib.mp_note_track(midi, vel, 0)
-                self.autojam_chord_ring.append((now + dur, midi))
-                self.autojam_stems[0 if base_oct == 48 else 2] = min(1.0, vel / 115.0)
-                self.autojam_last_chord = f"{ROOT_NAMES[midi % 12]}{midi // 12 - 1}"
+        # Visuals 1..15: EXACT shared phase math with starfish_gfx.c draw_autojam_pano()!
+        k_spd = 0.35 + en * 1.55
+        st_t = now * k_spd
+        primed = self.vis_trig_primed
+        ts = self.vis_trig_state
+        tp = self.vis_trig_prev
+        tau = math.tau
+
+        def cross_sign(slot, val):
+            s = 1 if val >= 0.0 else -1
+            changed = primed and (s != ts[slot])
+            ts[slot] = s
+            return changed
+
+        def wrap_phase(slot, p):
+            wrapped = primed and (p < tp[slot])
+            tp[slot] = p
+            return wrapped
+
+        if sc_id == 1:  # HAMMER WAVES: mallet bounces hitting marimba bars (abs(sin)==0 zero-crossings)
+            nb = 10 + int(dn * 6.0)
+            for i in range(nb):
+                val = math.sin(st_t * (0.9 + i * (0.07 + ev * 0.09)))
+                if cross_sign(i, val):
+                    midi = note_at(48, i)
+                    vel = int(48 + mv * 56 - (i % 3) * 6)
+                    self._aj_fire(now, midi, vel, 0.14 + gl * 0.55, 0 if i < 4 else 1, harm_intervals(hm, 0) if i % 4 == 0 else ())
+
+        elif sc_id == 2:  # FADING SCAPES: parallax mountain ridges cresting center line
+            nl = 4 + int(dn * 3.0)
+            for l in range(nl):
+                fl = l / float(nl)
+                val = math.sin(4.5 + st_t * (0.2 + fl * 0.22) + l * 1.9)
+                if cross_sign(l, val):
+                    midi = note_at(36 if l < 2 else 48, l * 2)
+                    vel = int(34 + mv * 44)
+                    self._aj_fire(now, midi, vel, 1.4 + gl * 1.8, 2, harm_intervals(hm, 1))
+
+        elif sc_id == 3:  # VOID HARP: vertical laser strings plucked across center bridge
+            ns = 8 + int(dn * 8.0)
+            for i in range(ns):
+                val = math.sin(st_t * (0.45 + i * 0.12))
+                if cross_sign(i, val):
+                    midi = note_at(48, i)
+                    vel = int(40 + mv * 58)
+                    self._aj_fire(now, midi, vel, 0.35 + gl * 1.25, 1, (12,) if (hm > 0.65 and i % 3 == 0) else ())
+
+        elif sc_id == 4:  # RAIN SERENADE: raindrops hitting water surface (p crosses 0.72)
+            nd = min(18, 8 + int(dn * 10.0))
+            for i in range(nd):
+                p = math.fmod(st_t * (0.55 + (i % 5) * 0.14) + i * 0.19, 1.0)
+                hit = 1 if p >= 0.72 else 0
+                if primed and hit == 1 and ts[i] == 0:
+                    if i % 6 == 0 and hm < 0.85:
+                        self._aj_fire(now, note_at(48, i // 3), int(38 + mv * 40), 0.7 + gl * 1.1, 0)
+                    else:
+                        self._aj_fire(now, note_at(60 if i & 1 else 72, i), int(28 + mv * 44 + (i % 4) * 5), 0.16 + gl * 0.45, 2)
+                ts[i] = hit
+
+        elif sc_id == 5:  # GOLDEN CAVE: glowing lanterns crossing midpoint line
+            np_c = 7 + int(dn * 5.0)
+            for i in range(np_c):
+                val = math.sin(st_t * (0.7 + i * 0.16) + i)
+                if cross_sign(i, val):
+                    midi = note_at(48 if i < 3 else 60, i)
+                    vel = int(42 + mv * 50)
+                    self._aj_fire(now, midi, vel, 0.8 + gl * 1.4, 1, (7,) if hm > 0.3 else ())
+
+        elif sc_id == 6:  # BLACK HOLE: orbiting particles crossing horizontal event horizon (sin(a))
+            np_bh = min(16, 18 + int(dn * 12.0))
+            for i in range(np_bh):
+                a = st_t * (0.6 + (i % 5) * 0.18) + i * 0.72
+                if cross_sign(i, math.sin(a)):
+                    if i < 4:
+                        self._aj_fire(now, note_at(36, i), int(58 + (1.0 - hm) * 44), 1.2 + gl * 2.0, 0, (-12,) if i == 0 else ())
+                    elif hm > 0.25 and (i % 2 == 0):
+                        self._aj_fire(now, note_at(60, i), int(28 + mv * 42), 0.55 + gl * 1.1, 3)
+
+        elif sc_id == 7:  # SINE RHYTHMS: Lissajous X/Y axis zero-crossings
+            fx = 2.0 + math.floor(dn * 4.0)
+            fy = 3.0 + math.floor(ev * 4.0)
+            cu = st_t * 1.3
+            sx = math.sin(cu * fx + st_t * 0.8)
+            sy = math.sin(cu * fy + hm * 1.57)
+            if cross_sign(0, sx):
+                step = ts[2] % n_sc
+                ts[2] = (ts[2] + 1) % 32
+                self._aj_fire(now, note_at(36 if (ts[2] % 4 == 0) else 48, step), int(62 + mv * 48), 0.12 + gl * 0.35, 0)
+            if cross_sign(1, sy):
+                step = ts[3] % n_sc
+                ts[3] = (ts[3] + 1) % 32
+                self._aj_fire(now, note_at(60, step + int(fx)), int(44 + mv * 44), 0.10 + gl * 0.28, 1, (7,) if hm > 0.65 else ())
+
+        elif sc_id == 8:  # MANDALA DRIFT: lotus petal rings aligning with zenith gate (CW & CCW safe!)
+            petals = 6 + int(dn * 6.0)
+            z_step = tau / float(petals)
+            for ring in range(3):
+                rot = st_t * (0.28 + ring * 0.14) * (-1.0 if (ring & 1) else 1.0)
+                bkt = int(math.floor(rot / z_step))
+                if primed and bkt != ts[ring]:
+                    midi = note_at(48 if ring == 0 else (60 if ring == 1 else 72), ts[ring + 4])
+                    ts[ring + 4] = (ts[ring + 4] + 1 + ring) % n_sc
+                    self._aj_fire(now, midi, int(40 + mv * 46), 0.9 + gl * 1.4, ring, harm_intervals(hm, 1) if ring == 0 else ())
+                ts[ring] = bkt
+
+        elif sc_id == 9:  # GLASS TIDES: ocean sine wave crests crossing screen center
+            nw = 5 + int(dn * 4.0)
+            for r in range(nw):
+                cs = math.sin(3.1415 * (1.2 + r * 0.24) + st_t * (0.5 + r * 0.16))
+                if cross_sign(r, cs):
+                    midi = note_at(48 if r < 2 else 60, r)
+                    self._aj_fire(now, midi, int(34 + mv * 44), 1.0 + gl * 1.5, 2, (7,) if hm > 0.45 else ())
+
+        elif sc_id == 10:  # SOLAR ORBIT: planets passing perihelion gate (angle mod 2pi)
+            no = 3 + int(dn * 3.0)
+            for o in range(1, no + 1):
+                a = st_t * (1.1 / float(o)) + o * 1.8
+                ap = (a % tau) / tau
+                if wrap_phase(o, ap):
+                    base = 36 if o >= 5 else (48 if o >= 3 else 60)
+                    self._aj_fire(now, note_at(base, o), int(50 + mv * 52), 0.8 + gl * 1.5, 0 if o >= 4 else 1, harm_intervals(hm, 1 if o <= 2 else 0))
+
+        elif sc_id == 11:  # ECHO CANYON: tunnel gates hitting camera + sonar pulse reset
+            for d in range(7):
+                z = math.fmod(st_t * 0.55 + d / 7.0, 1.0)
+                if wrap_phase(d, z):
+                    midi = note_at(48 if (d & 1) == 0 else 60, d)
+                    self._aj_fire(now, midi, int(48 + mv * 52), 0.20 + gl * 0.55, 0 if d < 2 else 1, (7,) if (hm > 0.5 and d % 3 == 0) else ())
+            p_r = math.fmod(st_t * 0.9, 1.0)
+            if wrap_phase(10, p_r):
+                self._aj_fire(now, note_at(36, ts[12]), int(64 + mv * 40), 0.35 + gl * 0.5, 2)
+                ts[12] = (ts[12] + 2) % n_sc
+
+        elif sc_id == 12:  # CRYSTAL BLOOM: prism clusters reaching peak open pulse
+            nc = 6 + int(dn * 5.0)
+            for c_i in range(nc):
+                sv = math.sin(st_t * 0.65 + c_i)
+                if cross_sign(c_i, sv):
+                    midi = note_at(60 if c_i % 3 else 72, c_i)
+                    self._aj_fire(now, midi, int(38 + mv * 48), 0.45 + gl * 1.15, 2, harm_intervals(hm, 1) if c_i % 3 == 0 else ())
+
+        elif sc_id == 13:  # SUBMERGED: sonar pulse sweep + bubbles popping at surface
+            son_p = math.fmod(st_t * 0.55, 1.0)
+            if wrap_phase(0, son_p):
+                self._aj_fire(now, note_at(36, ts[20]), int(66 + (1.0 - hm) * 40), 0.9 + gl * 1.5, 0)
+                ts[20] = (ts[20] + 1) % n_sc
+            nb = min(18, 10 + int(dn * 14.0))
+            for i in range(nb):
+                p = math.fmod(st_t * (0.28 + (i % 5) * 0.08) + i * 0.17, 1.0)
+                pop = 1 if p >= 0.90 else 0
+                if primed and pop == 1 and ts[i + 1] == 0:
+                    self._aj_fire(now, note_at(60 if i & 1 else 48, i), int(28 + mv * 40), 0.22 + gl * 0.55, 1)
+                ts[i + 1] = pop
+
+        elif sc_id == 14:  # PHASE CHIMES: hanging chime tubes crossing vertical center
+            nt = 9 + int(dn * 6.0)
+            for i in range(nt):
+                sv = math.sin(st_t * (0.95 + i * 0.13))
+                if cross_sign(i, sv):
+                    midi = note_at(60 if i > 3 else 48, i)
+                    vel = int(34 + mv * 50)
+                    self._aj_fire(now, midi, vel, 0.42 + gl * 1.35, 1, (7,) if (hm > 0.7 and i % 4 == 0) else ())
+
+        else:  # 15: STARLIGHT PULSE: constellation web beams firing at zero-crossings
+            ns = 10 + int(dn * 6.0)
+            for i in range(ns):
+                sv = math.sin(st_t * 2.1 + i)
+                s = 1 if sv >= 0.0 else -1
+                if primed and ts[i] == -1 and s == 1:
+                    base = 72 if (i % 4 == 0) else (60 if i % 2 else 48)
+                    self._aj_fire(now, note_at(base, i), int(34 + mv * 52), 0.22 + gl * 0.75, 2, (7, 12) if (hm > 0.65 and i % 5 == 0) else ())
+                ts[i] = s
+
+        self.vis_trig_primed = True
+
     def _lfo_gate_bar_interval(self, rate):
-        """v21: Map LFO rate (0.1..20 Hz) to musical bar-sync interval for FX Gate preset switching."""
+        """v23: Map LFO rate (0.1..20 Hz) short -> long for FX Gate bar-sync (1/4B..8BAR)."""
         r = float(rate)
         if r < 0.8:
-            return 8.0, 0
+            return 0.25, 0
         if r < 2.0:
-            return 4.0, 1
+            return 0.5, 1
         if r < 4.5:
-            return 2.0, 2
+            return 1.0, 2
         if r < 8.5:
-            return 1.0, 3
+            return 2.0, 3
         if r < 13.5:
-            return 0.5, 4
-        return 0.25, 5
+            return 4.0, 4
+        return 8.0, 5
 
     def _tick_lfo_gate_sync(self, now):
-        """v21: When any LFO (1-4) targets 21 ('GATE SHP') with depth > 0, cycle FX Gate shape every X bars."""
-        if not self.playing:
-            self._lfo_gate_last_bucket = -1
-            return
+        """v23: When any LFO (1-4) targets 21 ('GATE SHP') with depth > 0, cycle FX Gate shape every X bars."""
         lfo_cfgs = (
             (int(self.ui.get("lfo_target", 0)), float(self.params.get(P_LFO_DEPTH, 0.0)), float(self.params.get(P_LFO_RATE, 2.2))),
             (int(self.ui.get("lfo2_target", 4)), float(self.ui.get("lfo2_depth", 0.0)), float(self.ui.get("lfo2_rate", 1.8))),
@@ -2638,15 +2874,29 @@ class StarfishApp:
                 break
         if chosen is None:
             self._lfo_gate_last_bucket = -1
+            self._lfo_gate_origin = None
             return
+        # Run during transport PLAY OR while live playing/performing so Gate FX always responds!
+        live_active = bool(self.playing or self.autojam_mode or self.held_notes or self.latch_notes or self.ext_midi_map or self.prog_playing_notes)
+        if not live_active and self.page != "LFO":
+            self._lfo_gate_last_bucket = -1
+            self._lfo_gate_origin = None
+            return
+        if self._lfo_gate_origin is None:
+            self._lfo_gate_origin = now
+            self._lfo_gate_last_bucket = -1
         bars_per, _ = self._lfo_gate_bar_interval(chosen[0])
         bpm = max(40.0, float(self.bpm))
         bar_dur = (60.0 / bpm) * 4.0
-        elapsed_bars = max(0.0, (now - self.rec_loop_start) / max(0.2, bar_dur))
+        elapsed_bars = max(0.0, (now - self._lfo_gate_origin) / max(0.2, bar_dur))
         bucket = int(elapsed_bars / bars_per)
         if bucket != self._lfo_gate_last_bucket:
             self._lfo_gate_last_bucket = bucket
-            # Cycle across active rhythmic gate shapes 1..19
+            # Ensure Gate depth is audible & visible if preset had it at 0%
+            if float(self.ui.get("gate_depth", 0.0)) < 5.0:
+                gd = max(65.0, min(100.0, chosen[1]))
+                self.ui["gate_depth"] = gd
+                self.set_param(P_GATE_DEPTH, gd)
             n_shapes = max(1, len(GATE_SHAPES) - 1)
             cur = int(self.ui.get("gate_shape", 0))
             nxt = (cur % n_shapes) + 1
@@ -3750,7 +4000,14 @@ class StarfishApp:
             self.load_drum_pattern(self.drum_pat + (1 if steps > 0 else -1))
             return
         cur = self.get_val(kind, key)
-        if unit == "HZ":
+        if unit == "LGB":
+            stops = (0.4, 1.4, 3.2, 6.5, 11.0, 17.0)
+            _, bi = self._lfo_gate_bar_interval(cur)
+            nbi = max(0, min(len(stops) - 1, bi + (1 if steps > 0 else -1)))
+            nv = stops[nbi]
+            self._lfo_gate_origin = time.monotonic()
+            self._lfo_gate_last_bucket = -1
+        elif unit == "HZ":
             nv = cur * (1.035 ** steps)
         elif unit in ("HF", "DB"):
             nv = cur + steps * 0.25
@@ -4332,16 +4589,21 @@ class StarfishApp:
                         if self.playing:
                             self.playing = False
                             self.lib.mp_set_playing(0)
-                            self.show_hud("PAUSED", 0.8)
+                            self.show_hud("PAD MODE PAUSE" if self.autojam_mode else "PAUSED", 0.8)
                         else:
                             self.playing = True
                             self.rec_loop_start = now_ev
+                            self._lfo_gate_origin = now_ev
+                            self._lfo_gate_last_bucket = -1
                             self.prog_start_t = now_ev
                             self.prog_last_bar = -1
                             self.rec_last_beat_idx = -1
                             self.chain_last_bar = -1
                             self.lib.mp_set_playing(1)
-                            self.show_hud("PLAYING" if not self.recording else "REC + PLAYING", 0.8)
+                            if self.autojam_mode:
+                                self.show_hud("PAD MODE PLAY", 0.8)
+                            else:
+                                self.show_hud("PLAYING" if not self.recording else "REC + PLAYING", 0.8)
                     elif ev == "STOP":
                         # Double-click STOP (<=0.45s) cuts EVERYTHING including ARP & mp_panic()!
                         is_double = (now_ev - self.last_stop_t) <= 0.45
@@ -4538,10 +4800,10 @@ class StarfishApp:
                             cur_n = self.strip_val if self.strip_scrub_idx >= 0 else 0.0
                             norm_s = max(0.0, min(1.0, cur_n + step * (1.0 / 15.0)))
                             self._apply_strip_norm(norm_s, active=True)
-                    elif self.browser_open:
+                    elif self.browser_open and self.page != "SEQ":
                         self.apply_preset(self.preset_idx + step)
                     elif self.autojam_mode and self.presets:
-                        # v21: In PAD VISUALS mode, 4D encoder reselects the single Synth voice preset!
+                        # v23: In Pad Mode, 4D encoder freely picks the Synth voice preset (PLAY starts/stops!)
                         self.apply_preset(self.preset_idx + step, silent=True)
                         pname = self.presets[self.preset_idx].get("name", "SYNTH")
                         self.show_hud(f"VOICE: {str(pname)[:16]}", 1.0)
@@ -4550,7 +4812,7 @@ class StarfishApp:
                         self.ui["save_slot"] = ns
                         self.show_hud(f"BANK X{ns:03d} {'[USED]' if str(ns) in self.bank_x else '[EMPTY]'}", 0.9)
                     elif self.page == "SEQ":
-                        # v13: Clearer toast label "Drum Kit: X"
+                        # v23: In SEQ mode, 4D encoder picks Drum Kits (never Synth presets)
                         self.drum_kit = (self.drum_kit + step) % max(1, len(self.drum_kits))
                         self.set_param(P_DRUM_KIT, float(self.drum_kit))
                         self.show_hud(f"Drum Kit: {self.drum_kits[self.drum_kit][:16]}", 1.1)
@@ -4579,11 +4841,7 @@ class StarfishApp:
                             self.swing_overlay_until = 0.0
                         continue
                     if ev == "push":
-                        if self.autojam_mode:
-                            self.playing = not self.playing
-                            self.lib.mp_set_playing(1 if self.playing else 0)
-                            self.show_hud("AUTO-JAM PLAY" if self.playing else "AUTO-JAM PAUSE", 0.9)
-                        elif self.mixer_open:
+                        if self.mixer_open:
                             self.mixer_sub = (self.mixer_sub + 1) % 3
                             self.show_hud(("MIXER 1/3: LEVELS", "MIXER 2/3: MASTER BUS", "MIXER 3/3: DRUM DUCK")[self.mixer_sub], 1.0)
                         elif self.page == "SAVE" and self.save_bank_x_only:
@@ -4604,9 +4862,15 @@ class StarfishApp:
                                 self.lock_clear(sl)
                             else:
                                 self.cancel_chain("CHAIN CANCELLED")
+                        elif self.page == "SEQ" and not self.autojam_mode:
+                            # v23: In SEQ mode, 4D push cycles Drum Kits instead of opening Synth preset browser!
+                            self.browser_open = False
+                            self.drum_kit = (self.drum_kit + (-1 if self.shift_down else 1)) % max(1, len(self.drum_kits))
+                            self.set_param(P_DRUM_KIT, float(self.drum_kit))
+                            self.show_hud(f"Drum Kit: {self.drum_kits[self.drum_kit][:16]}", 1.1)
                         else:
                             if not self.browser_open:
-                                # v20: Snapshot committed sound so backing out without clicking restores it!
+                                # v20/v23: Open Synth preset browser (also freed up in Pad Mode!)
                                 self.committed_preset_idx = int(self.preset_idx)
                                 try:
                                     self.committed_snap = self.capture_snapshot()
@@ -5807,6 +6071,8 @@ def main():
             if hid:
                 hid.write_report(nimh.REPORT_LEDS_1, bytes(nimh.LED_REPORT_SPLIT))
                 hid.write_report(nimh.REPORT_LEDS_2, bytes(nimh.NUM_LEDS - nimh.LED_REPORT_SPLIT))
+                if hasattr(nimh, "REPORT_STRIP_LEDS"):
+                    hid.write_report(nimh.REPORT_STRIP_LEDS, bytes(int(getattr(nimh, "NUM_STRIP_LEDS", 25))))
         except OSError:
             pass
         for h in (fb_r, fb_l, hid):

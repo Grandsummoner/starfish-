@@ -1686,7 +1686,7 @@ static void draw_lfo_panel(uint32_t *fb, const StarfishGfxState *st, int x0, int
         char id_t[8], rt_t[16], dp_t[12];
         snprintf(id_t, sizeof(id_t), "L%d", r + 1);
         if (tid == 21) {
-            static const char *const BSYNC[6] = { "8BAR", "4BAR", "2BAR", "1BAR", "1/2B", "1/4B" };
+            static const char *const BSYNC[6] = { "1/4B", "1/2B", "1BAR", "2BAR", "4BAR", "8BAR" };
             int bi = (rt < 0.8f) ? 0 : (rt < 2.0f) ? 1 : (rt < 4.5f) ? 2 : (rt < 8.5f) ? 3 : (rt < 13.5f) ? 4 : 5;
             snprintf(rt_t, sizeof(rt_t), "%s", BSYNC[bi]);
         } else {
@@ -1705,7 +1705,13 @@ static void draw_lfo_panel(uint32_t *fb, const StarfishGfxState *st, int x0, int
         fb_rrect(fb, bar_x, ty + 2, bar_w, 5, 2.0f, C_TRACK, 1.0f);
         if ((int)(bar_w * dp) > 1) fb_rrect(fb, bar_x, ty + 2, (int)(bar_w * dp), 5, 2.0f, col, 0.9f);
 
-        fb_text(fb, x0 + 246, ty, LFO_TGT_SHORT[tid], is_act ? col : 0xCBD5E1u, 1);
+        if (tid == 21) {
+            char gtxt[18];
+            snprintf(gtxt, sizeof(gtxt), "G%02d:%.6s", st->gate_shape % 20, GATE_SHORT[st->gate_shape % 20]);
+            fb_text(fb, x0 + 244, ty, gtxt, is_act ? C_MAG : col, 1);
+        } else {
+            fb_text(fb, x0 + 246, ty, LFO_TGT_SHORT[tid], is_act ? col : 0xCBD5E1u, 1);
+        }
 
         /* Live animated mini-waveform */
         int wx = x0 + 320, ww = pw - (wx - x0) - 18;
@@ -3209,18 +3215,9 @@ static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side
     float cx = SF_W * 0.5f, cy = 108.0f;
 
     if (side == 1) {
-        /* v22 SCREEN 2: Live Animated 8-Knob Parameter Control Visualizer Dashboard */
-        fb_vgrad(fb, 0, 0, SF_W, SF_H, 0x020610u, lerp_col(0x06101Eu, dim_c(c1, 0.28f), 0.65f));
-        fb_glow(fb, cx, cy, 175.0f + pk * 30.0f, c1, 0.14f + k_sp * 0.10f);
-        /* Faint animated background harmonic wave tying Screen 2 to Screen 1 */
-        float wx0 = 0.0f, wy0 = cy;
-        for (int s = 0; s <= 40; s++) {
-            float u = (float)s / 40.0f;
-            float lx = u * SF_W;
-            float ly = cy + sinf(u * 6.283f * (1.4f + k_den * 2.0f) + st_t * 1.1f) * (16.0f + k_mov * 26.0f + pk * 18.0f);
-            if (s > 0) fb_line(fb, wx0, wy0, lx, ly, 1.4f, lerp_col(c1, c2, u), 0.26f);
-            wx0 = lx; wy0 = ly;
-        }
+        /* v23 SCREEN 2: Clean 8-Knob Context-Sensitive Control Dashboard (no background wave) */
+        fb_vgrad(fb, 0, 0, SF_W, SF_H, 0x020610u, lerp_col(0x06101Eu, dim_c(c1, 0.24f), 0.55f));
+        fb_glow(fb, cx, cy, 165.0f + pk * 26.0f, c1, 0.10f + k_sp * 0.08f);
         float pcts[8] = {
             clamp01(st->autojam_energy), k_den, k_mov, k_ev,
             k_sp, k_hm, k_gl, k_vs
@@ -3283,9 +3280,10 @@ static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side
             }
             break;
         }
-        case 2: { /* FADING SCAPES: parallax mountain ridge silhouettes + horizon sun + drifting mist */
+        case 2: { /* FADING SCAPES: parallax mountain ridge silhouettes + crest strike line + drifting mist */
             fb_glow(fb, cx, 72.0f, 52.0f + k_vs * 24.0f + pk * 18.0f, c2, 0.45f);
             fb_circle(fb, cx, 72.0f, 18.0f + pk * 5.0f, lerp_col(c2, C_WHITE, 0.4f), 0.85f);
+            fb_line(fb, cx, 26.0f, cx, 190.0f, 1.0f, c2, 0.20f);
             int nl = 4 + (int)(k_den * 3.0f);
             for (int l = 0; l < nl; l++) {
                 float fl = (float)l / (float)nl;
@@ -3302,22 +3300,34 @@ static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side
                     if (s > 0) fb_line(fb, px0, py0, x, y, 1.4f, lerp_col(c2, c1, fl), 0.62f - fl * 0.2f);
                     px0 = x; py0 = y;
                 }
+                float c_hit = clamp01(1.0f - fabsf(sinf(4.5f + st_t * (0.2f + fl * 0.22f) + l * 1.9f)) * 4.5f);
+                if (c_hit > 0.1f) {
+                    fb_glow(fb, cx, by - 8.0f, 14.0f + c_hit * 18.0f, c2, c_hit * 0.62f);
+                    fb_circle(fb, cx, by - 8.0f, 2.5f + c_hit * 3.0f, C_WHITE, c_hit * 0.9f);
+                }
             }
             break;
         }
-        case 3: { /* VOID HARP: plucked vertical laser strings with vibrating nodes & spark beads */
+        case 3: { /* VOID HARP: plucked vertical laser strings with center bridge flash */
             int ns = 8 + (int)(k_den * 8.0f);
+            fb_line(fb, 28.0f, 104.0f, SF_W - 28.0f, 104.0f, 1.0f, c2, 0.26f);
             for (int i = 0; i < ns; i++) {
                 float sx = 36.0f + i * ((SF_W - 72.0f) / (float)(ns - 1));
-                float amp = (3.5f + k_mov * 7.5f) * fabsf(sinf(st_t * (0.45f + i * 0.12f)));
+                float sv = sinf(st_t * (0.45f + i * 0.12f));
+                float pluck = clamp01(1.0f - fabsf(sv) * 5.2f);
+                float amp = (3.5f + k_mov * 7.5f) * fabsf(sv) + pluck * 4.5f;
                 float vib = sinf(st_t * (11.0f + i * 1.6f)) * amp;
                 float px0 = sx, py0 = 32.0f;
                 for (int s = 1; s <= 12; s++) {
                     float u = (float)s / 12.0f;
                     float yy = 32.0f + u * 144.0f;
                     float xx = sx + vib * sinf(u * 3.14159f);
-                    fb_line(fb, px0, py0, xx, yy, 1.5f, lerp_col(c1, c2, u), 0.80f);
+                    fb_line(fb, px0, py0, xx, yy, 1.5f + pluck * 1.4f, lerp_col(lerp_col(c1, c2, u), C_WHITE, pluck * 0.65f), 0.80f);
                     px0 = xx; py0 = yy;
+                }
+                if (pluck > 0.15f) {
+                    fb_glow(fb, sx, 104.0f, 12.0f + pluck * 14.0f, C_WHITE, pluck * 0.72f);
+                    fb_ring(fb, sx, 104.0f, 5.0f + (1.0f - pluck) * 18.0f, 1.2f, c2, pluck * 0.78f);
                 }
                 float ny = 38.0f + fmodf(st_t * (22.0f + i * 4.5f), 132.0f);
                 fb_glow(fb, sx, ny, 8.0f + pk * 6.0f, c2, 0.55f);
@@ -3329,6 +3339,7 @@ static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side
             int nd = 12 + (int)(k_den * 14.0f);
             float wind = (k_mov - 0.5f) * 24.0f;
             fb_rect_blend(fb, 0, 152, SF_W, 48, dim_c(c1, 0.25f), 0.5f);
+            fb_line(fb, 0, 152, SF_W, 152, 1.0f, c2, 0.35f);
             for (int i = 0; i < nd; i++) {
                 float p = fmodf(st_t * (0.55f + (i % 5) * 0.14f) + i * 0.19f, 1.0f);
                 float x = 22.0f + fmodf(i * 59.3f + p * wind, (float)(SF_W - 44));
@@ -3337,26 +3348,33 @@ static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side
                 fb_line(fb, x - wind * 0.12f, y - 10.0f, x, y, 1.4f, dc, 0.78f);
                 if (p > 0.72f) {
                     float rp = (p - 0.72f) / 0.28f;
-                    fb_ellipse(fb, x, 166.0f + (i % 3) * 5.0f, 5.0f + rp * 26.0f, 2.0f + rp * 6.0f, dc, (1.0f - rp) * 0.65f);
+                    float ry = 162.0f + (i % 3) * 5.0f;
+                    fb_ellipse(fb, x, ry, 5.0f + rp * 26.0f, 2.0f + rp * 6.0f, dc, (1.0f - rp) * 0.78f);
+                    if (rp < 0.35f) fb_glow(fb, x, ry, 10.0f * (1.0f - rp), C_WHITE, 0.65f * (1.0f - rp * 2.5f));
                 }
             }
             break;
         }
-        case 5: { /* GOLDEN CAVE: mineral stalactite/stalagmite pillars + glowing floating lanterns */
+        case 5: { /* GOLDEN CAVE: mineral stalactite/stalagmite pillars + glowing lanterns crossing midpoint */
             int np_c = 7 + (int)(k_den * 5.0f);
+            fb_line(fb, 18.0f, 104.0f, SF_W - 18.0f, 104.0f, 1.0f, c2, 0.22f);
             for (int i = 0; i < np_c; i++) {
                 float px = 30.0f + i * ((SF_W - 60.0f) / (float)(np_c - 1));
                 float ht = 22.0f + 34.0f * (0.5f + 0.5f * sinf(i * 1.9f));
                 float hb = 20.0f + 28.0f * (0.5f + 0.5f * cosf(i * 1.4f));
                 fb_tri(fb, px - 13.0f, 24.0f, px + 13.0f, 24.0f, px, 24.0f + ht, dim_c(c1, 0.55f), 0.90f);
                 fb_tri(fb, px - 14.0f, 184.0f, px + 14.0f, 184.0f, px, 184.0f - hb, dim_c(c2, 0.42f), 0.90f);
-                float oy = 104.0f + sinf(st_t * (0.7f + i * 0.16f) + i) * (24.0f + k_mov * 20.0f);
-                fb_glow(fb, px, oy, 16.0f + pk * 10.0f, c2, 0.42f);
-                fb_circle(fb, px, oy, 3.8f, C_WHITE, 0.95f);
+                float sv = sinf(st_t * (0.7f + i * 0.16f) + i);
+                float oy = 104.0f + sv * (24.0f + k_mov * 20.0f);
+                float hit = clamp01(1.0f - fabsf(sv) * 5.0f);
+                fb_glow(fb, px, oy, 16.0f + hit * 18.0f + pk * 8.0f, c2, 0.42f + hit * 0.45f);
+                fb_circle(fb, px, oy, 3.8f + hit * 2.2f, C_WHITE, 0.95f);
+                if (hit > 0.2f) fb_ring(fb, px, 104.0f, 6.0f + (1.0f - hit) * 24.0f, 1.2f, c2, hit * 0.72f);
             }
             break;
         }
-        case 6: { /* BLACK HOLE: gravitational accretion disk + warped lensing halo + event horizon */
+        case 6: { /* BLACK HOLE: gravitational accretion disk + horizontal horizon crossing flares */
+            fb_line(fb, 20.0f, cy, SF_W - 20.0f, cy, 1.0f, c2, 0.22f);
             for (int r = 1; r <= 8; r++) {
                 float rad = 20.0f + r * 11.5f;
                 float tilt = 0.25f + 0.04f * r;
@@ -3364,19 +3382,27 @@ static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side
             }
             fb_ring(fb, cx, cy, 24.0f + k_sp * 8.0f, 2.5f, c2, 0.88f);
             fb_ring(fb, cx, cy, 31.0f + pk * 6.0f, 1.3f, c1, 0.65f);
-            for (int i = 0; i < 18 + (int)(k_den * 12.0f); i++) {
+            int np_bh = 18 + (int)(k_den * 12.0f);
+            for (int i = 0; i < np_bh; i++) {
                 float a = st_t * (0.6f + (i % 5) * 0.18f) + i * 0.72f;
                 float rr = 34.0f + (i % 7) * 14.0f;
                 float dx = cx + cosf(a) * rr * 1.35f, dy = cy + sinf(a) * rr * 0.36f;
-                fb_circle(fb, dx, dy, 1.8f + (i % 3) * 0.7f, (i & 1) ? C_WHITE : c2, 0.90f);
+                float hit = (i < 16) ? clamp01(1.0f - fabsf(sinf(a)) * 6.0f) : 0.0f;
+                if (hit > 0.2f) {
+                    fb_glow(fb, dx, cy, 10.0f + hit * 12.0f, c2, hit * 0.68f);
+                    fb_ring(fb, dx, cy, 4.0f + (1.0f - hit) * 14.0f, 1.1f, C_WHITE, hit * 0.6f);
+                }
+                fb_circle(fb, dx, dy, 1.8f + (i % 3) * 0.7f + hit * 1.8f, (hit > 0.25f || (i & 1)) ? C_WHITE : c2, 0.92f);
             }
             fb_circle(fb, cx, cy, 21.0f, 0x010206u, 1.0f);
             break;
         }
-        case 7: { /* SINE RHYTHMS: coupled Lissajous curve + dual X/Y oscillator cursors */
+        case 7: { /* SINE RHYTHMS: coupled Lissajous curve + X/Y axis zero-crossing flashes */
             float fx = 2.0f + floorf(k_den * 4.0f);
             float fy = 3.0f + floorf(k_ev * 4.0f);
             float rx = 148.0f * (0.55f + k_mov * 0.45f), ry = 60.0f * (0.55f + k_mov * 0.45f);
+            fb_line(fb, cx, 32.0f, cx, 178.0f, 1.0f, c1, 0.22f);
+            fb_line(fb, 40.0f, cy, SF_W - 40.0f, cy, 1.0f, c2, 0.22f);
             float lx0 = 0.0f, ly0 = 0.0f;
             for (int s = 0; s <= 96; s++) {
                 float u = (float)s / 96.0f * 6.28318f;
@@ -3386,33 +3412,44 @@ static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side
                 lx0 = xx; ly0 = yy;
             }
             float cu = st_t * 1.3f;
-            float bx = cx + sinf(cu * fx + st_t * 0.8f) * rx;
-            float by = cy + sinf(cu * fy + k_hm * 1.57f) * ry;
-            fb_line(fb, bx, 32.0f, bx, 178.0f, 0.9f, c1, 0.25f);
-            fb_line(fb, 40.0f, by, SF_W - 40.0f, by, 0.9f, c2, 0.25f);
-            fb_glow(fb, bx, by, 12.0f + pk * 10.0f, C_WHITE, 0.8f);
-            fb_circle(fb, bx, by, 4.0f, C_WHITE, 1.0f);
+            float sx = sinf(cu * fx + st_t * 0.8f);
+            float sy = sinf(cu * fy + k_hm * 1.57f);
+            float bx = cx + sx * rx, by = cy + sy * ry;
+            float hx = clamp01(1.0f - fabsf(sx) * 6.0f);
+            float hy = clamp01(1.0f - fabsf(sy) * 6.0f);
+            if (hx > 0.15f) fb_ring(fb, cx, by, 6.0f + (1.0f - hx) * 24.0f, 1.4f, c1, hx * 0.85f);
+            if (hy > 0.15f) fb_ring(fb, bx, cy, 6.0f + (1.0f - hy) * 24.0f, 1.4f, c2, hy * 0.85f);
+            fb_line(fb, bx, 32.0f, bx, 178.0f, 0.9f, c1, 0.25f + hy * 0.45f);
+            fb_line(fb, 40.0f, by, SF_W - 40.0f, by, 0.9f, c2, 0.25f + hx * 0.45f);
+            fb_glow(fb, bx, by, 12.0f + fmaxf(hx, hy) * 14.0f + pk * 8.0f, C_WHITE, 0.82f);
+            fb_circle(fb, bx, by, 4.0f + fmaxf(hx, hy) * 2.0f, C_WHITE, 1.0f);
             break;
         }
-        case 8: { /* MANDALA DRIFT: rotating layered sacred lotus petals */
+        case 8: { /* MANDALA DRIFT: rotating layered sacred lotus petals + zenith strike gate */
             int petals = 6 + (int)(k_den * 6.0f);
+            float z_step = 6.28318f / (float)petals;
+            fb_line(fb, cx, 26.0f, cx, cy - 16.0f, 1.2f, c2, 0.35f);
             for (int ring = 0; ring < 3; ring++) {
                 float rr = 28.0f + ring * 21.0f + pk * 6.0f;
                 float rot = st_t * (0.28f + ring * 0.14f) * ((ring & 1) ? -1.0f : 1.0f);
                 uint32_t rc = lerp_col(c1, c2, ring / 2.0f);
+                float rp = fmodf(rot * 100.0f + 6283.18f, z_step * 100.0f) / (z_step * 100.0f);
+                float hit = clamp01(1.0f - fminf(rp, 1.0f - rp) * 8.0f);
                 for (int p = 0; p < petals; p++) {
-                    float a = rot + p * 6.28318f / (float)petals;
+                    float a = rot + p * z_step;
                     float ex = cx + cosf(a) * rr, ey = cy + sinf(a) * (rr * 0.72f);
-                    fb_ell_rot(fb, ex, ey, 14.0f + ring * 4.0f, 6.0f + k_ev * 4.0f, a, rc, 0.55f);
+                    fb_ell_rot(fb, ex, ey, 14.0f + ring * 4.0f, 6.0f + k_ev * 4.0f, a, lerp_col(rc, C_WHITE, hit * 0.35f), 0.55f);
                     fb_circle(fb, ex, ey, 2.0f, C_WHITE, 0.85f);
                 }
+                if (hit > 0.2f) fb_ring(fb, cx, cy - rr * 0.72f, 4.0f + (1.0f - hit) * 18.0f, 1.3f, C_WHITE, hit * 0.75f);
             }
-            fb_glow(fb, cx, cy, 18.0f, c2, 0.65f);
+            fb_glow(fb, cx, cy, 18.0f + pk * 10.0f, c2, 0.65f);
             fb_circle(fb, cx, cy, 7.0f, C_WHITE, 0.95f);
             break;
         }
-        case 9: { /* GLASS TIDES: translucent sweeping ocean sine waves + foam sparkles */
+        case 9: { /* GLASS TIDES: translucent sweeping ocean sine waves + center crest shimmer */
             int nw = 5 + (int)(k_den * 4.0f);
+            fb_line(fb, cx, 38.0f, cx, 178.0f, 1.0f, c2, 0.20f);
             for (int r = 0; r < nw; r++) {
                 float by = 58.0f + r * (104.0f / (float)nw);
                 uint32_t rc = lerp_col(c1, c2, (float)r / (float)nw);
@@ -3426,10 +3463,17 @@ static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side
                     if ((s % 8) == 0 && env > 0.5f) fb_circle(fb, lx, y, 2.2f, C_WHITE, 0.65f);
                     px0 = lx; py0 = y;
                 }
+                float cs = sinf(3.1415f * (1.2f + r * 0.24f) + st_t * (0.5f + r * 0.16f));
+                float hit = clamp01(1.0f - fabsf(cs) * 5.0f);
+                if (hit > 0.2f) {
+                    fb_glow(fb, cx, by, 10.0f + hit * 14.0f, C_WHITE, hit * 0.72f);
+                    fb_ring(fb, cx, by, 4.0f + (1.0f - hit) * 18.0f, 1.2f, c2, hit * 0.70f);
+                }
             }
             break;
         }
-        case 10: { /* SOLAR ORBIT: blazing sun corona + tilted orbital ellipses + moons */
+        case 10: { /* SOLAR ORBIT: blazing sun corona + tilted orbits + perihelion strike gate */
+            fb_line(fb, cx, cy, SF_W - 28.0f, cy, 1.0f, c2, 0.24f);
             fb_glow(fb, cx, cy, 42.0f + pk * 22.0f, c1, 0.58f);
             fb_circle(fb, cx, cy, 14.0f + pk * 4.0f, lerp_col(c1, C_WHITE, 0.55f), 0.98f);
             int no = 3 + (int)(k_den * 3.0f);
@@ -3438,81 +3482,94 @@ static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side
                 float tilt = (o - 2.0f) * 0.16f * (0.4f + k_mov);
                 fb_ell_rot(fb, cx, cy, rx, ry, tilt, lerp_col(c1, c2, o / (float)no), 0.34f);
                 float a = st_t * (1.1f / (float)o) + o * 1.8f;
+                float ap = fmodf(a, 6.28318f) / 6.28318f;
+                float hit = clamp01(1.0f - fminf(ap, 1.0f - ap) * 10.0f);
                 float px = cosf(a) * rx, py = sinf(a) * ry;
                 float wx = cx + px * cosf(tilt) - py * sinf(tilt);
                 float wy = cy + px * sinf(tilt) + py * cosf(tilt);
-                fb_glow(fb, wx, wy, 10.0f, c2, 0.62f);
-                fb_circle(fb, wx, wy, 3.6f + (o & 1), C_WHITE, 0.98f);
+                fb_glow(fb, wx, wy, 10.0f + hit * 18.0f, c2, 0.62f + hit * 0.35f);
+                fb_circle(fb, wx, wy, 3.6f + (o & 1) + hit * 2.5f, C_WHITE, 0.98f);
+                if (hit > 0.2f) fb_ring(fb, wx, wy, 6.0f + (1.0f - hit) * 26.0f, 1.4f, c2, hit * 0.85f);
             }
             break;
         }
-        case 11: { /* ECHO CANYON: perspective wireframe tunnel gates + bouncing sonar pulse arcs */
+        case 11: { /* ECHO CANYON: perspective wireframe tunnel gates + camera hit flash */
             for (int d = 0; d < 7; d++) {
                 float z = fmodf(st_t * 0.55f + d / 7.0f, 1.0f);
                 float sc_z = 0.14f + z * z * 0.92f;
                 int gw = (int)(SF_W * sc_z * 0.88f), gh = (int)(164.0f * sc_z);
                 int gx = (int)(cx - gw * 0.5f), gy = (int)(cy - gh * 0.5f);
-                fb_rrect_border(fb, gx, gy, gw, gh, 6.0f * sc_z, 1.5f, lerp_col(c2, c1, z), z * 0.85f);
+                float near = (z > 0.88f) ? clamp01((z - 0.88f) / 0.12f) : 0.0f;
+                fb_rrect_border(fb, gx, gy, gw, gh, 6.0f * sc_z, 1.5f + near * 2.0f, lerp_col(lerp_col(c2, c1, z), C_WHITE, near * 0.7f), z * 0.85f + near * 0.15f);
             }
             fb_line(fb, 0, 22, cx, cy, 1.0f, c1, 0.25f);
             fb_line(fb, SF_W, 22, cx, cy, 1.0f, c1, 0.25f);
             fb_line(fb, 0, 198, cx, cy, 1.0f, c2, 0.25f);
             fb_line(fb, SF_W, 198, cx, cy, 1.0f, c2, 0.25f);
             float p_r = fmodf(st_t * 0.9f, 1.0f) * 86.0f;
-            fb_ring(fb, cx, cy, p_r, 1.8f, C_WHITE, (1.0f - p_r / 86.0f) * 0.72f);
+            fb_ring(fb, cx, cy, p_r, 1.8f, C_WHITE, (1.0f - p_r / 86.0f) * 0.78f);
             break;
         }
-        case 12: { /* CRYSTAL BLOOM: sprouting hexagonal faceted prism clusters */
+        case 12: { /* CRYSTAL BLOOM: sprouting hexagonal faceted prism clusters + bloom flash */
             int nc = 6 + (int)(k_den * 5.0f);
             for (int c_i = 0; c_i < nc; c_i++) {
                 float a = c_i * 6.28318f / (float)nc + st_t * 0.18f;
-                float dist = 34.0f + sinf(st_t * 0.65f + c_i) * (16.0f + k_mov * 18.0f);
+                float sv = sinf(st_t * 0.65f + c_i);
+                float hit = clamp01(1.0f - fabsf(sv) * 5.0f);
+                float dist = 34.0f + sv * (16.0f + k_mov * 18.0f);
                 float hx = cx + cosf(a) * dist * 1.45f, hy = cy + sinf(a) * dist * 0.85f;
-                float rad = 11.0f + 9.0f * k_ev + pk * 5.0f;
-                uint32_t hc = lerp_col(c1, c2, (float)c_i / (float)nc);
+                float rad = 11.0f + 9.0f * k_ev + pk * 5.0f + hit * 5.0f;
+                uint32_t hc = lerp_col(lerp_col(c1, c2, (float)c_i / (float)nc), C_WHITE, hit * 0.45f);
                 for (int s = 0; s < 6; s++) {
                     float a0 = a + s * 1.0472f, a1 = a + (s + 1) * 1.0472f;
-                    fb_tri(fb, hx, hy, hx + cosf(a0) * rad, hy + sinf(a0) * rad, hx + cosf(a1) * rad, hy + sinf(a1) * rad, dim_c(hc, (s & 1) ? 0.52f : 0.28f), 0.86f);
-                    fb_line(fb, hx + cosf(a0) * rad, hy + sinf(a0) * rad, hx + cosf(a1) * rad, hy + sinf(a1) * rad, 1.2f, C_WHITE, 0.72f);
+                    fb_tri(fb, hx, hy, hx + cosf(a0) * rad, hy + sinf(a0) * rad, hx + cosf(a1) * rad, hy + sinf(a1) * rad, dim_c(hc, (s & 1) ? 0.56f : 0.30f), 0.88f);
+                    fb_line(fb, hx + cosf(a0) * rad, hy + sinf(a0) * rad, hx + cosf(a1) * rad, hy + sinf(a1) * rad, 1.2f + hit * 0.8f, C_WHITE, 0.72f + hit * 0.25f);
                 }
+                if (hit > 0.25f) fb_glow(fb, hx, hy, rad * 1.8f, C_WHITE, hit * 0.55f);
             }
             break;
         }
-        case 13: { /* SUBMERGED: caustic sunlight shafts + rising bioluminescent bubbles + sonar ping */
+        case 13: { /* SUBMERGED: caustic shafts + rising bubbles + sonar sweep trigger flash */
             for (int r = 0; r < 5; r++) {
                 float rx = 70.0f + r * 85.0f + sinf(st_t * 0.4f + r) * 24.0f;
                 fb_tri(fb, rx - 14.0f, 0.0f, rx + 14.0f, 0.0f, rx + 52.0f, 204.0f, c1, 0.08f + k_sp * 0.06f);
             }
-            float son_r = fmodf(st_t * 0.55f, 1.0f) * 120.0f;
-            fb_ring(fb, cx, cy + 8.0f, son_r, 1.5f, c2, (1.0f - son_r / 120.0f) * 0.55f);
+            float son_p = fmodf(st_t * 0.55f, 1.0f);
+            float son_r = son_p * 120.0f;
+            fb_ring(fb, cx, cy + 8.0f, son_r, 1.6f, c2, (1.0f - son_p) * 0.68f);
             int nb = 10 + (int)(k_den * 14.0f);
             for (int i = 0; i < nb; i++) {
                 float p = fmodf(st_t * (0.28f + (i % 5) * 0.08f) + i * 0.17f, 1.0f);
                 float bx = 24.0f + fmodf(i * 63.7f, (float)(SF_W - 48)) + sinf(st_t * 1.4f + i) * 10.0f;
                 float by = 186.0f - p * 164.0f;
-                fb_ring(fb, bx, by, 2.8f + (i % 4) * 1.8f, 1.2f, (i & 1) ? c1 : c2, 0.78f * (1.0f - p * 0.35f));
+                float br = 2.8f + (i % 4) * 1.8f;
+                float pop = (p > 0.90f) ? clamp01((p - 0.90f) / 0.10f) : 0.0f;
+                fb_ring(fb, bx, by, br + pop * 6.0f, 1.2f + pop, pop > 0.2f ? C_WHITE : ((i & 1) ? c1 : c2), 0.78f * (1.0f - p * 0.30f));
+                if (pop > 0.2f) fb_glow(fb, bx, by, 10.0f, c2, pop * 0.65f);
             }
             break;
         }
-        case 14: { /* PHASE CHIMES: hanging diagonal brass/emerald chime tubes swaying & ringing */
+        case 14: { /* PHASE CHIMES: hanging diagonal chime tubes crossing vertical center */
             int nt = 9 + (int)(k_den * 6.0f);
             fb_rect(fb, 34, 34, SF_W - 68, 3, c2);
             for (int i = 0; i < nt; i++) {
                 float x0_t = 48.0f + i * ((SF_W - 96.0f) / (float)(nt - 1));
                 float len = 46.0f + (1.0f - (float)i / (float)nt) * 86.0f;
-                float sway = sinf(st_t * (0.95f + i * 0.13f)) * (0.08f + k_mov * 0.22f);
+                float sv = sinf(st_t * (0.95f + i * 0.13f));
+                float sway = sv * (0.08f + k_mov * 0.22f);
                 float bx = x0_t + sinf(sway) * len, by = 37.0f + cosf(sway) * len;
-                float ring_v = powf(fmaxf(0.0f, sinf(st_t * (1.5f + i * 0.21f))), 8.0f);
-                uint32_t tc = lerp_col(c1, c2, ring_v);
-                fb_line(fb, x0_t, 37.0f, bx, by, 4.5f, tc, 0.90f);
-                if (ring_v > 0.25f) {
-                    fb_glow(fb, bx, by, 14.0f * ring_v + pk * 8.0f, c2, ring_v * 0.8f);
-                    fb_ring(fb, bx, by, 6.0f + (1.0f - ring_v) * 20.0f, 1.2f, C_WHITE, ring_v * 0.75f);
+                float hit = clamp01(1.0f - fabsf(sv) * 5.2f);
+                uint32_t tc = lerp_col(c1, C_WHITE, hit * 0.75f);
+                fb_line(fb, x0_t, 37.0f, x0_t, 37.0f + len, 0.8f, c2, 0.16f);
+                fb_line(fb, x0_t, 37.0f, bx, by, 4.5f, tc, 0.92f);
+                if (hit > 0.18f) {
+                    fb_glow(fb, bx, by, 14.0f * hit + pk * 8.0f, c2, hit * 0.85f);
+                    fb_ring(fb, bx, by, 5.0f + (1.0f - hit) * 20.0f, 1.3f, C_WHITE, hit * 0.80f);
                 }
             }
             break;
         }
-        default: { /* 15: STARLIGHT PULSE: constellation star web firing pulsing beams + core */
+        default: { /* 15: STARLIGHT PULSE: constellation star web firing pulsing beams + trigger flash */
             int ns = 10 + (int)(k_den * 6.0f);
             float sx[16], sy[16];
             for (int i = 0; i < ns; i++) {
@@ -3523,12 +3580,15 @@ static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side
             }
             for (int i = 0; i < ns; i++) {
                 int j = (i + 3) % ns;
-                float beam = 0.22f + 0.55f * (0.5f + 0.5f * sinf(st_t * 2.1f + i));
-                fb_line(fb, sx[i], sy[i], sx[j], sy[j], 1.2f, lerp_col(c1, c2, (float)i / (float)ns), beam);
+                float sv = sinf(st_t * 2.1f + i);
+                float hit = clamp01(1.0f - fabsf(sv) * 4.5f);
+                float beam = 0.22f + 0.55f * (0.5f + 0.5f * sv) + hit * 0.35f;
+                fb_line(fb, sx[i], sy[i], sx[j], sy[j], 1.2f + hit * 1.2f, lerp_col(lerp_col(c1, c2, (float)i / (float)ns), C_WHITE, hit * 0.6f), clamp01(beam));
             }
             for (int i = 0; i < ns; i++) {
-                fb_glow(fb, sx[i], sy[i], 9.0f + pk * 8.0f, (i & 1) ? c1 : c2, 0.58f);
-                fb_circle(fb, sx[i], sy[i], 2.6f, C_WHITE, 0.98f);
+                float hit = clamp01(1.0f - fabsf(sinf(st_t * 2.1f + i)) * 4.5f);
+                fb_glow(fb, sx[i], sy[i], 9.0f + hit * 14.0f + pk * 6.0f, (i & 1) ? c1 : c2, 0.58f + hit * 0.38f);
+                fb_circle(fb, sx[i], sy[i], 2.6f + hit * 2.2f, C_WHITE, 0.98f);
             }
             fb_glow(fb, cx, cy, 24.0f + pk * 18.0f, C_WHITE, 0.42f);
             break;
