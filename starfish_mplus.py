@@ -223,10 +223,10 @@ REC_COUNTIN_OPTS = ["OFF", "1 BAR", "2 BAR"]
 TRACK_NAMES = ("SYNTH", "ARP", "PROG", "DRUMS")
 MOD_DESTS = ["CUTOFF", "VIBRATO", "RESO", "DRIVE", "CHORUS", "PW/WT", "PITCH", "TREMOLO"]
 PERFORM_FX_NAMES = [
-    "OFF", "RISER 2B", "RISER 4B", "DOWNER 2B", "TAPE 1B",
-    "LP DN 2B", "HP UP 2B", "WASH FRZ", "SUB DRP2B",
-    "CRSH 2B", "DLY BLD2B", "GATE 2B", "FLG SWP2B",
-    "SHIM UP2B", "OCT DN2B", "HALF 2B", "NOIS DRP",
+    "OFF",       "SPACE CLS", "SPACE SHM", "NOISE RZR", "SHPRD RZR",
+    "DJ LPF",    "DJ HPF",    "LOOP FWD",  "LOOP REV",
+    "DLY HPF",   "DLY LPF",   "SNAR ROLL", "TAPE STOP",
+    "GATE 1/8",  "GATE 1/16", "GATE TRIP", "GATE STUT",
 ]
 COND_NAMES = ["ALL", "1:2", "2:2", "1:4", "2:4", "3:4", "4:4", "FILL", "!FILL"]
 DEFAULT_ENGINES = [
@@ -2832,14 +2832,28 @@ class StarfishApp:
                     midi = note_at(48 if r < 2 else 60, r)
                     self._aj_fire(now, midi, int(76 + (r % 3) * 6 + hm * 8), 1.0 + gl * 1.5, 2, (7,) if hm > 0.45 else ())
 
-        elif sc_id == 10:  # SOLAR ORBIT: planets passing perihelion gate (angle mod 2pi)
-            no = 3 + int(dn * 3.0)
-            for o in range(1, no + 1):
-                a = st_t * (1.1 / float(o)) + o * 1.8
+        elif sc_id == 10:  # SOLAR ORBIT: rich planets (perihelion+aphelion) + orbiting moons
+            n_planets = 5 + int(dn * 3.0)  # 5..8 planets
+            for o in range(1, n_planets + 1):
+                spd = 1.45 / (0.65 + 0.35 * float(o))
+                a = st_t * spd + o * 1.45
                 ap = (a % tau) / tau
-                if wrap_phase(o, ap):
-                    base = 36 if o >= 5 else (48 if o >= 3 else 60)
-                    self._aj_fire(now, note_at(base, o), int(84 + (10 if o <= 2 else 0) + hm * 8), 0.8 + gl * 1.5, 0 if o >= 4 else 1, harm_intervals(hm, 1 if o <= 2 else 0))
+                # Trigger both perihelion (0.0) and aphelion (0.5) for steady celestial flow
+                ap2 = ((a + math.pi) % tau) / tau
+                if wrap_phase(o * 2, ap):
+                    base = 36 if o >= 6 else (48 if o >= 3 else 60)
+                    self._aj_fire(now, note_at(base, o), int(78 + (10 if o <= 2 else 4) + hm * 8), 0.75 + gl * 1.4, 0 if o >= 5 else 1, harm_intervals(hm, 1 if o <= 3 else 0))
+                elif wrap_phase(o * 2 + 1, ap2):
+                    base = 48 if o >= 5 else 60
+                    self._aj_fire(now, note_at(base, o + 2), int(68 + hm * 8), 0.50 + gl * 1.0, 2)
+                # Each planet from o>=2 hosts 1-2 sparkling moons with faster harmonic chime triggers
+                if o >= 2:
+                    n_m = 2 if (o >= 4 and dn > 0.35) else 1
+                    for m_i in range(n_m):
+                        ma = st_t * (2.2 + 0.45 * o + m_i * 1.15) + o * 2.3 + m_i * 3.1
+                        map_p = (ma % tau) / tau
+                        if wrap_phase(20 + o * 2 + m_i, map_p):
+                            self._aj_fire(now, note_at(72 if (m_i == 0 and o <= 4) else 60, o + m_i * 3), int(62 + (o % 3) * 6 + hm * 8), 0.36 + gl * 0.85, 2)
 
         elif sc_id == 11:  # ECHO CANYON: tunnel gates hitting camera + sonar pulse reset
             for d in range(7):
@@ -3261,16 +3275,24 @@ class StarfishApp:
                     keep_nq.append((fire_t, is_on, nm, nv))
             self.notes_sched_q = keep_nq
 
-        # Track 3: Progression engine (immediately stops when pstyle == 0!)
-        cur_bar = self._current_prog_bar(now)
-        self.prog_cur_bar = cur_bar
-        prog_info = resolve_prog_bar(pstyle, cur_bar, pbars, root, scale, pvoice)
-        if prog_info.get("name"):
-            self.autojam_last_chord = str(prog_info["name"])
+        # Track 3: Progression engine (immediately stops & resets playhead to 0 when pstyle == 0!)
         if pstyle == 0:
             if self.prog_playing_notes:
                 self._stop_prog_notes()
+            self.prog_cur_bar = 0
+            self.prog_key_trig_bar = 0
             self.prog_last_bar = -1
+            self.prog_start_t = now
+            cur_bar = 0
+            prog_info = resolve_prog_bar(0, 0, pbars, root, scale, pvoice)
+        else:
+            cur_bar = self._current_prog_bar(now)
+            self.prog_cur_bar = cur_bar
+            prog_info = resolve_prog_bar(pstyle, cur_bar, pbars, root, scale, pvoice)
+        if prog_info.get("name"):
+            self.autojam_last_chord = str(prog_info["name"])
+        if pstyle == 0:
+            pass
         elif self.playing or pmode == 0 or self.held_notes or self.latch_notes:
             if cur_bar != self.prog_last_bar and prog_info["notes"]:
                 self._stop_prog_notes()
@@ -4286,6 +4308,9 @@ class StarfishApp:
                 self._stop_arp_note()
             elif key == "prog_style" and not nv:
                 self._stop_prog_notes()
+                self.prog_cur_bar = 0
+                self.prog_key_trig_bar = 0
+                self.prog_start_t = time.monotonic()
                 self.prog_last_bar = -1
             elif key == "theme":
                 self.show_hud(f"THEME: {THEME_NAMES[int(nv) % 8]}", 0.9)
@@ -5714,19 +5739,31 @@ class StarfishApp:
         st.at_dest = int(self.ui["at_dest"]) % 6
         st.prog_voicing = int(self.ui["prog_voicing"]) & 3
         st.prog_mode = int(self.ui["prog_mode"]) % 3
-        pbar = self.prog_cur_bar % max(4, min(16, st.prog_bars))
-        st.prog_bar_idx = pbar
-        pinfo = resolve_prog_bar(st.prog_style, pbar, st.prog_bars, st.root, st.scale, st.prog_voicing)
-        st.prog_sec = int(pinfo["sec"])
-        st.prog_art = int(pinfo["art"])
-        st.prog_is_min = 1 if pinfo["is_min"] else 0
-        st.prog_chord_name = _cstr(pinfo["chord_name"], 16)
-        st.prog_roman = _cstr(pinfo["roman"], 12)
-        notes_txt = " ".join(f"{ROOT_NAMES[m % 12]}{(m // 12) - 1}" for m in pinfo["notes"][:4])
-        st.prog_notes_str = _cstr(notes_txt if notes_txt else PROG_DEFS[st.prog_style][1], 28)
-        for ni in range(4):
-            nb = resolve_prog_bar(st.prog_style, (pbar + ni) % max(4, min(16, st.prog_bars)), st.prog_bars, st.root, st.scale, st.prog_voicing)
-            st.prog_next_chords[ni].value = _cstr("--" if st.prog_style == 0 else nb["chord_name"], 12)
+        if st.prog_style == 0:
+            pbar = 0
+            st.prog_bar_idx = 0
+            st.prog_sec = 0
+            st.prog_art = 0
+            st.prog_is_min = 0
+            st.prog_chord_name = _cstr("--", 16)
+            st.prog_roman = _cstr("", 12)
+            st.prog_notes_str = _cstr("", 28)
+            for ni in range(4):
+                st.prog_next_chords[ni].value = _cstr("--", 12)
+        else:
+            pbar = self.prog_cur_bar % max(4, min(16, st.prog_bars))
+            st.prog_bar_idx = pbar
+            pinfo = resolve_prog_bar(st.prog_style, pbar, st.prog_bars, st.root, st.scale, st.prog_voicing)
+            st.prog_sec = int(pinfo["sec"])
+            st.prog_art = int(pinfo["art"])
+            st.prog_is_min = 1 if pinfo["is_min"] else 0
+            st.prog_chord_name = _cstr(pinfo["chord_name"], 16)
+            st.prog_roman = _cstr(pinfo["roman"], 12)
+            notes_txt = " ".join(f"{ROOT_NAMES[m % 12]}{(m // 12) - 1}" for m in pinfo["notes"][:4])
+            st.prog_notes_str = _cstr(notes_txt if notes_txt else PROG_DEFS[st.prog_style][1], 28)
+            for ni in range(4):
+                nb = resolve_prog_bar(st.prog_style, (pbar + ni) % max(4, min(16, st.prog_bars)), st.prog_bars, st.root, st.scale, st.prog_voicing)
+                st.prog_next_chords[ni].value = _cstr(nb["chord_name"], 12)
         st.arp_latch_cnt = len(self.latch_notes)
         st.arp_cur_step = self.arp_step_idx & 7
         am = st.arp_mode
