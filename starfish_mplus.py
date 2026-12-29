@@ -1454,8 +1454,8 @@ class StarfishApp:
             "mood": 62.0,
         }
         self.pendulum_prev_signs = [1] * 21
-        self.vis_trig_state = [0] * 32
-        self.vis_trig_prev = [0.0] * 32
+        self.vis_trig_state = [0] * 64
+        self.vis_trig_prev = [0.0] * 64
         self.vis_trig_primed = False
         self.autojam_saved_params = None
         self.autojam_saved_preset = -1
@@ -2426,8 +2426,8 @@ class StarfishApp:
         self.vis_intens = int(max(20, min(100, vs)))
         self.vis_chaos = int(max(12, min(85, 16 + gl * 0.65)))
         self.pendulum_prev_signs = [1] * 21
-        self.vis_trig_state = [0] * 32
-        self.vis_trig_prev = [0.0] * 32
+        self.vis_trig_state = [0] * 64
+        self.vis_trig_prev = [0.0] * 64
         self.vis_trig_primed = False
         self._build_autojam_motif()
         self.autojam_next_t = 0.0
