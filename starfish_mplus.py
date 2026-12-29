@@ -106,110 +106,110 @@ DEFAULT_PAGE_SUBS = {
     "REC":  ["REC SETUP"],
     "SAVE": ["BANK X SAVE"],
 }
-# v20: 16 generative styles inspired by Lucid Rhythms (@LucidRhythms)
-# (name, energy, density, evolve, space, harmony, movement, glitch, vis_spd, prog_id, scale_id)
+# v25: 16 generative styles inspired by Lucid Rhythms (@LucidRhythms)
+# (name, energy=SPD, density=DEN, evolve=DLY, space=REV, harmony=TONE, movement=LOUD, glitch=DECAY, vis_spd=GLOW, prog_id, scale_id)
 AUTOJAM_SCENES = [
-    ("SPACE PENDULUM",  34, 28, 38, 86, 62, 42, 8,  68, 1, 5),
-    ("HAMMER WAVES",    48, 44, 46, 74, 58, 52, 12, 74, 2, 1),
-    ("FADING SCAPES",   38, 32, 52, 88, 66, 36, 10, 66, 3, 2),
-    ("VOID HARP",       52, 48, 44, 78, 54, 46, 14, 72, 4, 2),
-    ("RAIN SERENADE",   44, 38, 58, 82, 70, 56, 22, 70, 5, 1),
-    ("GOLDEN CAVE",     50, 34, 42, 92, 60, 38, 12, 62, 6, 4),
-    ("BLACK HOLE",      28, 20, 34, 96, 48, 24, 6,  52, 7, 2),
-    ("SINE RHYTHMS",    62, 56, 64, 66, 52, 68, 28, 80, 8, 8),
-    ("MANDALA DRIFT",   46, 42, 56, 80, 68, 54, 18, 76, 9, 6),
-    ("GLASS TIDES",     40, 30, 48, 90, 74, 40, 10, 68, 10, 5),
-    ("SOLAR ORBIT",     58, 46, 50, 76, 78, 58, 14, 78, 11, 1),
-    ("ECHO CANYON",     54, 36, 46, 94, 56, 44, 20, 66, 12, 2),
-    ("CRYSTAL BLOOM",   64, 52, 60, 80, 82, 60, 16, 84, 13, 3),
-    ("SUBMERGED",       36, 26, 40, 88, 44, 32, 14, 58, 14, 2),
-    ("PHASE CHIMES",    56, 50, 68, 72, 64, 70, 26, 76, 15, 7),
-    ("STARLIGHT PULSE", 42, 34, 50, 86, 72, 46, 12, 74, 16, 9),
+    ("SPACE PENDULUM",  34, 30, 32, 72, 62, 72, 28, 68, 1, 5),
+    ("HAMMER WAVES",    48, 44, 34, 62, 58, 76, 26, 74, 2, 1),
+    ("FADING SCAPES",   46, 36, 48, 86, 66, 74, 54, 66, 3, 2),
+    ("VOID HARP",       52, 48, 38, 68, 54, 72, 34, 72, 4, 2),
+    ("RAIN SERENADE",   44, 40, 42, 76, 70, 78, 30, 70, 5, 1),
+    ("GOLDEN CAVE",     50, 36, 44, 84, 60, 76, 40, 62, 6, 4),
+    ("BLACK HOLE",      34, 24, 40, 88, 48, 78, 52, 54, 7, 2),
+    ("SINE RHYTHMS",    60, 54, 24, 50, 52, 76, 22, 78, 8, 8),
+    ("MANDALA DRIFT",   46, 42, 38, 74, 68, 72, 38, 76, 9, 6),
+    ("GLASS TIDES",     42, 34, 44, 82, 74, 74, 44, 68, 10, 5),
+    ("SOLAR ORBIT",     56, 46, 34, 66, 78, 70, 36, 78, 11, 1),
+    ("ECHO CANYON",     54, 38, 52, 80, 56, 76, 32, 66, 12, 2),
+    ("CRYSTAL BLOOM",   60, 50, 38, 70, 82, 76, 34, 82, 13, 3),
+    ("SUBMERGED",       38, 30, 42, 80, 44, 78, 42, 58, 14, 2),
+    ("PHASE CHIMES",    54, 48, 34, 66, 64, 76, 34, 74, 15, 7),
+    ("STARLIGHT PULSE", 44, 36, 38, 76, 72, 74, 32, 74, 16, 9),
 ]
 AUTOJAM_PHASES = ("AMBIENT", "BUILD", "PEAK", "DROP")
-# v21: Per-visual 8-knob specs for PAD MODE (16 Lucid Rhythms polyrhythmic instruments)
-# Maps cleanly onto aj keys: ("energy","density","movement","evolve") | ("space","harmony","glitch","vis")
+# v25: Unified 8-knob specs for ALL 16 PAD MODES (matches VIS_KL/VIS_KR in starfish_gfx.c)
+# K1=Speed, K2=Density, K3=LOUD, K4=Delay/Echo/Trail/Ping, K5=Reverb/Hall/Mist/etc., K6=Tone, K7=DECAY, K8=Glow
 PAD_VIS_KNOBS = [
     # 0: SPACE PENDULUM (matches attached space_pendulum_e45d4eed.html)
     ([("TEMPO", "aj", "energy", 0, 100, "%"), ("COUNT", "aj", "density", 0, 100, "%"),
-      ("SWING", "aj", "movement", 0, 100, "%"), ("TRAILS", "aj", "evolve", 0, 100, "%")],
-     [("GLOW", "aj", "space", 0, 100, "%"), ("BASS/CH", "aj", "harmony", 0, 100, "%"),
-      ("DECAY", "aj", "glitch", 0, 100, "%"), ("SPACE", "aj", "vis", 0, 100, "%")]),
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("TRAIL", "aj", "evolve", 0, 100, "%")],
+     [("REVERB", "aj", "space", 0, 100, "%"), ("BASS/CH", "aj", "harmony", 0, 100, "%"),
+      ("DECAY", "aj", "glitch", 0, 100, "%"), ("GLOW", "aj", "vis", 0, 100, "%")]),
     # 1: HAMMER WAVES
     ([("SPEED", "aj", "energy", 0, 100, "%"), ("STRINGS", "aj", "density", 0, 100, "%"),
-      ("SWING", "aj", "movement", 0, 100, "%"), ("RIPPLE", "aj", "evolve", 0, 100, "%")],
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("ECHO", "aj", "evolve", 0, 100, "%")],
      [("REVERB", "aj", "space", 0, 100, "%"), ("HARMONY", "aj", "harmony", 0, 100, "%"),
       ("STRIKE", "aj", "glitch", 0, 100, "%"), ("BLOOM", "aj", "vis", 0, 100, "%")]),
     # 2: FADING SCAPES
     ([("DRIFT", "aj", "energy", 0, 100, "%"), ("RIDGES", "aj", "density", 0, 100, "%"),
-      ("TIDE", "aj", "movement", 0, 100, "%"), ("FADE", "aj", "evolve", 0, 100, "%")],
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("DELAY", "aj", "evolve", 0, 100, "%")],
      [("MIST", "aj", "space", 0, 100, "%"), ("CHORD", "aj", "harmony", 0, 100, "%"),
-      ("DUST", "aj", "glitch", 0, 100, "%"), ("DEPTH", "aj", "vis", 0, 100, "%")]),
+      ("DECAY", "aj", "glitch", 0, 100, "%"), ("DEPTH", "aj", "vis", 0, 100, "%")]),
     # 3: VOID HARP
     ([("PULSE", "aj", "energy", 0, 100, "%"), ("STRINGS", "aj", "density", 0, 100, "%"),
-      ("PLUCK", "aj", "movement", 0, 100, "%"), ("VIBRATO", "aj", "evolve", 0, 100, "%")],
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("ECHO", "aj", "evolve", 0, 100, "%")],
      [("VOID", "aj", "space", 0, 100, "%"), ("TUNING", "aj", "harmony", 0, 100, "%"),
-      ("SHIMMER", "aj", "glitch", 0, 100, "%"), ("AURORA", "aj", "vis", 0, 100, "%")]),
+      ("DECAY", "aj", "glitch", 0, 100, "%"), ("AURORA", "aj", "vis", 0, 100, "%")]),
     # 4: RAIN SERENADE
     ([("RATE", "aj", "energy", 0, 100, "%"), ("DROPS", "aj", "density", 0, 100, "%"),
-      ("WIND", "aj", "movement", 0, 100, "%"), ("RIPPLES", "aj", "evolve", 0, 100, "%")],
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("TRAIL", "aj", "evolve", 0, 100, "%")],
      [("HALL", "aj", "space", 0, 100, "%"), ("MODE", "aj", "harmony", 0, 100, "%"),
-      ("SCATTER", "aj", "glitch", 0, 100, "%"), ("NIGHT", "aj", "vis", 0, 100, "%")]),
+      ("DECAY", "aj", "glitch", 0, 100, "%"), ("NIGHT", "aj", "vis", 0, 100, "%")]),
     # 5: GOLDEN CAVE
-    ([("ECHOES", "aj", "energy", 0, 100, "%"), ("COLUMNS", "aj", "density", 0, 100, "%"),
-      ("SWAY", "aj", "movement", 0, 100, "%"), ("GLOW", "aj", "evolve", 0, 100, "%")],
+    ([("PACE", "aj", "energy", 0, 100, "%"), ("COLUMNS", "aj", "density", 0, 100, "%"),
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("ECHO", "aj", "evolve", 0, 100, "%")],
      [("CAVERN", "aj", "space", 0, 100, "%"), ("FIFTHS", "aj", "harmony", 0, 100, "%"),
-      ("SPARK", "aj", "glitch", 0, 100, "%"), ("AMBER", "aj", "vis", 0, 100, "%")]),
+      ("DECAY", "aj", "glitch", 0, 100, "%"), ("AMBER", "aj", "vis", 0, 100, "%")]),
     # 6: BLACK HOLE
     ([("ORBIT", "aj", "energy", 0, 100, "%"), ("STARS", "aj", "density", 0, 100, "%"),
-      ("GRAVITY", "aj", "movement", 0, 100, "%"), ("TRAILS", "aj", "evolve", 0, 100, "%")],
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("TRAIL", "aj", "evolve", 0, 100, "%")],
      [("ABYSS", "aj", "space", 0, 100, "%"), ("DRONE", "aj", "harmony", 0, 100, "%"),
-      ("LENS", "aj", "glitch", 0, 100, "%"), ("HORIZON", "aj", "vis", 0, 100, "%")]),
+      ("DECAY", "aj", "glitch", 0, 100, "%"), ("HORIZON", "aj", "vis", 0, 100, "%")]),
     # 7: SINE RHYTHMS
     ([("CLOCK", "aj", "energy", 0, 100, "%"), ("RATIO", "aj", "density", 0, 100, "%"),
-      ("AMP", "aj", "movement", 0, 100, "%"), ("PHASE", "aj", "evolve", 0, 100, "%")],
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("DELAY", "aj", "evolve", 0, 100, "%")],
      [("SPACE", "aj", "space", 0, 100, "%"), ("SPREAD", "aj", "harmony", 0, 100, "%"),
-      ("SYNC", "aj", "glitch", 0, 100, "%"), ("GAIN", "aj", "vis", 0, 100, "%")]),
+      ("DECAY", "aj", "glitch", 0, 100, "%"), ("GLOW", "aj", "vis", 0, 100, "%")]),
     # 8: MANDALA DRIFT
     ([("SPIN", "aj", "energy", 0, 100, "%"), ("PETALS", "aj", "density", 0, 100, "%"),
-      ("BREATH", "aj", "movement", 0, 100, "%"), ("MORPH", "aj", "evolve", 0, 100, "%")],
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("TRAIL", "aj", "evolve", 0, 100, "%")],
      [("HALO", "aj", "space", 0, 100, "%"), ("TONE", "aj", "harmony", 0, 100, "%"),
-      ("TWIST", "aj", "glitch", 0, 100, "%"), ("LIGHT", "aj", "vis", 0, 100, "%")]),
+      ("DECAY", "aj", "glitch", 0, 100, "%"), ("LIGHT", "aj", "vis", 0, 100, "%")]),
     # 9: GLASS TIDES
     ([("SURGE", "aj", "energy", 0, 100, "%"), ("LAYERS", "aj", "density", 0, 100, "%"),
-      ("SWELL", "aj", "movement", 0, 100, "%"), ("FOAM", "aj", "evolve", 0, 100, "%")],
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("ECHO", "aj", "evolve", 0, 100, "%")],
      [("GLASS", "aj", "space", 0, 100, "%"), ("SHIME", "aj", "harmony", 0, 100, "%"),
-      ("GRAIN", "aj", "glitch", 0, 100, "%"), ("TIDE", "aj", "vis", 0, 100, "%")]),
+      ("DECAY", "aj", "glitch", 0, 100, "%"), ("TIDE", "aj", "vis", 0, 100, "%")]),
     # 10: SOLAR ORBIT
     ([("YEAR", "aj", "energy", 0, 100, "%"), ("MOONS", "aj", "density", 0, 100, "%"),
-      ("TILT", "aj", "movement", 0, 100, "%"), ("ARC", "aj", "evolve", 0, 100, "%")],
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("TRAIL", "aj", "evolve", 0, 100, "%")],
      [("CORONA", "aj", "space", 0, 100, "%"), ("CHORD", "aj", "harmony", 0, 100, "%"),
-      ("FLARE", "aj", "glitch", 0, 100, "%"), ("GOLD", "aj", "vis", 0, 100, "%")]),
+      ("DECAY", "aj", "glitch", 0, 100, "%"), ("GOLD", "aj", "vis", 0, 100, "%")]),
     # 11: ECHO CANYON
     ([("PACE", "aj", "energy", 0, 100, "%"), ("WALLS", "aj", "density", 0, 100, "%"),
-      ("BOUNCE", "aj", "movement", 0, 100, "%"), ("DECAY", "aj", "evolve", 0, 100, "%")],
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("DELAY", "aj", "evolve", 0, 100, "%")],
      [("ECHO", "aj", "space", 0, 100, "%"), ("RANGE", "aj", "harmony", 0, 100, "%"),
-      ("PING", "aj", "glitch", 0, 100, "%"), ("AIR", "aj", "vis", 0, 100, "%")]),
+      ("DECAY", "aj", "glitch", 0, 100, "%"), ("AIR", "aj", "vis", 0, 100, "%")]),
     # 12: CRYSTAL BLOOM
     ([("GROWTH", "aj", "energy", 0, 100, "%"), ("FACETS", "aj", "density", 0, 100, "%"),
-      ("OPEN", "aj", "movement", 0, 100, "%"), ("PRISM", "aj", "evolve", 0, 100, "%")],
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("ECHO", "aj", "evolve", 0, 100, "%")],
      [("HALL", "aj", "space", 0, 100, "%"), ("OCTAVE", "aj", "harmony", 0, 100, "%"),
-      ("GLINT", "aj", "glitch", 0, 100, "%"), ("BLOOM", "aj", "vis", 0, 100, "%")]),
+      ("DECAY", "aj", "glitch", 0, 100, "%"), ("BLOOM", "aj", "vis", 0, 100, "%")]),
     # 13: SUBMERGED
     ([("DRIFT", "aj", "energy", 0, 100, "%"), ("BUBBLES", "aj", "density", 0, 100, "%"),
-      ("CURRENT", "aj", "movement", 0, 100, "%"), ("SONAR", "aj", "evolve", 0, 100, "%")],
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("PING", "aj", "evolve", 0, 100, "%")],
      [("DEPTH", "aj", "space", 0, 100, "%"), ("SUB", "aj", "harmony", 0, 100, "%"),
-      ("PING", "aj", "glitch", 0, 100, "%"), ("ABYSS", "aj", "vis", 0, 100, "%")]),
+      ("DECAY", "aj", "glitch", 0, 100, "%"), ("ABYSS", "aj", "vis", 0, 100, "%")]),
     # 14: PHASE CHIMES
     ([("SHIFT", "aj", "energy", 0, 100, "%"), ("BARS", "aj", "density", 0, 100, "%"),
-      ("SWING", "aj", "movement", 0, 100, "%"), ("TRAILS", "aj", "evolve", 0, 100, "%")],
-     [("RING", "aj", "space", 0, 100, "%"), ("INTERVAL", "aj", "harmony", 0, 100, "%"),
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("DELAY", "aj", "evolve", 0, 100, "%")],
+     [("RING", "aj", "space", 0, 100, "%"), ("INTERVL", "aj", "harmony", 0, 100, "%"),
       ("DECAY", "aj", "glitch", 0, 100, "%"), ("GLOW", "aj", "vis", 0, 100, "%")]),
     # 15: STARLIGHT PULSE
     ([("PULSE", "aj", "energy", 0, 100, "%"), ("STARS", "aj", "density", 0, 100, "%"),
-      ("WAVE", "aj", "movement", 0, 100, "%"), ("TRAIL", "aj", "evolve", 0, 100, "%")],
+      ("LOUD", "aj", "movement", 0, 100, "%"), ("TRAIL", "aj", "evolve", 0, 100, "%")],
      [("COSMOS", "aj", "space", 0, 100, "%"), ("CHORD", "aj", "harmony", 0, 100, "%"),
-      ("TWINKLE", "aj", "glitch", 0, 100, "%"), ("BRIGHT", "aj", "vis", 0, 100, "%")]),
+      ("DECAY", "aj", "glitch", 0, 100, "%"), ("BRIGHT", "aj", "vis", 0, 100, "%")]),
 ]
 # v21: 8 vertical radio variations in NOTES mode (0=SCENE..7=MUTE)
 NOTES_VAR_NAMES = ("ROW1 SNGL", "ROW2 ALT", "OCTAVE", "SOFT 5TH", "STRUM", "CHORD", "RIFF", "OCT BASS")
@@ -1305,6 +1305,7 @@ class StarfishApp:
         self.ext_sustain_down = False
         self.ext_sustain_held = set()
         self.last_midi_in_hud = 0.0
+        self._last_midi_ch = None
         self.rec_press_page = "HOME"
         self.rec_prev_page = "HOME"
         self.arp_last_rand_idx = -1
@@ -1402,6 +1403,12 @@ class StarfishApp:
         self.settings_hold_fired = False
         self.arp_hold_since = None
         self.arp_hold_fired = False
+        self.fx_hold_since = None
+        self.fx_hold_fired = False
+        self.fx_hold_last_hud = 0.0
+        self.seq_hold_since = None
+        self.seq_hold_fired = False
+        self.seq_hold_last_hud = 0.0
         self.arp_prev_page = "HOME"
         self.erase_down = False
         self.erase_used_combo = False
@@ -1963,9 +1970,10 @@ class StarfishApp:
             if not self.ui["arp_on"]:
                 self.lib.mp_note_track(int(midi), vel, 0)
             self.lib.mp_aftertouch(vel)
-            if (now - self.last_midi_in_hud) > 3.0:
+            if self._last_midi_ch != ch:
+                self._last_midi_ch = ch
                 self.last_midi_in_hud = now
-                self.show_hud(f"MIDI IN: CH{ch}", 0.55)
+                self.show_hud(f"MIDI IN: CH{ch}", 0.85)
         elif kind == "note_off":
             raw_note = int(a) & 0x7F
             played = self.ext_midi_map.pop(raw_note, None)
@@ -2469,7 +2477,7 @@ class StarfishApp:
             for pid in (
                 P_F1_CUTOFF, P_F1_RES, P_F1_TYPE, P_ATK, P_DEC, P_SUS, P_REL,
                 P_REVERB, P_DELAY_MIX, P_DELAY_TIME, P_SHIMMER, P_CLOUD, P_FEEDBACK, P_SPREAD,
-                P_GATE_SHAPE,
+                P_GATE_SHAPE, P_SYNTH_LVL,
             )
         }
         # v24: TRUE standalone reset — kill all stale voices, FX tails, gate, arp, prog, rec loops, perf FX
@@ -2590,27 +2598,27 @@ class StarfishApp:
         # v24: Sculpt Synth voice distinctly per visual (caching pushes for smooth real-time perf!)
         if now >= self.autojam_next_t:
             self.autojam_next_t = now + 0.16
-            # (base_cut, res, f1_type, atk, dec, sus, rel, dly_t, rev_scale, dly_scale, shim_scale)
-            # f1_type: 0=LP, 1=BP, 2=HP, 3=NOTCH — guarantees all 16 visuals sound uniquely distinct!
+            # (base_cut, res, f1_type, atk, dec, sus, rel, dly_t, rev_scale, dly_scale, shim_scale, makeup)
+            # f1_type: 0=LP, 1=BP, 2=HP, 3=NOTCH — musical cutoffs + makeup balance loudness across all 16 visuals!
             archetypes = (
-                (3800, 14, 0,  2,  38, 12, 34, 34, 0.35, 0.20, 0.12),  # 0 Space Pendulum: pure clean crystalline chimes
-                (4400, 26, 1,  1,  20, 8,  16, 26, 0.28, 0.18, 0.10),  # 1 Hammer Waves: woody bandpass marimba
-                (1400, 20, 0, 58,  72, 76, 82, 62, 0.78, 0.44, 0.55),  # 2 Fading Scapes: vast slow ambient pad
-                (5200, 16, 0,  1,  28, 10, 24, 33, 0.42, 0.28, 0.30),  # 3 Void Harp: crisp plucked strings
-                (6800, 24, 2,  1,  16, 4,  20, 44, 0.52, 0.32, 0.48),  # 4 Rain Serenade: delicate HP water droplets
-                (1900, 48, 1, 10,  54, 32, 58, 58, 0.74, 0.42, 0.36),  # 5 Golden Cave: hollow resonant BP cavern
-                (640,  40, 0, 44,  82, 80, 88, 72, 0.80, 0.48, 0.44),  # 6 Black Hole: dark sub-bass gravity drone
-                (3600, 34, 3,  1,  14, 6,  12, 22, 0.18, 0.16, 0.08),  # 7 Sine Rhythms: dry surgical notch clicks
-                (2900, 22, 0, 34,  60, 62, 66, 48, 0.62, 0.34, 0.42),  # 8 Mandala Drift: velvet blooming lotus
-                (2200, 28, 3, 38,  66, 68, 74, 54, 0.68, 0.40, 0.52),  # 9 Glass Tides: sweeping notch ocean wash
-                (4800, 18, 0,  8,  52, 48, 56, 42, 0.50, 0.30, 0.38),  # 10 Solar Orbit: bright triumphant chords
-                (2800, 42, 1,  2,  24, 14, 28, 66, 0.64, 0.68, 0.25),  # 11 Echo Canyon: dub-delay BP stabs
-                (7600, 36, 2,  2,  32, 16, 42, 36, 0.58, 0.36, 0.72),  # 12 Crystal Bloom: sparkling HP prism highs
-                (780,  48, 0, 18,  46, 28, 50, 50, 0.66, 0.44, 0.22),  # 13 Submerged: deep underwater dub-sonar
-                (6200, 26, 2,  1,  36, 12, 46, 30, 0.46, 0.24, 0.44),  # 14 Phase Chimes: pure metallic HP chimes
-                (5800, 22, 1,  2,  22, 12, 34, 40, 0.55, 0.34, 0.60),  # 15 Starlight Pulse: twinkling BP cosmos
+                (3800, 14, 0,  2,  38, 12, 34, 34, 0.48, 0.36, 0.24, 0.62),  # 0 Space Pendulum: pure clean crystalline chimes
+                (920,  14, 1,  1,  36, 36, 26, 26, 0.42, 0.34, 0.18, 1.50),  # 1 Hammer Waves: warm woody bandpass marimba
+                (1500, 18, 0, 52,  72, 76, 82, 62, 0.84, 0.56, 0.62, 0.72),  # 2 Fading Scapes: vast slow ambient pad
+                (5200, 16, 0,  1,  30, 12, 26, 33, 0.54, 0.44, 0.38, 0.62),  # 3 Void Harp: crisp plucked strings
+                (360,  14, 2,  1,  34, 32, 30, 44, 0.62, 0.46, 0.52, 1.50),  # 4 Rain Serenade: luminous airy water droplets
+                (1180, 26, 1,  8,  54, 42, 58, 58, 0.80, 0.54, 0.44, 1.25),  # 5 Golden Cave: hollow resonant BP cavern
+                (720,  32, 0, 38,  82, 80, 88, 72, 0.86, 0.56, 0.48, 0.52),  # 6 Black Hole: dark sub-bass gravity drone
+                (3600, 26, 3,  1,  20, 14, 18, 22, 0.34, 0.32, 0.18, 0.78),  # 7 Sine Rhythms: dry surgical notch clicks
+                (2900, 22, 0, 30,  60, 62, 66, 48, 0.70, 0.46, 0.48, 0.54),  # 8 Mandala Drift: velvet blooming lotus
+                (2200, 24, 3, 34,  66, 68, 74, 54, 0.74, 0.50, 0.56, 0.58),  # 9 Glass Tides: sweeping notch ocean wash
+                (4800, 18, 0,  8,  52, 48, 56, 42, 0.60, 0.42, 0.44, 0.54),  # 10 Solar Orbit: bright triumphant chords
+                (860,  20, 1,  2,  38, 38, 36, 66, 0.72, 0.78, 0.32, 1.50),  # 11 Echo Canyon: dub-delay BP stabs
+                (560,  18, 2,  2,  40, 30, 46, 36, 0.66, 0.48, 0.76, 1.38),  # 12 Crystal Bloom: sparkling HP prism highs
+                (860,  34, 0, 16,  46, 30, 52, 50, 0.74, 0.54, 0.28, 0.50),  # 13 Submerged: deep underwater dub-sonar
+                (420,  18, 2,  1,  40, 24, 48, 30, 0.58, 0.38, 0.48, 1.05),  # 14 Phase Chimes: pure metallic HP chimes
+                (1180, 14, 1,  2,  38, 36, 42, 40, 0.64, 0.46, 0.64, 1.50),  # 15 Starlight Pulse: twinkling BP cosmos
             )
-            bc, br, bft, ba, bd, bs, brel, bdt, rs, ds, ss = archetypes[sc_id]
+            bc, br, bft, ba, bd, bs, brel, bdt, rs, ds, ss, mk = archetypes[sc_id]
             lp_cache = self._aj_last_pushed
             def push_aj(pid, val):
                 v_f = float(val)
@@ -2619,19 +2627,22 @@ class StarfishApp:
                     if prev != v_f:
                         lp_cache[pid] = v_f
                         self.set_param(pid, v_f)
-            cut = max(220.0, min(11500.0, bc * (0.35 + mv * 1.15 + vs * 0.45)))
-            res = max(4.0, min(78.0, br + ev * 26.0))
+            # Decouple cutoff from K3 loudness so turning volume up/down keeps the archetype timbre intact
+            lvl = max(0.0, min(100.0, (12.0 + mv * 76.0) * mk))
+            cut = max(240.0, min(11500.0, bc * (0.72 + vs * 0.55)))
+            res = max(4.0, min(76.0, br + ev * 18.0))
             atk = max(0.5, min(92.0, ba * (0.45 + (1.0 - gl) * 0.95)))
             dec = max(8.0, min(95.0, bd * (0.45 + gl * 1.25)))
-            sus = max(0.0, min(92.0, bs * (0.5 + ev * 0.65)))
+            sus = max(0.0, min(92.0, bs * (0.5 + ev * 0.55)))
             rel = max(8.0, min(95.0, brel * (0.45 + max(sp, gl) * 1.05)))
-            rev = max(0.0, min(92.0, sp * 88.0 * rs))
-            dly = max(0.0, min(68.0, (sp * 56.0 + vs * 16.0) * ds))
+            rev = max(0.0, min(92.0, sp * 88.0 * (0.60 + rs * 0.55)))
+            dly = max(0.0, min(72.0, ev * 72.0 * (0.65 + ds * 0.55)))
             dly_t = max(12.0, min(92.0, bdt * (0.7 + (1.0 - en) * 0.5)))
-            shim = max(0.0, min(90.0, vs * 86.0 * ss))
-            cld = max(0.0, min(76.0, sp * 58.0 * rs))
-            fb = max(10.0, min(80.0, 16.0 + sp * 58.0 * ds))
-            spr = max(10.0, min(96.0, 24.0 + ev * 64.0))
+            shim = max(0.0, min(90.0, vs * 82.0 * ss))
+            cld = max(0.0, min(78.0, sp * 62.0 * rs))
+            fb = max(12.0, min(80.0, 14.0 + ev * 60.0))
+            spr = max(14.0, min(96.0, 26.0 + hm * 58.0))
+            push_aj(P_SYNTH_LVL, lvl)
             push_aj(P_F1_TYPE, float(bft))
             push_aj(P_F1_CUTOFF, cut)
             push_aj(P_F1_RES, res)
@@ -2690,7 +2701,7 @@ class StarfishApp:
                     self.pendulum_prev_signs[i] = s
                     if (1.0 - mix_bc) > 0.08:
                         midi = note_at(36, i)
-                        vel = int(max(36, min(116, (56 + 52 * (1.0 - mix_bc * 0.6)) * (0.65 + 0.35 * mv))))
+                        vel = int(max(62, min(114, 78 + 30 * (1.0 - mix_bc * 0.5) - (i % 3) * 4)))
                         # Pure single bass pendulum note (no extra octave doubling!)
                         self._aj_fire(now, midi, vel, 0.45 + decay_s * 0.55, 0)
             for i in range(n_inner):
@@ -2703,7 +2714,7 @@ class StarfishApp:
                     self.pendulum_prev_signs[idx] = s
                     if mix_bc > 0.06:
                         midi = note_at(60, i, 0 if i < 10 else 1)
-                        vel = int(max(26, min(102, (36 + 54 * mix_bc) * (0.55 + 0.45 * mv))))
+                        vel = int(max(56, min(104, 62 + 34 * mix_bc - (i % 4) * 3)))
                         self._aj_fire(now, midi, vel, 0.22 + decay_s * 0.40, 1)
             self.vis_trig_primed = True
             return
@@ -2733,7 +2744,7 @@ class StarfishApp:
                 val = math.sin(st_t * (0.9 + i * (0.07 + ev * 0.09)))
                 if cross_sign(i, val):
                     midi = note_at(48, i)
-                    vel = int(48 + mv * 56 - (i % 3) * 6)
+                    vel = int(82 + ev * 18 - (i % 3) * 6)
                     self._aj_fire(now, midi, vel, 0.14 + gl * 0.55, 0 if i < 4 else 1, harm_intervals(hm, 0) if i % 4 == 0 else ())
 
         elif sc_id == 2:  # FADING SCAPES: parallax mountain ridges cresting center line
@@ -2743,7 +2754,7 @@ class StarfishApp:
                 val = math.sin(4.5 + st_t * (0.2 + fl * 0.22) + l * 1.9)
                 if cross_sign(l, val):
                     midi = note_at(36 if l < 2 else 48, l * 2)
-                    vel = int(34 + mv * 44)
+                    vel = int(76 + hm * 16 + (l % 2) * 6)
                     self._aj_fire(now, midi, vel, 1.4 + gl * 1.8, 2, harm_intervals(hm, 1))
 
         elif sc_id == 3:  # VOID HARP: vertical laser strings plucked across center bridge
@@ -2752,7 +2763,7 @@ class StarfishApp:
                 val = math.sin(st_t * (0.45 + i * 0.12))
                 if cross_sign(i, val):
                     midi = note_at(48, i)
-                    vel = int(40 + mv * 58)
+                    vel = int(80 + (12 if i % 4 == 0 else 0) + hm * 10)
                     self._aj_fire(now, midi, vel, 0.35 + gl * 1.25, 1, (12,) if (hm > 0.65 and i % 3 == 0) else ())
 
         elif sc_id == 4:  # RAIN SERENADE: raindrops hitting water surface (p crosses 0.72)
@@ -2762,9 +2773,9 @@ class StarfishApp:
                 hit = 1 if p >= 0.72 else 0
                 if primed and hit == 1 and ts[i] == 0:
                     if i % 6 == 0 and hm < 0.85:
-                        self._aj_fire(now, note_at(48, i // 3), int(38 + mv * 40), 0.7 + gl * 1.1, 0)
+                        self._aj_fire(now, note_at(48, i // 3), int(78 + ev * 14), 0.7 + gl * 1.1, 0)
                     else:
-                        self._aj_fire(now, note_at(60 if i & 1 else 72, i), int(28 + mv * 44 + (i % 4) * 5), 0.16 + gl * 0.45, 2)
+                        self._aj_fire(now, note_at(60 if i & 1 else 72, i), int(70 + (i % 4) * 7 + hm * 10), 0.18 + gl * 0.45, 2)
                 ts[i] = hit
 
         elif sc_id == 5:  # GOLDEN CAVE: glowing lanterns crossing midpoint line
@@ -2773,7 +2784,7 @@ class StarfishApp:
                 val = math.sin(st_t * (0.7 + i * 0.16) + i)
                 if cross_sign(i, val):
                     midi = note_at(48 if i < 3 else 60, i)
-                    vel = int(42 + mv * 50)
+                    vel = int(80 + (i % 3) * 6 + hm * 10)
                     self._aj_fire(now, midi, vel, 0.8 + gl * 1.4, 1, (7,) if hm > 0.3 else ())
 
         elif sc_id == 6:  # BLACK HOLE: orbiting particles crossing horizontal event horizon (sin(a))
@@ -2782,9 +2793,9 @@ class StarfishApp:
                 a = st_t * (0.6 + (i % 5) * 0.18) + i * 0.72
                 if cross_sign(i, math.sin(a)):
                     if i < 4:
-                        self._aj_fire(now, note_at(36, i), int(58 + (1.0 - hm) * 44), 1.2 + gl * 2.0, 0, (-12,) if i == 0 else ())
+                        self._aj_fire(now, note_at(36, i), int(84 + (1.0 - hm) * 24), 1.2 + gl * 2.0, 0, (-12,) if i == 0 else ())
                     elif hm > 0.25 and (i % 2 == 0):
-                        self._aj_fire(now, note_at(60, i), int(28 + mv * 42), 0.55 + gl * 1.1, 3)
+                        self._aj_fire(now, note_at(60, i), int(68 + ev * 18 + (i % 3) * 5), 0.55 + gl * 1.1, 3)
 
         elif sc_id == 7:  # SINE RHYTHMS: Lissajous X/Y axis zero-crossings
             fx = 2.0 + math.floor(dn * 4.0)
@@ -2795,11 +2806,11 @@ class StarfishApp:
             if cross_sign(0, sx):
                 step = ts[2] % n_sc
                 ts[2] = (ts[2] + 1) % 32
-                self._aj_fire(now, note_at(36 if (ts[2] % 4 == 0) else 48, step), int(62 + mv * 48), 0.12 + gl * 0.35, 0)
+                self._aj_fire(now, note_at(36 if (ts[2] % 4 == 0) else 48, step), int(92 + (10 if ts[2] % 4 == 0 else 0)), 0.12 + gl * 0.35, 0)
             if cross_sign(1, sy):
                 step = ts[3] % n_sc
                 ts[3] = (ts[3] + 1) % 32
-                self._aj_fire(now, note_at(60, step + int(fx)), int(44 + mv * 44), 0.10 + gl * 0.28, 1, (7,) if hm > 0.65 else ())
+                self._aj_fire(now, note_at(60, step + int(fx)), int(76 + hm * 14), 0.10 + gl * 0.28, 1, (7,) if hm > 0.65 else ())
 
         elif sc_id == 8:  # MANDALA DRIFT: lotus petal rings aligning with zenith gate (CW & CCW safe!)
             petals = 6 + int(dn * 6.0)
@@ -2810,7 +2821,7 @@ class StarfishApp:
                 if primed and bkt != ts[ring]:
                     midi = note_at(48 if ring == 0 else (60 if ring == 1 else 72), ts[ring + 4])
                     ts[ring + 4] = (ts[ring + 4] + 1 + ring) % n_sc
-                    self._aj_fire(now, midi, int(40 + mv * 46), 0.9 + gl * 1.4, ring, harm_intervals(hm, 1) if ring == 0 else ())
+                    self._aj_fire(now, midi, int(76 + (2 - ring) * 8 + hm * 8), 0.9 + gl * 1.4, ring, harm_intervals(hm, 1) if ring == 0 else ())
                 ts[ring] = bkt
 
         elif sc_id == 9:  # GLASS TIDES: ocean sine wave crests crossing screen center
@@ -2819,7 +2830,7 @@ class StarfishApp:
                 cs = math.sin(3.1415 * (1.2 + r * 0.24) + st_t * (0.5 + r * 0.16))
                 if cross_sign(r, cs):
                     midi = note_at(48 if r < 2 else 60, r)
-                    self._aj_fire(now, midi, int(34 + mv * 44), 1.0 + gl * 1.5, 2, (7,) if hm > 0.45 else ())
+                    self._aj_fire(now, midi, int(76 + (r % 3) * 6 + hm * 8), 1.0 + gl * 1.5, 2, (7,) if hm > 0.45 else ())
 
         elif sc_id == 10:  # SOLAR ORBIT: planets passing perihelion gate (angle mod 2pi)
             no = 3 + int(dn * 3.0)
@@ -2828,17 +2839,17 @@ class StarfishApp:
                 ap = (a % tau) / tau
                 if wrap_phase(o, ap):
                     base = 36 if o >= 5 else (48 if o >= 3 else 60)
-                    self._aj_fire(now, note_at(base, o), int(50 + mv * 52), 0.8 + gl * 1.5, 0 if o >= 4 else 1, harm_intervals(hm, 1 if o <= 2 else 0))
+                    self._aj_fire(now, note_at(base, o), int(84 + (10 if o <= 2 else 0) + hm * 8), 0.8 + gl * 1.5, 0 if o >= 4 else 1, harm_intervals(hm, 1 if o <= 2 else 0))
 
         elif sc_id == 11:  # ECHO CANYON: tunnel gates hitting camera + sonar pulse reset
             for d in range(7):
                 z = math.fmod(st_t * 0.55 + d / 7.0, 1.0)
                 if wrap_phase(d, z):
                     midi = note_at(48 if (d & 1) == 0 else 60, d)
-                    self._aj_fire(now, midi, int(48 + mv * 52), 0.20 + gl * 0.55, 0 if d < 2 else 1, (7,) if (hm > 0.5 and d % 3 == 0) else ())
+                    self._aj_fire(now, midi, int(82 + ev * 14 - (d % 3) * 4), 0.20 + gl * 0.55, 0 if d < 2 else 1, (7,) if (hm > 0.5 and d % 3 == 0) else ())
             p_r = math.fmod(st_t * 0.9, 1.0)
             if wrap_phase(10, p_r):
-                self._aj_fire(now, note_at(36, ts[12]), int(64 + mv * 40), 0.35 + gl * 0.5, 2)
+                self._aj_fire(now, note_at(36, ts[12]), int(92 + ev * 12), 0.35 + gl * 0.5, 2)
                 ts[12] = (ts[12] + 2) % n_sc
 
         elif sc_id == 12:  # CRYSTAL BLOOM: prism clusters reaching peak open pulse
@@ -2847,19 +2858,19 @@ class StarfishApp:
                 sv = math.sin(st_t * 0.65 + c_i)
                 if cross_sign(c_i, sv):
                     midi = note_at(60 if c_i % 3 else 72, c_i)
-                    self._aj_fire(now, midi, int(38 + mv * 48), 0.45 + gl * 1.15, 2, harm_intervals(hm, 1) if c_i % 3 == 0 else ())
+                    self._aj_fire(now, midi, int(78 + (c_i % 3) * 6 + hm * 10), 0.45 + gl * 1.15, 2, harm_intervals(hm, 1) if c_i % 3 == 0 else ())
 
         elif sc_id == 13:  # SUBMERGED: sonar pulse sweep + bubbles popping at surface
             son_p = math.fmod(st_t * 0.55, 1.0)
             if wrap_phase(0, son_p):
-                self._aj_fire(now, note_at(36, ts[20]), int(66 + (1.0 - hm) * 40), 0.9 + gl * 1.5, 0)
+                self._aj_fire(now, note_at(36, ts[20]), int(88 + (1.0 - hm) * 20), 0.9 + gl * 1.5, 0)
                 ts[20] = (ts[20] + 1) % n_sc
             nb = min(18, 10 + int(dn * 14.0))
             for i in range(nb):
                 p = math.fmod(st_t * (0.28 + (i % 5) * 0.08) + i * 0.17, 1.0)
                 pop = 1 if p >= 0.90 else 0
                 if primed and pop == 1 and ts[i + 1] == 0:
-                    self._aj_fire(now, note_at(60 if i & 1 else 48, i), int(28 + mv * 40), 0.22 + gl * 0.55, 1)
+                    self._aj_fire(now, note_at(60 if i & 1 else 48, i), int(70 + (i % 4) * 6 + ev * 10), 0.22 + gl * 0.55, 1)
                 ts[i + 1] = pop
 
         elif sc_id == 14:  # PHASE CHIMES: hanging chime tubes crossing vertical center
@@ -2868,7 +2879,7 @@ class StarfishApp:
                 sv = math.sin(st_t * (0.95 + i * 0.13))
                 if cross_sign(i, sv):
                     midi = note_at(60 if i > 3 else 48, i)
-                    vel = int(34 + mv * 50)
+                    vel = int(76 + (i % 4) * 5 + hm * 10)
                     self._aj_fire(now, midi, vel, 0.42 + gl * 1.35, 1, (7,) if (hm > 0.7 and i % 4 == 0) else ())
 
         else:  # 15: STARLIGHT PULSE: constellation web beams firing at zero-crossings
@@ -2878,7 +2889,7 @@ class StarfishApp:
                 s = 1 if sv >= 0.0 else -1
                 if primed and ts[i] == -1 and s == 1:
                     base = 72 if (i % 4 == 0) else (60 if i % 2 else 48)
-                    self._aj_fire(now, note_at(base, i), int(34 + mv * 52), 0.22 + gl * 0.75, 2, (7, 12) if (hm > 0.65 and i % 5 == 0) else ())
+                    self._aj_fire(now, note_at(base, i), int(76 + (i % 4) * 6 + hm * 10), 0.22 + gl * 0.75, 2, (7, 12) if (hm > 0.65 and i % 5 == 0) else ())
                 ts[i] = s
 
         self.vis_trig_primed = True
@@ -3181,6 +3192,29 @@ class StarfishApp:
                     self.ui["arp_latch"] = 1
                     self.arp_next_t = now
                     self.show_hud("ARP + LATCH ON", 1.2)
+        # v25: Hold FX for 5.0s -> reset all FX to original preset defaults (clearing any added FX)
+        if self.fx_hold_since is not None and not self.fx_hold_fired:
+            held = now - self.fx_hold_since
+            if held >= 5.0:
+                self.fx_hold_fired = True
+                self._reset_fx_to_preset()
+            elif held >= 0.5 and (now - self.fx_hold_last_hud) >= 0.15:
+                self.fx_hold_last_hud = now
+                self.show_hud(f"HOLD FX: RESET IN {max(0.0, 5.0 - held):.1f}S", 0.3)
+        # v25: Hold SEQ for 5.0s -> clear ALL drum notes across all 8 voices x 64 steps + p-locks
+        if self.seq_hold_since is not None and not self.seq_hold_fired:
+            held = now - self.seq_hold_since
+            if held >= 5.0:
+                self.seq_hold_fired = True
+                self._push_undo()
+                for v_i in range(8):
+                    for s_i in range(64):
+                        self.lib.mp_set_drum_step(v_i, s_i, 0)
+                self._clear_drum_step_fx()
+                self.show_hud("ALL DRUMS CLEARED", 1.5)
+            elif held >= 0.5 and (now - self.seq_hold_last_hud) >= 0.15:
+                self.seq_hold_last_hud = now
+                self.show_hud(f"HOLD SEQ: CLEAR IN {max(0.0, 5.0 - held):.1f}S", 0.3)
         self.tick_autojam(now)
 
         dt_w = max(0.0, min(0.1, now - self.wheel_last_t))
@@ -3522,6 +3556,62 @@ class StarfishApp:
         if not silent:
             tag = " [ARP]" if self.ui.get("arp_on") else ""
             self.show_hud(f"{p.get('name', f'PRESET {idx + 1}')}{tag}")
+
+    def _reset_fx_to_preset(self):
+        """v25: Hold FX 5s shortcut — reset all FX/LFO/Gate/Sends/Perform FX back to loaded preset defaults."""
+        self._push_undo()
+        p = self.presets[self.preset_idx] if self.presets else {}
+        self.ui["lfo3_depth"] = 0.0
+        self.ui["lfo3_rate"] = 1.0
+        self.ui["lfo4_depth"] = 0.0
+        self.ui["lfo4_rate"] = 1.0
+        self.ui["lfo_target"] = int(p.get("lfoTarget", 0))
+        self.ui["lfo_wave"] = int(p.get("lfoWave", 0))
+        self.ui["lfo2_rate"] = float(p.get("lfo2Rate", 1.8))
+        self.ui["lfo2_depth"] = float(p.get("lfo2Depth", 0.0))
+        self.ui["lfo2_target"] = int(p.get("lfo2Target", 4))
+        self.ui["lfo2_wave"] = int(p.get("lfo2Wave", 0))
+        self.ui["gate_shape"] = int(p.get("gateShape", 0))
+        self.ui["gate_depth"] = float(p.get("gateDepth", 80.0))
+        self.ui["gate_smooth"] = float(p.get("gateSmooth", 25.0))
+        self.ui["gate_rate"] = int(p.get("gateRate", 5))
+        self.ui["shimmer"] = float(p.get("shimmer", 25.0))
+        self.ui["cloud"] = float(p.get("cloud", 28.0))
+        self.ui["feedback"] = float(p.get("feedback", 34.0))
+        self.ui["space_era"] = int(p.get("spaceEra", 1))
+        self.ui["sat_mode"] = int(p.get("satMode", 0))
+        self.ui["synth_fx_send"] = 100.0
+        self.ui["arp_fx_send"] = 70.0
+        self.ui["prog_fx_send"] = 40.0
+        self.ui["synth_dly_send"] = float(p.get("synthDlySend", 70.0))
+        self.ui["arp_dly_send"] = 80.0
+        self.ui["prog_dly_send"] = 15.0
+        self.ui["synth_rev_send"] = float(p.get("synthRevSend", 65.0))
+        self.ui["arp_rev_send"] = 45.0
+        self.ui["prog_rev_send"] = 45.0
+        self.ui["synth_drive"] = 0.0
+        self.ui["arp_drive"] = 0.0
+        self.ui["prog_drive"] = 0.0
+        self.ui["tilt"] = float(p.get("tiltEq", 0.0))
+        self.ui["width"] = float(p.get("msWidth", 100.0))
+        self.ui["punch"] = float(p.get("punch", 20.0))
+        self.perform_fx = 0
+        self.perform_held_pads.clear()
+        self.set_param(P_PERF_FX, 0.0)
+        self.set_param(P_DELAY_MIX, float(p.get("delay", 0.0)))
+        self.set_param(P_DELAY_TIME, float(p.get("delayTime", 38.0)))
+        self.set_param(P_REVERB, float(p.get("reverb", 0.0)))
+        self.set_param(P_DRIVE, float(p.get("drive", 0.0)))
+        self.set_param(P_LFO_RATE, float(p.get("lfoRate", 2.2)))
+        self.set_param(P_LFO_DEPTH, float(p.get("lfoDepth", 0.0)))
+        self.set_param(P_GATE_SHAPE, float(self.ui["gate_shape"]))
+        self.set_param(P_GATE_DEPTH, float(self.ui["gate_depth"]))
+        self.set_param(P_GATE_SMOOTH, float(self.ui["gate_smooth"]))
+        self.set_param(P_GATE_RATE, float(self.ui["gate_rate"]))
+        self._lfo_gate_last_bucket = -1
+        self._lfo_gate_origin = None
+        self._sync_extra_dsp()
+        self.show_hud("FX RESET TO PRESET", 1.5)
 
     def load_drum_pattern(self, pidx):
         if not self.drum_patterns:
@@ -4576,6 +4666,15 @@ class StarfishApp:
                             is_muted = bool(self.mute_mask & (1 << t_idx))
                             self.show_hud(f"{TRACK_NAMES[t_idx]} {'MUTED' if is_muted else 'ON'}", 0.95)
                     elif ev in PAGE_IDS and ev not in ("SAVE", "LOCK", "REC"):
+                        # v25: Arm 5s super shortcuts while preserving immediate short-press page open/cycle
+                        if ev == "FX":
+                            self.fx_hold_since = now_ev
+                            self.fx_hold_fired = False
+                            self.fx_hold_last_hud = 0.0
+                        elif ev == "SEQ":
+                            self.seq_hold_since = now_ev
+                            self.seq_hold_fired = False
+                            self.seq_hold_last_hud = 0.0
                         # v18: Main mode buttons cleanly override ALL overlapping overlays so player is never trapped!
                         was_mix = self.mixer_open
                         was_aj = self.autojam_mode
@@ -4780,6 +4879,13 @@ class StarfishApp:
                         self.show_hud(f"ARP {self.cur_sub('ARP') + 1}/{len(subs)} {subs[self.cur_sub('ARP')]}", 0.9)
                 self.arp_hold_since = None
                 self.arp_hold_fired = False
+            # v25: Release FX / SEQ 5s super-shortcut timers
+            if "FX" in self.btn_down and "FX" not in pressed:
+                self.fx_hold_since = None
+                self.fx_hold_fired = False
+            if "SEQ" in self.btn_down and "SEQ" not in pressed:
+                self.seq_hold_since = None
+                self.seq_hold_fired = False
             # v17: ERASE release without GROUP A-D combo runs normal clear (undoable!)
             if "ERASE" in self.btn_down and "ERASE" not in pressed:
                 if not self.erase_used_combo:
