@@ -3016,8 +3016,15 @@ static void draw_piano_ribbon(uint32_t *fb, const StarfishGfxState *st, int x0, 
 static void draw_space_pendulum_panel(uint32_t *fb, const StarfishGfxState *st, int side, float t, float pk) {
     /* Faithful port of attached space_pendulum_e45d4eed.html:
        Central vertical mast + crown rings + pivot collars + 7 outer bass + 14 inner chime pendulums */
-    float tempo  = 0.18f + clamp01(st->autojam_energy) * 1.45f;           /* K1 TEMPO */
-    float phase_d = 0.005f + clamp01(st->autojam_density / 100.0f) * 0.035f; /* K2 PHASE */
+    /* v24: Ultra-slow curved tempo + K2 COUNT controls exact number of pendulums (2..7 outer, 2..14 inner) */
+    float en_k   = clamp01(st->autojam_energy);
+    float den_k  = clamp01(st->autojam_density / 100.0f);
+    float tempo  = 0.04f + powf(en_k, 1.8f) * 1.40f;                      /* K1 TEMPO (luxuriously slow at low end) */
+    int n_outer  = 2 + (int)(den_k * 5.0f + 0.5f);                        /* K2 COUNT: 2..7 outer bass */
+    int n_inner  = 2 + (int)(den_k * 12.0f + 0.5f);                       /* K2 COUNT: 2..14 inner chime */
+    if (n_outer > 7) n_outer = 7;
+    if (n_inner > 14) n_inner = 14;
+    float phase_d = 0.014f + den_k * 0.018f;                              /* subtle phase separation */
     float swing_d = 0.22f + clamp01(st->autojam_movement / 100.0f) * 1.18f;  /* K3 SWING */
     float trails = clamp01(st->autojam_evolve / 100.0f);                  /* K4 TRAILS */
     float glow_k = 0.25f + clamp01(st->autojam_space / 100.0f) * 0.95f;   /* K5 GLOW */
@@ -3062,10 +3069,10 @@ static void draw_space_pendulum_panel(uint32_t *fb, const StarfishGfxState *st, 
         /* Base plinth collar */
         fb_rect(fb, (int)cx - 18, (int)mast_bot - 2, 36, 4, 0x64748Bu);
 
-        /* Compute & draw 7 outer bass pendulums + connecting wave ribbon */
+        /* Compute & draw n_outer bass pendulums + connecting wave ribbon */
         float ox[7], oy[7];
-        for (int i = 0; i < 7; i++) {
-            float norm = (float)i / 6.0f;
+        for (int i = 0; i < n_outer; i++) {
+            float norm = (n_outer > 1) ? ((float)i / (float)(n_outer - 1)) : 0.0f;
             float collar_y = mast_top + usable_h * (0.04f + norm * 0.16f);
             float len = usable_h * (0.52f + norm * 0.26f);
             float amp = fminf(1.42f, (0.92f - norm * 0.12f) * swing_d);
@@ -3100,12 +3107,12 @@ static void draw_space_pendulum_panel(uint32_t *fb, const StarfishGfxState *st, 
             fb_circle(fb, bx, by, br, OUTER_C[i], 0.96f);
             fb_circle(fb, bx, by, br * 0.44f, C_WHITE, 0.98f);
         }
-        for (int i = 0; i < 6; i++) fb_line(fb, ox[i], oy[i], ox[i + 1], oy[i + 1], 1.4f, 0x38BDF8u, 0.36f);
+        for (int i = 0; i < n_outer - 1; i++) fb_line(fb, ox[i], oy[i], ox[i + 1], oy[i + 1], 1.4f, 0x38BDF8u, 0.36f);
 
-        /* Compute & draw 14 inner chime pendulums + cyan ribbon */
+        /* Compute & draw n_inner chime pendulums + cyan ribbon */
         float ix[14], iy[14];
-        for (int i = 0; i < 14; i++) {
-            float norm = (float)i / 13.0f;
+        for (int i = 0; i < n_inner; i++) {
+            float norm = (n_inner > 1) ? ((float)i / (float)(n_inner - 1)) : 0.0f;
             float collar_y = mast_top + usable_h * (0.20f + norm * 0.28f);
             float len = usable_h * (0.20f + norm * 0.26f);
             float amp = fminf(1.38f, (0.86f - norm * 0.14f) * swing_d);
@@ -3129,7 +3136,7 @@ static void draw_space_pendulum_panel(uint32_t *fb, const StarfishGfxState *st, 
             fb_circle(fb, bx, by, br, INNER_C[i], 0.96f);
             fb_circle(fb, bx, by, br * 0.42f, C_WHITE, 0.98f);
         }
-        for (int i = 0; i < 13; i++) fb_line(fb, ix[i], iy[i], ix[i + 1], iy[i + 1], 1.1f, 0x67E8F9u, 0.42f);
+        for (int i = 0; i < n_inner - 1; i++) fb_line(fb, ix[i], iy[i], ix[i + 1], iy[i + 1], 1.1f, 0x67E8F9u, 0.42f);
     } else {
         /* Screen 2: Live harmonic pendulum resonance field & bass/chime energy arcs */
         fb_glow(fb, cx, 106.0f, 150.0f + pk * 32.0f, 0x0EA5E9u, 0.16f + space_w * 0.14f);
@@ -3167,7 +3174,7 @@ static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side
         "CRYSTAL BLOOM", "SUBMERGED", "PHASE CHIMES", "STARLIGHT PULSE"
     };
     static const char *const VIS_KL[16][4] = {
-        {"TEMPO", "PHASE", "SWING", "TRAILS"},   {"SPEED", "STRINGS", "SWING", "RIPPLE"},
+        {"TEMPO", "COUNT", "SWING", "TRAILS"},   {"SPEED", "STRINGS", "SWING", "RIPPLE"},
         {"DRIFT", "RIDGES", "TIDE", "FADE"},     {"PULSE", "STRINGS", "PLUCK", "VIBRATO"},
         {"RATE", "DROPS", "WIND", "RIPPLES"},    {"ECHOES", "COLUMNS", "SWAY", "GLOW"},
         {"ORBIT", "STARS", "GRAVITY", "TRAILS"}, {"CLOCK", "RATIO", "AMP", "PHASE"},
@@ -3203,7 +3210,7 @@ static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side
     int sc = st->autojam_scene & 15;
     float pk = clamp01(st->peak), np = clamp01(st->note_pulse);
     uint32_t c1 = PAL_A[sc], c2 = PAL_B[sc];
-    float k_spd = 0.35f + clamp01(st->autojam_energy) * 1.55f;
+    float k_spd = 0.06f + powf(clamp01(st->autojam_energy), 1.8f) * 1.55f;
     float k_den = clamp01(st->autojam_density / 100.0f);
     float k_mov = clamp01(st->autojam_movement / 100.0f);
     float k_ev  = clamp01(st->autojam_evolve / 100.0f);
@@ -4299,6 +4306,13 @@ void mp_gfx_render_left(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int
             fb_rrect_border(fb, 110, 104, SF_W - 220, 32, 5.0f, 1.5f, C_CYAN, 1.0f);
             fb_text_center(fb, SF_W / 2, 116, st->hud_text, C_WHITE, 1);
         }
+        if (st->browser_open && st->preset_count > 0) {
+            fb_rrect(fb, 4, 2, SF_W - 8, 22, 3.0f, 0x050C1Au, 0.99f);
+            fb_rrect_border(fb, 4, 2, SF_W - 8, 22, 3.0f, 1.2f, C_CYAN, 0.96f);
+            char bmsg[64];
+            snprintf(bmsg, sizeof(bmsg), "VOICE BROWSER: %.24s  (4D PUSH: LOAD)", st->preset_name[0] ? st->preset_name : "PRESET");
+            fb_text_center(fb, SF_W / 2, 10, bmsg, C_CYAN, 1);
+        }
         blit_buf(fb, dst, stride, dst_x, dst_y, buf_len);
         return;
     }
@@ -4416,14 +4430,14 @@ void mp_gfx_render_left(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int
         draw_swing_overlay(fb, st);
     } else if (st->perform_mode && st->page == PG_HOME) {
         static const char *const PFX[16] = {
-            "ROLL 1/8", "ROLL 1/16", "ROLL 1/32", "TAPE STOP",
-            "LP SWEEP", "HP SWEEP", "FREEZE", "SUB DROP",
-            "BITCRUSH", "DLY THROW", "GATE CHOP", "FLANGER",
-            "OCT +1", "OCT -1", "HALF SPD", "BRK MUTE"
+            "RISER 2B", "RISER 4B", "DOWNER 2B", "TAPE 1B",
+            "LP DN 2B", "HP UP 2B", "WASH FRZ", "SUB DRP2B",
+            "CRSH 2B",  "DLY BLD2B", "GATE 2B", "FLG SWP2B",
+            "SHIM UP2B", "OCT DN2B", "HALF 2B", "NOIS DRP"
         };
         fb_rrect(fb, x0 + 6, y0 + 6, pw - 12, ph - 12, 4.0f, 0x050912u, 0.94f);
         fb_rrect_border(fb, x0 + 6, y0 + 6, pw - 12, ph - 12, 4.0f, 1.5f, C_ORANGE, 0.95f);
-        fb_text(fb, x0 + 14, y0 + 10, "PERFORM PUNCH-IN FX  (HOLD PADS)", C_ORANGE, 1);
+        fb_text(fb, x0 + 14, y0 + 10, "PERFORM MULTI-BAR FX  (HOLD PADS)", C_ORANGE, 1);
         int cw = (pw - 40) / 4, ch = (ph - 44) / 4;
         for (int r = 0; r < 4; r++) {
             for (int c = 0; c < 4; c++) {
@@ -4548,13 +4562,17 @@ void mp_gfx_render_right(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, in
         return;
     }
     if (st->autojam_mode) {
-        draw_autojam_pano(fb, st, 1);
-        blit_buf(fb, dst, stride, dst_x, dst_y, buf_len);
-        return;
+        if (!(st->browser_open && st->preset_count > 0)) {
+            draw_autojam_pano(fb, st, 1);
+            blit_buf(fb, dst, stride, dst_x, dst_y, buf_len);
+            return;
+        }
+        /* v24: When 4D encoder opens preset browser in Pad Mode, render full crisp browser matching Synth mode */
+        fb_clear(fb, C_BG);
+    } else {
+        fb_clear(fb, C_BG);
+        draw_top_tabs(fb, 4, st->page, 0, 0);
     }
-
-    fb_clear(fb, C_BG);
-    draw_top_tabs(fb, 4, st->page, 0, 0);
 
     if (st->file_active == 2) {
         fb_rrect(fb, 24, 72, SF_W - 48, 124, 6.0f, 0x140808u, 0.98f);
