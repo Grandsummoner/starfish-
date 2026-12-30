@@ -223,10 +223,10 @@ REC_COUNTIN_OPTS = ["OFF", "1 BAR", "2 BAR"]
 TRACK_NAMES = ("SYNTH", "ARP", "PROG", "DRUMS")
 MOD_DESTS = ["CUTOFF", "VIBRATO", "RESO", "DRIVE", "CHORUS", "PW/WT", "PITCH", "TREMOLO"]
 PERFORM_FX_NAMES = [
-    "OFF",       "SPACE CLS", "SPACE SHM", "NOISE RZR", "SHPRD RZR",
-    "DJ LPF",    "DJ HPF",    "LOOP FWD",  "LOOP REV",
-    "DLY HPF",   "DLY LPF",   "SNAR ROLL", "TAPE STOP",
-    "GATE 1/8",  "GATE 1/16", "GATE TRIP", "GATE STUT",
+    "OFF",       "PUMP 1/4",  "KILL SUB",  "LPF 1/16",  "HPF 1/16",
+    "RPT 1/4",   "RPT 1/8",   "RPT 1/16",  "REV 1/16",
+    "DLY 1/16",  "DLY 3/16",  "ROLL 1/16", "TAPE BRK",
+    "CHOP 1/16", "OFFBT 16",  "ACID 16",   "TRIP 16",
 ]
 COND_NAMES = ["ALL", "1:2", "2:2", "1:4", "2:4", "3:4", "4:4", "FILL", "!FILL"]
 DEFAULT_ENGINES = [
@@ -322,6 +322,7 @@ BANK_X_PATH = os.path.join(HERE, "bank_x.json")
 LOCK_BANK_PATH = os.path.join(HERE, "lock_bank.json")
 GLOBAL_STATE_PATH = os.path.join(HERE, "starfish_global.json")
 PRESET_GAINS_PATH = os.path.join(HERE, "starfish_preset_gains.json")
+DRUM_LEVELS_PATH = os.path.join(HERE, "drum_kit_levels.json")
 MASCOT_TITLES = [
     "BEACH CHILLIN", "MOON EXPLORER", "SUB CAPTAIN",
     "CAMPFIRE JAM", "ROCKET SKATER", "STARFISH CHEF",
@@ -1270,6 +1271,8 @@ class StarfishApp:
         self.global_state = self._load_json_dict(GLOBAL_STATE_PATH)
         self.master_gain_db = max(-24.0, min(6.0, float(self.global_state.get("master_gain_db", 0.0))))
         self.preset_gains = self._load_json_dict(PRESET_GAINS_PATH)
+        self.drum_kit_levels = self._load_json_dict(DRUM_LEVELS_PATH)
+        self._load_drum_kit_levels(self.drum_kit)
         # v12/v13: double-click STOP, KB/CHORD/NOTES/PERFORM modes, LOCK chain, Smart Strip PB/MOD
         self.last_stop_t = 0.0
         self.kb_mode = False
@@ -1745,6 +1748,33 @@ class StarfishApp:
             key = str(self.preset_idx)
             self.preset_gains[key] = round(float(self.ui.get("gain_db", 0.0)), 2)
             self._save_json_dict(PRESET_GAINS_PATH, self.preset_gains)
+
+    def _save_drum_kit_levels(self):
+        key = str(int(self.drum_kit) % max(1, len(self.drum_kits)))
+        self.drum_kit_levels[key] = [round(float(self.drum_params[v]["level"]), 1) for v in range(8)]
+        self._save_json_dict(DRUM_LEVELS_PATH, self.drum_kit_levels)
+
+    def _load_drum_kit_levels(self, kit_idx):
+        key = str(int(kit_idx) % max(1, len(self.drum_kits)))
+        saved = self.drum_kit_levels.get(key)
+        if isinstance(saved, list) and len(saved) >= 8:
+            for v in range(8):
+                try:
+                    self.drum_params[v]["level"] = max(0.0, min(100.0, float(saved[v])))
+                except Exception:
+                    pass
+        else:
+            for v in range(8):
+                self.drum_params[v]["level"] = 90.0
+        self._sync_drum_ui_from_voice()
+
+    def _apply_drum_kit(self, kit_idx, show_hud=True):
+        self.drum_kit = int(kit_idx) % max(1, len(self.drum_kits))
+        self.set_param(P_DRUM_KIT, float(self.drum_kit))
+        self._load_drum_kit_levels(self.drum_kit)
+        self._push_drum_voice_params()
+        if show_hud:
+            self.show_hud(f"Drum Kit: {self.drum_kits[self.drum_kit][:16]}", 1.1)
 
     def apply_vel_curve(self, raw_val, analog_max):
         if self.fixed_vel or int(self.ui.get("vel_curve", 1)) == 3:
@@ -3964,7 +3994,7 @@ class StarfishApp:
         if page == "SAVE":
             # v21: 4 save-relevant settings for Bank X Save menu
             return [("BANK X", "ui", "save_slot", 0, BANK_X_SLOTS - 1, "SL"),
-                    ("SAVE MODE", "ui", "save_mode", 0, 1, "SM"),
+                    ("SAVE MODE", "ui", "save_mode", 0, 1, "SVM"),
                     ("INCL FX", "ui", "save_incl_fx", 0, 1, "OF"),
                     ("INCL ARP", "ui", "save_incl_arp", 0, 1, "OF")]
         if page == "MIXER_DUCK":
@@ -4034,14 +4064,14 @@ class StarfishApp:
         if unit == "LGB":
             _, bi = self._lfo_gate_bar_interval(val)
             return LFO_GATE_BAR_LABELS[bi]
-        if unit == "SM": return SAVE_MODES[iv & 1] if iv in (0, 1) and abs(val - iv) < 0.01 else f"{iv:+d}ST"
+        if unit == "SVM": return SAVE_MODES[iv & 1]
+        if unit == "SM": return f"{iv:+d}ST"
         if unit == "DT": return f"{val / 100:.2f}S"
         if unit == "MA": return _fmt_env_ms(val, 3000)
         if unit == "MF": return _fmt_env_ms(val, 2500)
         if unit == "MS": return f"{iv}MS"
         if unit == "SR": return f"{val * 0.05:.1f}HZ"
         if unit == "CT": return f"+{int(round(val * 0.78))}C"
-        if unit == "SM": return f"{iv:+d}ST"
         if unit == "DB": return f"{val:+.1f}DB"
         if unit == "TQ": return "FLAT" if iv == 0 else f"{iv:+d}"
         if unit == "RO": return f"+{iv}"
@@ -4249,7 +4279,7 @@ class StarfishApp:
             nv = cur * (1.035 ** steps)
         elif unit in ("HF", "DB"):
             nv = cur + steps * 0.25
-        elif is_discrete or unit in ("SL", "AC", "RO", "BPM", "SM", "TQ"):
+        elif is_discrete or unit in ("SL", "AC", "RO", "BPM", "SM", "SVM", "TQ"):
             nv = round(cur + (1 if steps > 0 else -1))
         else:
             nv = cur + steps * 1.5
@@ -4368,6 +4398,11 @@ class StarfishApp:
                 self.drum_params[self.sel_drum & 7][short] = float(nv)
                 if hasattr(self.lib, "mp_set_drum_voice_param"):
                     self.lib.mp_set_drum_voice_param(self.sel_drum & 7, kind_map[key], ctypes.c_float(float(nv)))
+                if key == "drum_level":
+                    self._save_drum_kit_levels()
+                if self.page == "SEQ" and self.seq_held_pads:
+                    for hp in list(self.seq_held_pads):
+                        self.seq_plocked_pads.add(hp)
             elif key in ("drum_prob", "drum_retrig", "drum_nudge", "drum_cond"):
                 short = key[5:]
                 self.drum_params[self.sel_drum & 7][short] = nv
@@ -4404,6 +4439,9 @@ class StarfishApp:
                     for s in range(16):
                         on = 1 if (hits > 0 and (((s + rot) % 16) * hits) % 16 < hits) else 0
                         self.lib.mp_set_drum_step(self.sel_drum & 7, b_i * 16 + s, on)
+                if self.page == "SEQ" and self.seq_held_pads:
+                    for hp in list(self.seq_held_pads):
+                        self.seq_plocked_pads.add(hp)
                 vname = self.drum_names[self.sel_drum % len(self.drum_names)]
                 self.show_hud(f"EUCLID {vname}: {hits} HITS (R{rot})", 1.0)
 
@@ -5090,9 +5128,7 @@ class StarfishApp:
                         self.show_hud(f"BANK X{ns:03d} {'[USED]' if str(ns) in self.bank_x else '[EMPTY]'}", 0.9)
                     elif self.page == "SEQ":
                         # v23: In SEQ mode, 4D encoder picks Drum Kits (never Synth presets)
-                        self.drum_kit = (self.drum_kit + step) % max(1, len(self.drum_kits))
-                        self.set_param(P_DRUM_KIT, float(self.drum_kit))
-                        self.show_hud(f"Drum Kit: {self.drum_kits[self.drum_kit][:16]}", 1.1)
+                        self._apply_drum_kit(self.drum_kit + step, show_hud=True)
                     else:
                         # v13: Clearer toast label "Synth Algo: X"
                         cur = int(self.params[P_OSC_WAVE]) % len(self.engines)
@@ -5139,9 +5175,7 @@ class StarfishApp:
                         elif self.page == "SEQ" and not self.autojam_mode:
                             # v23: In SEQ mode, 4D push cycles Drum Kits instead of opening Synth preset browser!
                             self.browser_open = False
-                            self.drum_kit = (self.drum_kit + (-1 if self.shift_down else 1)) % max(1, len(self.drum_kits))
-                            self.set_param(P_DRUM_KIT, float(self.drum_kit))
-                            self.show_hud(f"Drum Kit: {self.drum_kits[self.drum_kit][:16]}", 1.1)
+                            self._apply_drum_kit(self.drum_kit + (-1 if self.shift_down else 1), show_hud=True)
                         else:
                             if not self.browser_open:
                                 # v20/v23: Open Synth preset browser (also freed up in Pad Mode!)
@@ -5165,9 +5199,7 @@ class StarfishApp:
                             # v12: 4D UP/DOWN cycles Drum Pattern (0..39)
                             self.load_drum_pattern(self.drum_pat + (1 if ev == "up" else -1))
                         else:
-                            self.drum_kit = (self.drum_kit + (1 if ev == "up" else -1)) % max(1, len(self.drum_kits))
-                            self.set_param(P_DRUM_KIT, float(self.drum_kit))
-                            self.show_hud(f"Drum Kit: {self.drum_kits[self.drum_kit][:16]}", 1.1)
+                            self._apply_drum_kit(self.drum_kit + (1 if ev == "up" else -1), show_hud=True)
                     elif ev in ("left", "right"):
                         if self.page == "SEQ" and not self.browser_open and not self.autojam_mode:
                             # v12: 4D LEFT/RIGHT jumps VIEW BAR (1..4)

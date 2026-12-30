@@ -217,14 +217,22 @@ typedef struct {
     int voice_idx;
     float phase;
     float phase2;
+    float metal_ph[6];
     float env;
+    float body_env;
+    float snap_env;
     float pitch_env;
     float click_env;
+    float age_s;
     float tone;
     float decay;
     float env_mul;
+    float body_mul;
+    float snap_mul;
     float level;
     float bp_s1, bp_s2;
+    float bp_l, bp_b;
+    float hp_s1, hp_s2;
 } DrumHit;
 
 /* Trance Gate 16-step patterns matching Python GATE_SHAPES[20] (v19: +8 IDM/Euclid/Poly shapes) */
@@ -745,26 +753,26 @@ static void ks_excite(Voice *v, int midi) {
  * 0:TR-808 1:TR-909 2:TR-707 3:TR-626 4:TR-606 5:TR-1000 6:LINNDRUM 7:LM-1 8:OBERHEIM DMX 9:ROLAND R-100
  * 10:CR-78 11:EDM PUNCH 12:IDM GLITCH 13:AMBIENT AIR 14:EDM+AMBI 15:SOFT FELT 16:LO-FI DUST 17:ELECTRO 18:DNB JUNGLE 19:INDUSTRIAL */
 static const float KIT_BASE[20] = {
-    0.86f, 1.02f, 1.08f, 1.04f, 1.12f, 0.98f, 0.94f, 0.96f, 0.88f, 1.10f,
+    0.96f, 1.04f, 1.08f, 1.04f, 1.12f, 0.98f, 0.94f, 0.96f, 0.88f, 1.10f,
     1.16f, 0.95f, 1.28f, 0.84f, 0.92f, 0.80f, 0.88f, 0.84f, 1.18f, 0.76f
 };
 static const float KIT_DEC[20] = {
-    1.45f, 0.92f, 0.72f, 0.78f, 0.70f, 1.02f, 0.88f, 0.84f, 1.08f, 0.74f,
+    1.62f, 0.94f, 0.72f, 0.78f, 0.70f, 1.02f, 0.88f, 0.84f, 1.08f, 0.74f,
     0.82f, 1.06f, 0.52f, 1.38f, 1.18f, 1.25f, 0.86f, 1.28f, 0.62f, 0.95f
 };
 static const float KIT_GAIN[20] = {
-    1.04f, 1.06f, 0.98f, 0.98f, 0.96f, 1.08f, 1.04f, 1.00f, 1.04f, 0.96f,
-    0.84f, 1.10f, 0.92f, 0.52f, 0.86f, 0.48f, 0.88f, 1.02f, 1.04f, 1.00f
+    1.08f, 1.10f, 0.98f, 0.98f, 0.96f, 1.08f, 1.04f, 1.00f, 1.04f, 0.96f,
+    0.84f, 1.10f, 0.92f, 0.56f, 0.88f, 0.52f, 0.90f, 1.04f, 1.06f, 1.02f
 };
 /* Click / transient punch strength */
 static const float KIT_SOFT[20] = {
-    0.45f, 1.15f, 1.00f, 0.96f, 0.85f, 1.18f, 1.05f, 0.92f, 1.08f, 1.10f,
-    0.55f, 1.25f, 1.20f, 0.22f, 0.68f, 0.18f, 0.52f, 0.95f, 1.15f, 1.22f
+    0.32f, 1.22f, 1.00f, 0.96f, 0.85f, 1.18f, 1.05f, 0.92f, 1.08f, 1.10f,
+    0.55f, 1.25f, 1.20f, 0.24f, 0.68f, 0.20f, 0.54f, 0.95f, 1.15f, 1.22f
 };
 /* Noise low-pass smoothing coefficient (lower = warmer / darker, higher = crisper — ALWAYS ear-safe!) */
 static const float KIT_HLC[20] = {
-    0.34f, 0.44f, 0.48f, 0.42f, 0.46f, 0.46f, 0.38f, 0.35f, 0.40f, 0.45f,
-    0.26f, 0.46f, 0.52f, 0.18f, 0.24f, 0.14f, 0.22f, 0.42f, 0.48f, 0.40f
+    0.38f, 0.50f, 0.48f, 0.42f, 0.46f, 0.48f, 0.40f, 0.36f, 0.42f, 0.46f,
+    0.28f, 0.48f, 0.52f, 0.20f, 0.26f, 0.16f, 0.24f, 0.44f, 0.50f, 0.42f
 };
 
 static void trigger_drum(int v, float vel) {
@@ -775,18 +783,31 @@ static void trigger_drum(int v, float vel) {
     float kd = KIT_DEC[kit] * clampf(g_drum_decay[v] / 100.0f, 0.25f, 2.2f);
     float kt = clampf((g_drum_tone[v] / 100.0f) * KIT_SOFT[kit], 0.04f, 1.0f);
 
+    /* Authentic hi-hat choke: closed hat quickly chokes open hat */
+    if (v == 2 && g_drum_hits[3].active) {
+        g_drum_hits[3].env_mul = expf(-1.0f / (0.014f * SAMPLE_RATE));
+    }
+
     DrumHit *h = &g_drum_hits[v];
     h->active = 1;
     h->voice_idx = v;
     h->phase = 0.0f;
     h->phase2 = 0.0f;
+    for (int m = 0; m < 6; m++) h->metal_ph[m] = (float)m * 0.137f;
     h->env = 1.0f;
+    h->body_env = 1.0f;
+    h->snap_env = 1.0f;
     h->pitch_env = 1.0f;
-    h->click_env = KIT_SOFT[kit];
+    h->click_env = 1.0f;
+    h->age_s = 0.0f;
     h->tone = kt;
     h->level = vel * g_drum_vol[v] * KIT_GAIN[kit];
     h->bp_s1 = 0.0f;
     h->bp_s2 = 0.0f;
+    h->bp_l = 0.0f;
+    h->bp_b = 0.0f;
+    h->hp_s1 = 0.0f;
+    h->hp_s2 = 0.0f;
 
     if (vel > 0.05f) {
         float dp = clampf(vel * (0.4f + 0.6f * KIT_GAIN[kit]), 0.15f, 1.0f);
@@ -800,17 +821,29 @@ static void trigger_drum(int v, float vel) {
         }
     }
 
+    float body_dec = 0.11f;
+    float snap_dec = 0.14f;
     switch (v) {
-        case 0: h->tone = 50.0f * kp;  h->decay = 0.26f * kd; break; /* BD */
-        case 1: h->tone = 188.0f * kp; h->decay = 0.17f * kd; break; /* SD */
-        case 2: h->tone = 440.0f * kp; h->decay = 0.048f * kd; break; /* CH */
-        case 3: h->tone = 390.0f * kp; h->decay = 0.24f * kd; break; /* OH */
-        case 4: h->tone = 112.0f * kp; h->decay = 0.22f * kd; break; /* LT */
-        case 5: h->tone = 180.0f * kp; h->decay = 0.17f * kd; break; /* HT */
-        case 6: h->tone = 340.0f * kp; h->decay = 0.15f * kd; break; /* CP */
-        default: h->tone = 780.0f * kp; h->decay = 0.062f * kd; break; /* RS */
+        case 0:
+            if (kit == 0) { h->tone = 52.0f * (kp / 0.96f); h->decay = 0.34f * kd; }      /* TR-808 deep long sub boom */
+            else if (kit == 1) { h->tone = 51.0f * kp; h->decay = 0.25f * kd; }           /* TR-909 punchy club kick */
+            else { h->tone = 50.0f * kp; h->decay = 0.26f * kd; }
+            break;
+        case 1:
+            if (kit == 0) { h->tone = 180.0f * (kp / 0.96f); h->decay = 0.21f * kd; body_dec = 0.095f * kd; snap_dec = 0.19f * kd; } /* TR-808 dual-T + snappy */
+            else if (kit == 1) { h->tone = 186.0f * kp; h->decay = 0.20f * kd; body_dec = 0.082f * kd; snap_dec = 0.175f * kd; }     /* TR-909 fat punch + crisp wires */
+            else { h->tone = 190.0f * kp; h->decay = 0.19f * kd; body_dec = 0.088f * kd; snap_dec = 0.165f * kd; }
+            break;
+        case 2: h->tone = 440.0f * kp; h->decay = (kit == 0 ? 0.042f : kit == 1 ? 0.046f : 0.048f) * kd; break; /* CH */
+        case 3: h->tone = 390.0f * kp; h->decay = (kit == 0 ? 0.28f  : kit == 1 ? 0.26f  : 0.24f)  * kd; break; /* OH */
+        case 4: h->tone = (kit == 0 ? 96.0f : kit == 1 ? 108.0f : 112.0f) * kp; h->decay = 0.24f * kd; break;   /* LT */
+        case 5: h->tone = (kit == 0 ? 162.0f : kit == 1 ? 174.0f : 180.0f) * kp; h->decay = 0.18f * kd; break;  /* HT */
+        case 6: h->tone = 340.0f * kp; h->decay = (kit == 0 ? 0.21f : kit == 1 ? 0.17f : 0.16f) * kd; break;    /* CP */
+        default: h->tone = (kit == 0 ? 1640.0f : kit == 1 ? 920.0f : 780.0f) * kp; h->decay = (kit == 0 ? 0.036f : 0.055f) * kd; break; /* RS */
     }
-    h->env_mul = expf(-1.0f / (fmaxf(0.015f, h->decay) * SAMPLE_RATE));
+    h->env_mul  = expf(-1.0f / (fmaxf(0.014f, h->decay) * SAMPLE_RATE));
+    h->body_mul = expf(-1.0f / (fmaxf(0.025f, body_dec) * SAMPLE_RATE));
+    h->snap_mul = expf(-1.0f / (fmaxf(0.030f, snap_dec) * SAMPLE_RATE));
 }
 
 static void render_block(float *out_lr, int frames) {
@@ -983,32 +1016,31 @@ static void render_block(float *out_lr, int frames) {
         }
         g_perf_prev = perf_fx;
     }
-    /* v26: OXI Meta + Tape + 4 Gate durations (1, 2, or 4 bars synced to BPM) */
+    /* v29: 16 tight 1/16 & four-on-the-floor Performance FX durations (1 or 2 bars synced to BPM) */
     static const float PERF_BARS[17] = {
-        2.0f,
-        2.0f, 2.0f, 2.0f, 4.0f,  /* 1-4: SPACE CLS, SPACE SHM, NOISE RZR, SHPRD RZR */
-        2.0f, 2.0f, 2.0f, 2.0f,  /* 5-8: DJ LPF, DJ HPF, LOOP FWD, LOOP REV */
-        2.0f, 2.0f, 2.0f, 1.0f,  /* 9-12: DLY HPF, DLY LPF, SNAR ROLL, TAPE STOP */
-        2.0f, 2.0f, 2.0f, 2.0f   /* 13-16: GATE 1/8, 1/16, TRIP, STUT */
+        1.0f,
+        1.0f, 1.0f, 1.0f, 1.0f,  /* 1-4: PUMP 1/4, KILL SUB, LPF 1/16, HPF 1/16 */
+        1.0f, 1.0f, 1.0f, 1.0f,  /* 5-8: RPT 1/4, RPT 1/8, RPT 1/16, REV 1/16 */
+        1.0f, 2.0f, 1.0f, 1.0f,  /* 9-12: DLY 1/16, DLY 3/16, ROLL 1/16, TAPE BRK */
+        1.0f, 1.0f, 1.0f, 1.0f   /* 13-16: CHOP 1/16, OFFBT 16, ACID 16, TRIP 16 */
     };
     float perf_bar_sec = (60.0f / bpm) * 4.0f * PERF_BARS[perf_fx > 0 ? perf_fx : (g_perf_last_fx > 0 ? g_perf_last_fx : 0)];
-    float perf_inc = 1.0f / fmaxf(SAMPLE_RATE * 0.5f, perf_bar_sec * SAMPLE_RATE);
+    float perf_inc = 1.0f / fmaxf(SAMPLE_RATE * 0.35f, perf_bar_sec * SAMPLE_RATE);
 
     /* Gate step frequency synced to BPM (1/2, 1/4, 3/16D, 1/8, 1/8T, 1/16, 1/16T, 1/32) */
     static const float GATE_MULT[8] = {0.125f, 0.25f, 0.333333f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f};
     float gate_step_hz = (bpm / 60.0f) * 4.0f * GATE_MULT[gate_rate];
     float gate_slew = 1.0f - expf(-1.0f / ((0.0015f + gate_smooth * 0.045f) * SAMPLE_RATE));
 
-    /* Reverb tank feedback & damping from SPACE mode + OXI Meta Space/Riser/Delay/Roll FX */
+    /* Reverb tank feedback & damping from SPACE mode + subtle wash on DLY/ROLL perform FX */
     float rev_fb, rev_damp;
-    if (space_era == 4 || perf_fx == 2) { rev_fb = 0.986f; rev_damp = 0.06f; } /* FREEZE / SPACE SHM */
-    else if (perf_fx == 1 || perf_fx == 3 || perf_fx == 4) { rev_fb = 0.945f; rev_damp = 0.14f; } /* SPACE CLS / RISERS */
-    else if (perf_fx == 9 || perf_fx == 10 || perf_fx == 11) { rev_fb = 0.89f; rev_damp = 0.18f; } /* DLY / ROLL WASH */
+    if (space_era == 4) { rev_fb = 0.986f; rev_damp = 0.06f; }       /* FREEZE */
+    else if (perf_fx == 9 || perf_fx == 10 || perf_fx == 11) { rev_fb = 0.85f; rev_damp = 0.20f; } /* DLY / ROLL WASH */
     else if (space_era == 3) { rev_fb = 0.88f; rev_damp = 0.25f; }   /* ARENA */
     else if (space_era == 2) { rev_fb = 0.84f; rev_damp = 0.18f; }   /* COSMOS */
     else if (space_era == 1) { rev_fb = 0.76f; rev_damp = 0.34f; }   /* HALL */
     else { rev_fb = 0.64f; rev_damp = 0.42f; }                       /* PLATE */
-    rev_fb = clampf(rev_fb, 0.25f, (space_era == 4 || perf_fx == 2) ? 0.990f : 0.95f);
+    rev_fb = clampf(rev_fb, 0.25f, (space_era == 4) ? 0.990f : 0.95f);
 
     float peak_l = 0.0f, peak_r = 0.0f;
     float band_lo_acc = 0.0f, band_md_acc = 0.0f, band_hi_acc = 0.0f;
@@ -1541,80 +1573,167 @@ static void render_block(float *out_lr, int frames) {
         for (int dv = 0; dv < DRUM_VOICES; dv++) {
             DrumHit *h = &g_drum_hits[dv];
             if (!h->active) continue;
+            h->age_s += 1.0f / SAMPLE_RATE;
             h->env *= h->env_mul;
-            h->pitch_env *= (cur_kit == 0 || cur_kit == 17) ? 0.9978f : (cur_kit == 12 ? 0.9945f : 0.9968f);
-            h->click_env *= (cur_kit == 1 || cur_kit == 5 || cur_kit == 11) ? 0.986f : 0.982f;
-            if (h->env < 0.0012f) { h->active = 0; continue; }
-            float p_sweep = (dv == 0) ? ((cur_kit == 0) ? 2.8f : (cur_kit == 1 || cur_kit == 11 || cur_kit == 5) ? 5.2f : (cur_kit == 12) ? 7.0f : 4.2f)
-                                      : ((dv == 4 || dv == 5) ? 1.8f : (dv == 1 ? 1.1f : 0.5f));
+            h->body_env *= h->body_mul;
+            h->snap_env *= h->snap_mul;
+            /* Kit-authentic pitch & click envelope speeds */
+            float p_dec = (cur_kit == 0) ? 0.9974f : (cur_kit == 1) ? 0.9956f : (cur_kit == 12 ? 0.9942f : 0.9966f);
+            float c_dec = (cur_kit == 1 || cur_kit == 5 || cur_kit == 11) ? 0.985f : 0.980f;
+            h->pitch_env *= p_dec;
+            h->click_env *= c_dec;
+            if (h->env < 0.0009f && h->snap_env < 0.0009f) { h->active = 0; continue; }
+
+            float p_sweep = (dv == 0) ? ((cur_kit == 0) ? 2.1f : (cur_kit == 1) ? 4.4f : (cur_kit == 5 || cur_kit == 11) ? 5.0f : (cur_kit == 12) ? 6.8f : 3.9f)
+                                      : ((dv == 4 || dv == 5) ? 1.65f : (dv == 1 ? ((cur_kit == 1) ? 0.95f : 0.55f) : 0.35f));
             float hz = h->tone * (1.0f + p_sweep * h->pitch_env);
             h->phase += hz / SAMPLE_RATE;
             if (h->phase >= 1.0f) h->phase -= 1.0f;
+
             float kt = clampf(g_drum_tone[dv] / 100.0f, 0.08f, 1.0f);
-            /* Ear-safe damped noise via per-voice 1-pole LP (eliminates piercing 18-24 kHz hiss!) */
             float nraw = frand();
-            float n_coef = clampf(k_hlc * (0.55f + 0.55f * kt), 0.10f, 0.58f);
+            float n_coef = clampf(k_hlc * (0.58f + 0.58f * kt), 0.12f, 0.68f);
             h->bp_s1 += (nraw - h->bp_s1) * n_coef;
-            /* Soft high-pass tilt against previous sample for crisp snare/hat snap without sub mud */
-            float n_hp = h->bp_s1 - h->bp_s2 * (dv == 2 || dv == 3 ? 0.62f : 0.25f);
-            h->bp_s2 += (h->bp_s1 - h->bp_s2) * 0.12f;
+            /* Two-stage HP tilt for crisp, ear-safe snare wire & hat snap */
+            h->hp_s1 += (h->bp_s1 - h->hp_s1) * ((dv == 2 || dv == 3) ? 0.34f : 0.14f);
+            float n_hp = h->bp_s1 - h->hp_s1;
+            h->bp_s2 += (n_hp - h->bp_s2) * 0.48f;
+
             float s = 0.0f;
             float v_trim = 1.0f;
+            float out_env = h->env;
+
             if (dv == 0) {
-                float body = sinf(h->phase * 2.0f * (float)M_PI);
-                if (cur_kit == 1 || cur_kit == 5 || cur_kit == 11 || cur_kit == 18) {
-                    /* 909 / TR-1000 / EDM / DnB hard transient click + thick sub punch */
-                    float click = (sinf(h->phase * 6.283f * 3.0f) * 0.55f + h->bp_s1 * 0.55f) * h->click_env * (0.45f + 0.35f * kt);
-                    s = fast_tanh((body * (1.15f + 0.45f * h->pitch_env) + click) * 1.38f);
+                /* KICK DRUM */
+                float body = sinf(h->phase * 6.2831853f);
+                if (cur_kit == 0) {
+                    /* Authentic TR-808 BD: pure long bridged-T sine boom, silky subtle click, warm sub punch */
+                    float sat_b = body + 0.08f * sinf(h->phase * 12.56637f) * h->pitch_env;
+                    float clk = (h->age_s < 0.0028f) ? (h->bp_s1 * (0.14f + 0.24f * kt) * (1.0f - h->age_s / 0.0028f)) : 0.0f;
+                    s = fast_tanh((sat_b * (1.08f + 0.22f * h->pitch_env) + clk) * 1.18f);
+                    v_trim = 1.32f;
+                } else if (cur_kit == 1) {
+                    /* Authentic TR-909 BD: punchy triangle/sine body, rapid pitch drop, unmistakable beater click + noise burst */
+                    float tri = 1.0f - 4.0f * fabsf(h->phase - 0.5f);
+                    float b909 = body * 0.78f + tri * 0.28f;
+                    float b_env = (h->age_s < 0.0045f) ? (1.0f - h->age_s / 0.0045f) : 0.0f;
+                    float beater = (b_env * b_env) * (0.48f + 0.52f * kt) * (0.55f + 0.45f * n_hp);
+                    float punch = sinf(h->phase * 18.8495f) * h->click_env * h->click_env * (0.28f + 0.22f * kt);
+                    s = fast_tanh((b909 * (1.28f + 0.52f * h->pitch_env) + beater + punch) * 1.44f);
+                    v_trim = 1.30f;
+                } else if (cur_kit == 5 || cur_kit == 11 || cur_kit == 18) {
+                    float click = (sinf(h->phase * 18.8495f) * 0.52f + n_hp * 0.58f) * h->click_env * (0.48f + 0.36f * kt);
+                    s = fast_tanh((body * (1.18f + 0.46f * h->pitch_env) + click) * 1.38f);
+                    v_trim = 1.26f;
                 } else if (cur_kit == 6 || cur_kit == 7 || cur_kit == 8) {
-                    /* LinnDrum / LM-1 / Oberheim DMX warm gated punch */
-                    s = fast_tanh((body * 1.15f + sinf(h->phase * 4.0f * (float)M_PI) * 0.18f + h->bp_s1 * h->click_env * 0.45f) * 1.28f);
+                    s = fast_tanh((body * 1.15f + sinf(h->phase * 12.56637f) * 0.18f + h->bp_s1 * h->click_env * 0.45f) * 1.28f);
+                    v_trim = 1.24f;
                 } else if (cur_kit == 12) {
-                    /* IDM Glitch FM micro-ping kick */
-                    float fm = sinf(h->phase * 2.0f * (float)M_PI + h->pitch_env * 4.5f * sinf(h->phase * 5.0f * (float)M_PI));
-                    s = fast_tanh((body * 0.65f + fm * 0.55f + h->bp_s1 * h->click_env * 0.60f) * 1.3f);
+                    float fm = sinf(h->phase * 6.2831853f + h->pitch_env * 4.5f * sinf(h->phase * 15.70796f));
+                    s = fast_tanh((body * 0.65f + fm * 0.55f + h->bp_s1 * h->click_env * 0.60f) * 1.30f);
+                    v_trim = 1.22f;
                 } else if (cur_kit == 13 || cur_kit == 15) {
-                    /* Ambient Air / Soft Felt gentle velvety mallet thump */
                     s = body * 0.92f + h->bp_s1 * h->click_env * 0.14f;
+                    v_trim = 1.18f;
                 } else if (cur_kit == 19) {
-                    /* Industrial distorted anvil kick */
                     s = fast_tanh((body * 1.85f + n_hp * h->click_env * 0.65f) * 2.1f);
+                    v_trim = 1.20f;
                 } else if (cur_kit == 16) {
-                    /* Lo-Fi dusty warm thump */
                     s = fast_tanh((body * 1.2f + h->bp_s1 * h->click_env * 0.25f) * 1.25f) * 0.92f;
+                    v_trim = 1.22f;
                 } else {
-                    /* TR-808 / 707 / 626 / 606 / R-100 / CR-78 / Electro / EDM+Ambi */
-                    float clk_amt = (cur_kit == 0 || cur_kit == 14) ? 0.24f : 0.48f;
-                    s = fast_tanh((body * (1.08f + 0.36f * h->pitch_env) + h->bp_s1 * h->click_env * clk_amt) * 1.25f);
+                    float clk_amt = (cur_kit == 14) ? 0.24f : 0.46f;
+                    s = fast_tanh((body * (1.08f + 0.36f * h->pitch_env) + n_hp * h->click_env * clk_amt) * 1.25f);
+                    v_trim = 1.24f;
                 }
-                v_trim = 1.24f;
             } else if (dv == 1) {
-                float body = sinf(h->phase * 2.0f * (float)M_PI);
-                float snap = (cur_kit == 1 || cur_kit == 5 || cur_kit == 6 || cur_kit == 8 || cur_kit == 18) ? 0.78f : (cur_kit == 13 || cur_kit == 15 ? 0.30f : 0.60f);
-                float b_lvl = (cur_kit == 6 || cur_kit == 8 || cur_kit == 11) ? 0.62f : 0.48f;
-                s = fast_tanh((body * b_lvl + n_hp * (0.42f + snap * kt)) * 1.22f);
-                v_trim = 0.95f;
+                /* SNARE DRUM — dual-tone resonant body + SVF bandpass snare wires + crisp stick transient */
+                float ratio2 = (cur_kit == 0) ? 1.833f : (cur_kit == 1) ? 1.745f : 1.68f;
+                h->phase2 += (hz * ratio2) / SAMPLE_RATE;
+                if (h->phase2 >= 1.0f) h->phase2 -= 1.0f;
+                float osc1 = sinf(h->phase * 6.2831853f);
+                float osc2 = sinf(h->phase2 * 6.2831853f);
+                float body = (cur_kit == 0) ? (osc1 * 0.64f + osc2 * 0.48f)  /* TR-808 180Hz + 330Hz twin-T */
+                           : (cur_kit == 1) ? (osc1 * 0.70f + osc2 * 0.38f + (1.0f - 4.0f * fabsf(h->phase - 0.5f)) * 0.16f) /* TR-909 */
+                           : (osc1 * 0.68f + osc2 * 0.32f);
+
+                /* Bandpass-focused snare wires using per-hit SVF (sits cleanly around 1.8-4.5 kHz!) */
+                float bf = (cur_kit == 0) ? (0.28f + kt * 0.22f)
+                         : (cur_kit == 1) ? (0.24f + kt * 0.24f)
+                         : (0.20f + kt * 0.24f);
+                h->bp_l = sanitize(h->bp_l + bf * h->bp_b);
+                float b_hp = nraw - h->bp_l - 0.42f * h->bp_b;
+                h->bp_b = sanitize(h->bp_b + bf * b_hp);
+                float wires = h->bp_b * 0.72f + n_hp * (0.28f + 0.32f * kt);
+
+                /* Short crisp stick crack at t < 3ms */
+                float crack = (h->age_s < 0.0032f) ? (nraw * (1.0f - h->age_s / 0.0032f) * (0.35f + 0.35f * kt)) : 0.0f;
+                float b_gain = (cur_kit == 0) ? 0.62f : (cur_kit == 1) ? 0.76f : (cur_kit == 6 || cur_kit == 8 ? 0.72f : 0.58f);
+                float w_gain = (cur_kit == 0) ? (0.68f + 0.78f * kt)
+                             : (cur_kit == 1) ? (0.72f + 0.85f * kt)
+                             : (cur_kit == 13 || cur_kit == 15) ? (0.28f + 0.32f * kt)
+                             : (0.58f + 0.72f * kt);
+                s = fast_tanh((body * b_gain * h->body_env + wires * w_gain * h->snap_env + crack) * 1.38f);
+                out_env = 1.0f; /* body_env & snap_env already shape the snare precisely */
+                v_trim = (cur_kit == 0 || cur_kit == 1) ? 1.18f : 1.08f;
             } else if (dv == 2 || dv == 3) {
-                h->phase2 += (hz * (cur_kit == 12 ? 1.732f : 1.4142f)) / SAMPLE_RATE;
-                if (h->phase2 >= 1.0f) h->phase2 -= 1.0f;
-                float met = sinf(h->phase * 6.283f) * sinf(h->phase2 * 6.283f); /* silky bandlimited metal (no raw aliasing!) */
-                s = (met * 0.28f + n_hp * (0.42f + 0.34f * kt));
-                v_trim = (cur_kit == 13 || cur_kit == 14 || cur_kit == 15) ? 0.42f : 0.54f;
+                /* HI-HATS — Authentic 6-oscillator inharmonic square bank (TR-808/909 classic ratios) + HPF/BPF air */
+                static const float METAL_HZ[6] = { 205.3f, 304.4f, 369.6f, 522.7f, 540.0f, 800.0f };
+                float fscale = (hz / ((dv == 2) ? 440.0f : 390.0f)) * ((cur_kit == 1) ? 1.08f : (cur_kit == 12 ? 1.24f : 1.0f));
+                float met_sum = 0.0f;
+                for (int m = 0; m < 6; m++) {
+                    h->metal_ph[m] += (METAL_HZ[m] * fscale) / SAMPLE_RATE;
+                    if (h->metal_ph[m] >= 1.0f) h->metal_ph[m] -= 1.0f;
+                    met_sum += (h->metal_ph[m] < 0.5f) ? 0.1667f : -0.1667f;
+                }
+                /* Two-stage high-pass shapes metallic bank into crisp non-aliased shimmer */
+                float hp_c = (cur_kit == 0) ? 0.42f : (cur_kit == 1) ? 0.48f : 0.40f;
+                h->hp_s2 += (met_sum - h->hp_s2) * hp_c;
+                float met_hp = met_sum - h->hp_s2;
+                float bf = clampf(0.46f + kt * 0.24f, 0.30f, 0.72f);
+                h->bp_l = sanitize(h->bp_l + bf * h->bp_b);
+                float b_hp = met_hp - h->bp_l - 0.65f * h->bp_b;
+                h->bp_b = sanitize(h->bp_b + bf * b_hp);
+                float met_lvl = (cur_kit == 0) ? 2.40f : (cur_kit == 1) ? 2.15f : 1.55f;
+                float air_lvl = (cur_kit == 0) ? (0.42f + 0.48f * kt) : (cur_kit == 1) ? (0.72f + 0.68f * kt) : (0.78f + 0.56f * kt);
+                s = fast_tanh((h->bp_b * met_lvl + n_hp * air_lvl) * 1.45f);
+                v_trim = (cur_kit == 13 || cur_kit == 14 || cur_kit == 15) ? 0.54f : (cur_kit == 0 || cur_kit == 1 ? 0.92f : 0.78f);
             } else if (dv == 4 || dv == 5) {
-                s = fast_tanh(sinf(h->phase * 2.0f * (float)M_PI) * (0.95f + 0.28f * h->pitch_env + 0.16f * kt * sinf(h->phase * 4.0f * (float)M_PI)));
-                v_trim = 0.88f;
+                /* TOMS — warm analog sine + second harmonic knock on attack */
+                float knock = (cur_kit == 1) ? 0.26f : 0.12f;
+                s = fast_tanh(sinf(h->phase * 6.2831853f) * (0.98f + 0.32f * h->pitch_env + knock * h->click_env * sinf(h->phase * 12.56637f)));
+                v_trim = (cur_kit == 0 || cur_kit == 1) ? 0.96f : 0.88f;
             } else if (dv == 6) {
-                float burst = (h->env > 0.70f) ? (0.35f + 0.65f * fabsf(sinf(h->phase * 26.0f))) : 1.0f;
-                s = fast_tanh(n_hp * (0.68f + 0.35f * kt) * burst * 1.25f);
-                v_trim = 0.82f;
+                /* CLAP — Authentic 3-burst micro-flam (~11ms apart) + bandpass reverb tail */
+                float ag = h->age_s;
+                float flam = 0.0f;
+                if (ag < 0.011f)      flam = expf(-ag * 280.0f);
+                else if (ag < 0.022f) flam = expf(-(ag - 0.011f) * 280.0f) * 0.95f;
+                else if (ag < 0.033f) flam = expf(-(ag - 0.022f) * 260.0f) * 0.92f;
+                else                  flam = expf(-(ag - 0.033f) * ((cur_kit == 0) ? 10.5f : 14.0f)) * 0.88f;
+                float bf = (cur_kit == 0) ? (0.14f + kt * 0.12f) : (0.19f + kt * 0.16f);
+                h->bp_l = sanitize(h->bp_l + bf * h->bp_b);
+                float b_hp = nraw - h->bp_l - 0.32f * h->bp_b;
+                h->bp_b = sanitize(h->bp_b + bf * b_hp);
+                s = fast_tanh(h->bp_b * (0.95f + 0.45f * kt) * flam * 1.48f);
+                out_env = 1.0f;
+                if (ag > h->decay * 1.8f && flam < 0.002f) { h->active = 0; continue; }
+                v_trim = (cur_kit == 0 || cur_kit == 1) ? 1.04f : 0.88f;
             } else {
-                h->phase2 += (hz * 1.504f) / SAMPLE_RATE;
+                /* RIMSHOT / CLAVE — authentic 808 resonant woody pulse / 909 crisp click */
+                h->phase2 += (hz * ((cur_kit == 0) ? 0.292f : 1.504f)) / SAMPLE_RATE;
                 if (h->phase2 >= 1.0f) h->phase2 -= 1.0f;
-                float rtone = (sinf(h->phase * 6.283f) + 0.7f * sinf(h->phase2 * 6.283f)) * 0.42f;
-                s = fast_tanh((rtone + n_hp * 0.22f * kt) * 1.25f);
-                v_trim = 0.74f;
+                if (cur_kit == 0) {
+                    float r1 = 1.0f - 4.0f * fabsf(h->phase - 0.5f);
+                    float r2 = 1.0f - 4.0f * fabsf(h->phase2 - 0.5f);
+                    s = fast_tanh((r1 * 0.65f + r2 * 0.55f + n_hp * 0.12f * kt) * 1.45f);
+                } else {
+                    float rtone = (sinf(h->phase * 6.2831853f) + 0.72f * sinf(h->phase2 * 6.2831853f)) * 0.45f;
+                    s = fast_tanh((rtone + n_hp * 0.28f * kt) * 1.38f);
+                }
+                v_trim = 0.84f;
             }
-            dsum += s * h->env * h->level * v_trim * 0.295f; /* v15: punchy studio-balanced drums */
+            dsum += s * out_env * h->level * v_trim * 0.295f; /* v29: punchy studio-balanced drums */
         }
         if (drm_bus == 1) dsum = fast_tanh(dsum * 1.48f) * 0.92f;
         else if (drm_bus == 2) dsum = fast_tanh(dsum * 1.95f) * 0.95f;
@@ -1805,86 +1924,58 @@ static void render_block(float *out_lr, int frames) {
             float p2 = p * p;
             float wl = dry_l, wr = dry_r;
             if (active_pfx == 1) {
-                /* 1=SPACE CLS: OXI Meta Classic Space — long-tail warm filtered reverb wash */
-                float lp_k = 0.46f - p * 0.22f;
-                g_perf_lp_l = sanitize(g_perf_lp_l + (rl - g_perf_lp_l) * lp_k);
-                g_perf_lp_r = sanitize(g_perf_lp_r + (rr - g_perf_lp_r) * lp_k);
-                float dry_k = 0.85f - p * 0.45f;
-                float wet_k = 0.35f + p * 0.95f;
-                wl = dry_l * dry_k + g_perf_lp_l * wet_k;
-                wr = dry_r * dry_k + g_perf_lp_r * wet_k;
+                /* 1=PUMP 1/4: Tight four-on-the-floor sidechain duck/pump synced to quarter beat */
+                g_perf_gate_ph += (bpm / 60.0f) / SAMPLE_RATE;
+                if (g_perf_gate_ph >= 1.0f) g_perf_gate_ph -= 1.0f;
+                float shape = g_perf_gate_ph;
+                float duck = 0.08f + 0.92f * powf(shape, 0.55f);
+                g_perf_gate_sm += (duck - g_perf_gate_sm) * 0.025f;
+                wl = dry_l * g_perf_gate_sm;
+                wr = dry_r * g_perf_gate_sm;
             } else if (active_pfx == 2) {
-                /* 2=SPACE SHM: OXI Meta Experimental Space — bright shimmer / black-hole wash */
-                float hp_k = 0.03f + p * 0.14f;
-                g_perf_hp_l = sanitize(g_perf_hp_l + (rl - g_perf_hp_l) * hp_k);
-                g_perf_hp_r = sanitize(g_perf_hp_r + (rr - g_perf_hp_r) * hp_k);
-                g_perf_tone_ph += (523.25f + p * 22.0f) / SAMPLE_RATE;
-                if (g_perf_tone_ph >= 1.0f) g_perf_tone_ph -= 1.0f;
-                float shim_l = (rl - g_perf_hp_l) * (0.9f + 0.35f * fast_sin01(g_perf_tone_ph));
-                float shim_r = (rr - g_perf_hp_r) * (0.9f + 0.35f * fast_sin01(g_perf_tone_ph + 0.25f));
-                wl = dry_l * (0.65f - p * 0.40f) + (rl * 0.72f + shim_l * 0.45f) * (0.45f + p * 0.85f);
-                wr = dry_r * (0.65f - p * 0.40f) + (rr * 0.72f + shim_r * 0.45f) * (0.45f + p * 0.85f);
+                /* 2=KILL SUB: Clean ~220 Hz resonant high-pass bass kill for four-on-the-floor drops */
+                float fc = 0.028f;
+                float q = 0.88f;
+                float hp_l = dry_l - g_perf_res_lp_l - q * g_perf_res_bp_l;
+                g_perf_res_bp_l = sanitize(g_perf_res_bp_l + fc * hp_l);
+                g_perf_res_lp_l = sanitize(g_perf_res_lp_l + fc * g_perf_res_bp_l);
+                float hp_r = dry_r - g_perf_res_lp_r - q * g_perf_res_bp_r;
+                g_perf_res_bp_r = sanitize(g_perf_res_bp_r + fc * hp_r);
+                g_perf_res_lp_r = sanitize(g_perf_res_lp_r + fc * g_perf_res_bp_r);
+                wl = hp_l * 1.04f;
+                wr = hp_r * 1.04f;
             } else if (active_pfx == 3) {
-                /* 3=NOISE RZR: OXI Meta Mode 1 Riser — HPF + reverb + rising resonant noise build */
-                float hp_k = 0.02f + p2 * 0.34f;
-                g_perf_hp_l = sanitize(g_perf_hp_l + (dry_l - g_perf_hp_l) * hp_k);
-                g_perf_hp_r = sanitize(g_perf_hp_r + (dry_r - g_perf_hp_r) * hp_k);
-                float ns = frand();
-                float bf = 0.035f + p2 * 0.48f;
-                g_perf_bp_lp = sanitize(g_perf_bp_lp + bf * g_perf_bp_bp);
-                float bp_hp = ns - g_perf_bp_lp - 0.16f * g_perf_bp_bp;
-                g_perf_bp_bp = sanitize(g_perf_bp_bp + bf * bp_hp);
-                float rwash = clampf(g_perf_bp_bp * (0.04f + p2 * 0.18f), -0.26f, 0.26f);
-                float d_hp = 1.0f - p * 0.65f;
-                wl = (dry_l * d_hp + (dry_l - g_perf_hp_l) * (1.0f - d_hp)) + rl * (p * 0.65f) + rwash;
-                wr = (dry_r * d_hp + (dry_r - g_perf_hp_r) * (1.0f - d_hp)) + rr * (p * 0.65f) + rwash;
+                /* 3=LPF 1/16: Rhythmic 1/16 resonant low-pass pulsing sweep */
+                g_perf_gate_ph += ((bpm / 60.0f) * 4.0f) / SAMPLE_RATE;
+                if (g_perf_gate_ph >= 1.0f) g_perf_gate_ph -= 1.0f;
+                float env16 = 1.0f - g_perf_gate_ph;
+                float fc = 0.032f + env16 * env16 * (0.42f + (1.0f - p) * 0.22f);
+                float q = 0.68f;
+                float hp_l = dry_l - g_perf_res_lp_l - q * g_perf_res_bp_l;
+                g_perf_res_bp_l = sanitize(g_perf_res_bp_l + fc * hp_l);
+                g_perf_res_lp_l = sanitize(g_perf_res_lp_l + fc * g_perf_res_bp_l);
+                float hp_r = dry_r - g_perf_res_lp_r - q * g_perf_res_bp_r;
+                g_perf_res_bp_r = sanitize(g_perf_res_bp_r + fc * hp_r);
+                g_perf_res_lp_r = sanitize(g_perf_res_lp_r + fc * g_perf_res_bp_r);
+                wl = g_perf_res_lp_l * 1.06f;
+                wr = g_perf_res_lp_r * 1.06f;
             } else if (active_pfx == 4) {
-                /* 4=SHPRD RZR: OXI Meta Mode 2 Riser — HPF + reverb + true 5-octave Shepard tone riser */
-                float hp_k = 0.015f + p2 * 0.28f;
-                g_perf_hp_l = sanitize(g_perf_hp_l + (dry_l - g_perf_hp_l) * hp_k);
-                g_perf_hp_r = sanitize(g_perf_hp_r + (dry_r - g_perf_hp_r) * hp_k);
-                g_perf_shep_ph += (0.20f + p * 0.42f) / SAMPLE_RATE;
-                if (g_perf_shep_ph >= 1.0f) g_perf_shep_ph -= 1.0f;
-                float shep = 0.0f;
-                for (int k = 0; k < 5; k++) {
-                    float kp = fmodf(g_perf_shep_ph + (float)k * 0.2f, 1.0f);
-                    float w = 0.5f - 0.5f * cosf(kp * 6.2831853f); /* smooth Hann window */
-                    float hz = 55.0f * powf(2.0f, kp * 5.0f);
-                    g_perf_shep_vph[k] += hz / SAMPLE_RATE;
-                    if (g_perf_shep_vph[k] >= 1.0f) g_perf_shep_vph[k] -= 1.0f;
-                    shep += fast_sin01(g_perf_shep_vph[k]) * w;
-                }
-                float s_out = shep * (0.014f + p * 0.052f);
-                float d_hp = 1.0f - p * 0.58f;
-                wl = (dry_l * d_hp + (dry_l - g_perf_hp_l) * (1.0f - d_hp)) + rl * (0.20f + p * 0.65f) + s_out;
-                wr = (dry_r * d_hp + (dry_r - g_perf_hp_r) * (1.0f - d_hp)) + rr * (0.20f + p * 0.65f) + s_out;
-            } else if (active_pfx == 5) {
-                /* 5=DJ LPF: OXI Meta DJ Filter — smooth resonant low-pass sweep (~12 kHz -> ~180 Hz) */
-                float fc = 0.024f + (1.0f - p) * (1.0f - p) * 0.68f;
-                float q = 0.58f;
+                /* 4=HPF 1/16: Crisp 1/16 rising resonant high-pass chopper */
+                g_perf_gate_ph += ((bpm / 60.0f) * 4.0f) / SAMPLE_RATE;
+                if (g_perf_gate_ph >= 1.0f) g_perf_gate_ph -= 1.0f;
+                float fc = 0.018f + p2 * 0.24f + g_perf_gate_ph * 0.14f;
+                float q = 0.80f;
                 float hp_l = dry_l - g_perf_res_lp_l - q * g_perf_res_bp_l;
                 g_perf_res_bp_l = sanitize(g_perf_res_bp_l + fc * hp_l);
                 g_perf_res_lp_l = sanitize(g_perf_res_lp_l + fc * g_perf_res_bp_l);
                 float hp_r = dry_r - g_perf_res_lp_r - q * g_perf_res_bp_r;
                 g_perf_res_bp_r = sanitize(g_perf_res_bp_r + fc * hp_r);
                 g_perf_res_lp_r = sanitize(g_perf_res_lp_r + fc * g_perf_res_bp_r);
-                wl = g_perf_res_lp_l * 1.08f;
-                wr = g_perf_res_lp_r * 1.08f;
-            } else if (active_pfx == 6) {
-                /* 6=DJ HPF: OXI Meta DJ Filter — smooth resonant high-pass sweep (~45 Hz -> ~3.8 kHz) */
-                float fc = 0.012f + p2 * 0.52f;
-                float q = 0.60f;
-                float hp_l = dry_l - g_perf_res_lp_l - q * g_perf_res_bp_l;
-                g_perf_res_bp_l = sanitize(g_perf_res_bp_l + fc * hp_l);
-                g_perf_res_lp_l = sanitize(g_perf_res_lp_l + fc * g_perf_res_bp_l);
-                float hp_r = dry_r - g_perf_res_lp_r - q * g_perf_res_bp_r;
-                g_perf_res_bp_r = sanitize(g_perf_res_bp_r + fc * hp_r);
-                g_perf_res_lp_r = sanitize(g_perf_res_lp_r + fc * g_perf_res_bp_r);
-                wl = hp_l * 1.06f;
-                wr = hp_r * 1.06f;
-            } else if (active_pfx == 7 || active_pfx == 8) {
-                /* 7=LOOP FWD, 8=LOOP REV: OXI Meta clock-synced forward/reverse beat-repeat looper */
-                float div = (p < 0.35f) ? 1.0f : ((p < 0.72f) ? 0.5f : 0.25f); /* 1/4 -> 1/8 -> 1/16 */
+                wl = hp_l * 1.02f;
+                wr = hp_r * 1.02f;
+            } else if (active_pfx >= 5 && active_pfx <= 8) {
+                /* 5=RPT 1/4, 6=RPT 1/8, 7=RPT 1/16, 8=REV 1/16: Exact clock-synced beat-repeat grabs */
+                float div = (active_pfx == 5) ? 1.0f : (active_pfx == 6) ? 0.5f : 0.25f;
                 int llen = (int)(SAMPLE_RATE * (60.0f / bpm) * div);
                 if (llen < 1024) llen = 1024;
                 if (llen > PERF_BUF_LEN - 256) llen = PERF_BUF_LEN - 256;
@@ -1893,72 +1984,61 @@ static void render_block(float *out_lr, int frames) {
                     g_perf_loop_start = (g_perf_w - llen) & (PERF_BUF_LEN - 1);
                     g_perf_loop_pos = 0;
                 }
-                int ridx = (active_pfx == 7)
-                    ? ((g_perf_loop_start + g_perf_loop_pos) & (PERF_BUF_LEN - 1))
-                    : ((g_perf_loop_start + (llen - 1 - g_perf_loop_pos)) & (PERF_BUF_LEN - 1));
-                /* Short 64-sample cosine edge fade prevents wrap clicks */
+                int ridx = (active_pfx == 8)
+                    ? ((g_perf_loop_start + (llen - 1 - g_perf_loop_pos)) & (PERF_BUF_LEN - 1))
+                    : ((g_perf_loop_start + g_perf_loop_pos) & (PERF_BUF_LEN - 1));
                 float edge = 1.0f;
                 if (g_perf_loop_pos < 64) edge = (float)g_perf_loop_pos / 64.0f;
                 else if (g_perf_loop_pos > llen - 64) edge = (float)(llen - g_perf_loop_pos) / 64.0f;
-                wl = g_perf_l[ridx] * (0.25f + 0.75f * edge);
-                wr = g_perf_r[ridx] * (0.25f + 0.75f * edge);
+                wl = g_perf_l[ridx] * (0.28f + 0.72f * edge);
+                wr = g_perf_r[ridx] * (0.28f + 0.72f * edge);
                 g_perf_loop_pos++;
                 if (g_perf_loop_pos >= llen) g_perf_loop_pos = 0;
             } else if (active_pfx == 9 || active_pfx == 10) {
-                /* 9=DLY HPF, 10=DLY LPF: OXI Meta clocked filtered stereo delay + subtle reverb wash */
-                float beats = (active_pfx == 9) ? 0.75f : 0.50f; /* 3/16D bright vs 1/8 warm */
+                /* 9=DLY 1/16 (tight slap dub), 10=DLY 3/16 (dotted house/techno ping-pong echo) */
+                float beats = (active_pfx == 9) ? 0.25f : 0.75f;
                 int dlen = (int)(SAMPLE_RATE * (60.0f / bpm) * beats);
                 if (dlen < 1024) dlen = 1024;
                 if (dlen > PERF_BUF_LEN - 64) dlen = PERF_BUF_LEN - 64;
                 int ri = (g_perf_w - dlen) & (PERF_BUF_LEN - 1);
                 float dl_in = g_perf_dly_l[ri];
                 float dr_in = g_perf_dly_r[ri];
-                float fb_k = 0.56f + p * 0.22f;
-                float fl_l, fl_r;
-                if (active_pfx == 9) {
-                    /* High-pass echo keeps low end spotless */
-                    g_perf_dly_hp_l = sanitize(g_perf_dly_hp_l + (dl_in - g_perf_dly_hp_l) * 0.14f);
-                    g_perf_dly_hp_r = sanitize(g_perf_dly_hp_r + (dr_in - g_perf_dly_hp_r) * 0.14f);
-                    fl_l = dl_in - g_perf_dly_hp_l;
-                    fl_r = dr_in - g_perf_dly_hp_r;
-                } else {
-                    /* Warm analog low-pass dub echo */
-                    g_perf_dly_lp_l = sanitize(g_perf_dly_lp_l + (dl_in - g_perf_dly_lp_l) * 0.18f);
-                    g_perf_dly_lp_r = sanitize(g_perf_dly_lp_r + (dr_in - g_perf_dly_lp_r) * 0.18f);
-                    fl_l = g_perf_dly_lp_l;
-                    fl_r = g_perf_dly_lp_r;
-                }
+                float fb_k = (active_pfx == 9) ? (0.58f + p * 0.22f) : (0.54f + p * 0.26f);
+                g_perf_dly_hp_l = sanitize(g_perf_dly_hp_l + (dl_in - g_perf_dly_hp_l) * 0.14f);
+                g_perf_dly_hp_r = sanitize(g_perf_dly_hp_r + (dr_in - g_perf_dly_hp_r) * 0.14f);
+                float fl_l = dl_in - g_perf_dly_hp_l;
+                float fl_r = dr_in - g_perf_dly_hp_r;
                 g_perf_dly_l[g_perf_w] = sanitize(dry_l + fl_r * fb_k);
                 g_perf_dly_r[g_perf_w] = sanitize(dry_r + fl_l * fb_k);
-                wl = dry_l * 0.85f + fl_l * (0.48f + p * 0.42f) + rl * 0.24f;
-                wr = dry_r * 0.85f + fl_r * (0.48f + p * 0.42f) + rr * 0.24f;
+                wl = dry_l * 0.86f + fl_l * (0.52f + p * 0.42f) + rl * 0.18f;
+                wr = dry_r * 0.86f + fl_r * (0.52f + p * 0.42f) + rr * 0.18f;
             } else if (active_pfx == 11) {
-                /* 11=SNAR ROLL: OXI Meta Gater-Roller — accelerating filtered snare roll + reverb build */
-                float rmult = (p < 0.35f) ? 2.0f : ((p < 0.72f) ? 4.0f : 8.0f); /* 1/8 -> 1/16 -> 1/32 */
+                /* 11=ROLL 1/16: Four-on-the-floor snare roll locked to 1/16 -> 1/32 */
+                float rmult = (p < 0.58f) ? 4.0f : 8.0f;
                 g_perf_roll_ph += ((bpm / 60.0f) * rmult) / SAMPLE_RATE;
                 if (g_perf_roll_ph >= 1.0f) {
                     g_perf_roll_ph -= 1.0f;
                     g_perf_roll_env = 1.0f;
                 }
-                g_perf_roll_env *= 0.9990f - p * 0.0004f;
-                float hp_k = 0.015f + p2 * 0.22f;
+                g_perf_roll_env *= 0.9988f - p * 0.0004f;
+                float hp_k = 0.02f + p2 * 0.24f;
                 g_perf_hp_l = sanitize(g_perf_hp_l + (dry_l - g_perf_hp_l) * hp_k);
                 g_perf_hp_r = sanitize(g_perf_hp_r + (dry_r - g_perf_hp_r) * hp_k);
                 float ns = frand();
-                float bf = 0.24f + p * 0.26f;
+                float bf = 0.26f + p * 0.24f;
                 g_perf_bp_lp = sanitize(g_perf_bp_lp + bf * g_perf_bp_bp);
-                float bp_hp = ns - g_perf_bp_lp - 0.38f * g_perf_bp_bp;
+                float bp_hp = ns - g_perf_bp_lp - 0.36f * g_perf_bp_bp;
                 g_perf_bp_bp = sanitize(g_perf_bp_bp + bf * bp_hp);
-                g_perf_tone_ph += (185.0f + g_perf_roll_env * 85.0f) / SAMPLE_RATE;
+                g_perf_tone_ph += (188.0f + g_perf_roll_env * 80.0f) / SAMPLE_RATE;
                 if (g_perf_tone_ph >= 1.0f) g_perf_tone_ph -= 1.0f;
-                float sn = (g_perf_bp_bp * 0.22f + fast_sin01(g_perf_tone_ph) * 0.10f) * g_perf_roll_env * g_perf_roll_env * (0.45f + p * 0.65f);
-                float d_hp = 1.0f - p * 0.50f;
-                wl = (dry_l * d_hp + (dry_l - g_perf_hp_l) * (1.0f - d_hp)) * (0.88f - p * 0.25f) + sn + rl * (p * 0.45f);
-                wr = (dry_r * d_hp + (dry_r - g_perf_hp_r) * (1.0f - d_hp)) * (0.88f - p * 0.25f) + sn + rr * (p * 0.45f);
+                float sn = (g_perf_bp_bp * 0.26f + fast_sin01(g_perf_tone_ph) * 0.12f) * g_perf_roll_env * g_perf_roll_env * (0.50f + p * 0.65f);
+                float d_hp = 1.0f - p * 0.54f;
+                wl = (dry_l * d_hp + (dry_l - g_perf_hp_l) * (1.0f - d_hp)) * (0.90f - p * 0.24f) + sn + rl * (p * 0.32f);
+                wr = (dry_r * d_hp + (dry_r - g_perf_hp_r) * (1.0f - d_hp)) * (0.90f - p * 0.24f) + sn + rr * (p * 0.32f);
             } else if (active_pfx == 12) {
-                /* 12=TAPE STOP: Kept classic turntable/tape pitch-down brake over 1 bar */
-                float tgt = fmaxf(0.0f, 1.0f - p * 1.12f);
-                g_perf_tape_spd += (tgt - g_perf_tape_spd) * 0.0025f;
+                /* 12=TAPE BRK: Tight turntable/tape pitch-down brake */
+                float tgt = fmaxf(0.0f, 1.0f - p * 1.15f);
+                g_perf_tape_spd += (tgt - g_perf_tape_spd) * 0.0028f;
                 g_perf_rpos += g_perf_tape_spd;
                 while (g_perf_rpos >= (float)PERF_BUF_LEN) g_perf_rpos -= (float)PERF_BUF_LEN;
                 while (g_perf_rpos < 0.0f) g_perf_rpos += (float)PERF_BUF_LEN;
@@ -1968,35 +2048,33 @@ static void render_block(float *out_lr, int frames) {
                 wl = (g_perf_l[p1] * (1.0f - pf) + g_perf_l[p2i] * pf) * tgain;
                 wr = (g_perf_r[p1] * (1.0f - pf) + g_perf_r[p2i] * pf) * tgain;
             } else {
-                /* 13=GATE 1/8, 14=GATE 1/16, 15=GATE TRIP (1/8T), 16=GATE STUT (syncopated 16-step) */
+                /* 13=CHOP 1/16, 14=OFFBT 16, 15=ACID 16, 16=TRIP 16 */
                 float gm_tgt = 1.0f;
                 if (active_pfx == 13) {
-                    g_perf_gate_ph += ((bpm / 60.0f) * 2.0f) / SAMPLE_RATE;
-                    if (g_perf_gate_ph >= 1.0f) g_perf_gate_ph -= 1.0f;
-                    gm_tgt = (g_perf_gate_ph < 0.48f) ? 1.0f : 0.14f;
-                } else if (active_pfx == 14) {
                     g_perf_gate_ph += ((bpm / 60.0f) * 4.0f) / SAMPLE_RATE;
                     if (g_perf_gate_ph >= 1.0f) g_perf_gate_ph -= 1.0f;
-                    gm_tgt = (g_perf_gate_ph < 0.46f) ? 1.0f : 0.10f;
+                    gm_tgt = (g_perf_gate_ph < 0.45f) ? 1.0f : 0.08f;
+                } else if (active_pfx == 14) {
+                    static const uint8_t OFFBT[16] = { 0,0,1,1, 0,0,1,1, 0,0,1,1, 0,0,1,1 };
+                    g_perf_gate_ph += ((bpm / 60.0f) * 4.0f) / SAMPLE_RATE;
+                    if (g_perf_gate_ph >= 16.0f) g_perf_gate_ph -= 16.0f;
+                    int st_i = ((int)g_perf_gate_ph) & 15;
+                    gm_tgt = OFFBT[st_i] ? 1.0f : 0.08f;
                 } else if (active_pfx == 15) {
-                    g_perf_gate_ph += ((bpm / 60.0f) * 3.0f) / SAMPLE_RATE; /* 1/8T triplet gallop */
-                    if (g_perf_gate_ph >= 1.0f) g_perf_gate_ph -= 1.0f;
-                    gm_tgt = (g_perf_gate_ph < 0.52f) ? 1.0f : 0.12f;
-                } else {
-                    static const uint8_t STUT_PAT[16] = { 1,0,1,1, 0,1,0,1, 1,0,1,0, 1,1,0,1 };
+                    static const uint8_t ACID_PAT[16] = { 1,0,1,1, 0,1,0,1, 1,0,1,0, 1,1,0,1 };
                     g_perf_gate_ph += ((bpm / 60.0f) * 4.0f) / SAMPLE_RATE;
                     if (g_perf_gate_ph >= 16.0f) g_perf_gate_ph -= 16.0f;
                     int st_i = ((int)g_perf_gate_ph) & 15;
                     float sub = g_perf_gate_ph - (float)st_i;
-                    gm_tgt = (STUT_PAT[st_i] && sub < 0.72f) ? 1.0f : 0.10f;
+                    gm_tgt = (ACID_PAT[st_i] && sub < 0.72f) ? 1.0f : 0.10f;
+                } else {
+                    g_perf_gate_ph += ((bpm / 60.0f) * 6.0f) / SAMPLE_RATE; /* 1/16T triplet roll */
+                    if (g_perf_gate_ph >= 1.0f) g_perf_gate_ph -= 1.0f;
+                    gm_tgt = (g_perf_gate_ph < 0.50f) ? 1.0f : 0.10f;
                 }
-                g_perf_gate_sm += (gm_tgt - g_perf_gate_sm) * 0.016f;
-                float hp_k = 0.008f + p * 0.09f;
-                g_perf_hp_l = sanitize(g_perf_hp_l + (dry_l - g_perf_hp_l) * hp_k);
-                g_perf_hp_r = sanitize(g_perf_hp_r + (dry_r - g_perf_hp_r) * hp_k);
-                float d_hp = 1.0f - p * 0.35f;
-                wl = (dry_l * d_hp + (dry_l - g_perf_hp_l) * (1.0f - d_hp)) * g_perf_gate_sm;
-                wr = (dry_r * d_hp + (dry_r - g_perf_hp_r) * (1.0f - d_hp)) * g_perf_gate_sm;
+                g_perf_gate_sm += (gm_tgt - g_perf_gate_sm) * 0.022f;
+                wl = dry_l * g_perf_gate_sm;
+                wr = dry_r * g_perf_gate_sm;
             }
             if (active_pfx != 9 && active_pfx != 10) {
                 g_perf_dly_l[g_perf_w] = dry_l * 0.25f;

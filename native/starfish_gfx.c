@@ -3334,78 +3334,78 @@ static void aj_render_pastel_clouds_bg(uint32_t *fb) {
             float v = (float)y / (float)SF_H;
             for (int x = 0; x < SF_W; x++) {
                 float u = (float)x / (float)SF_W;
-                /* Soft diagonal sky gradient: mint-aqua top-left -> creamy butter-yellow -> blush peach horizon */
+                /* Deep twilight sky gradient: muted teal-aqua top-left -> dusky peach/apricot horizon (no blinding white!) */
                 float sun_d = sqrtf((u - 0.14f) * (u - 0.14f) * 1.15f + (v - 0.56f) * (v - 0.56f) * 1.85f);
                 float sun_g = expf(-sun_d * sun_d * 5.2f);
-                float horiz = clamp01((v - 0.12f) / 0.55f);
-                float r = 138.0f + horiz * 116.0f + u * 26.0f + sun_g * 54.0f;
-                float g = 236.0f - horiz * 14.0f - u * 18.0f + sun_g * 32.0f;
-                float b = 244.0f - horiz * 22.0f + u * 10.0f - sun_g * 8.0f;
+                float horiz = clamp01((v - 0.10f) / 0.58f);
+                float r = 24.0f + horiz * 92.0f + u * 22.0f + sun_g * 54.0f;
+                float g = 74.0f + horiz * 12.0f - u * 16.0f + sun_g * 28.0f;
+                float b = 98.0f - horiz * 6.0f + u * 18.0f - sun_g * 6.0f;
 
-                /* Wispy diagonal cirrus streaks drifting across upper sky */
+                /* Subtle wispy cirrus streaks drifting across upper dusk sky */
                 float cu = u * 4.5f + v * 2.2f;
                 float cv = v * 9.0f - u * 2.6f;
                 float cw = aj_fbm4(cu, cv);
-                float cirrus = powf(clamp01(cw - 0.48f) * 2.1f, 1.8f) * clamp01(1.0f - v * 2.2f) * 0.46f;
-                r = r * (1.0f - cirrus) + 255.0f * cirrus;
-                g = g * (1.0f - cirrus) + 244.0f * cirrus;
-                b = b * (1.0f - cirrus) + 248.0f * cirrus;
+                float cirrus = powf(clamp01(cw - 0.50f) * 2.1f, 1.8f) * clamp01(1.0f - v * 2.2f) * 0.28f;
+                r = r * (1.0f - cirrus) + 178.0f * cirrus;
+                g = g * (1.0f - cirrus) + 148.0f * cirrus;
+                b = b * (1.0f - cirrus) + 162.0f * cirrus;
 
-                /* Sculpted multi-layer billowing cumulus clouds (sunlit top rims + soft shaded bellies) */
+                /* Sculpted multi-layer billowing cumulus clouds (warm peach/rose rims + rich plum/slate bellies) */
                 float nx = u * 3.8f;
                 float f1 = aj_fbm4(nx + 0.9f, v * 2.8f + 1.3f);
                 float f2 = aj_fbm4(nx * 2.1f - f1 * 0.9f, v * 5.2f + f1 * 0.8f);
                 float puff = f1 * 0.65f + f2 * 0.35f;
 
-                /* Layer 1: Towering sunlit cream-pink right cloud bank */
+                /* Layer 1: Towering dusky coral-rose right cloud bank */
                 float top1 = 0.64f - 0.48f * powf(clamp01((u - 0.38f) * 1.65f), 1.25f)
                            - 0.14f * expf(-powf((u - 0.28f) * 5.5f, 2.0f))
                            - (puff - 0.48f) * 0.28f;
                 if (v > top1) {
-                    float d1 = clamp01((v - top1) / 0.16f);
-                    float rim1 = expf(-powf((v - top1) / 0.045f, 2.0f));
-                    float cr = 255.0f - d1 * 10.0f + u * 8.0f;
-                    float cg = 232.0f - d1 * 56.0f + rim1 * 24.0f - u * 18.0f;
-                    float cb = 234.0f - d1 * 14.0f + rim1 * 18.0f;
+                    float d1 = clamp01((v - top1) / 0.18f);
+                    float rim1 = expf(-powf((v - top1) / 0.042f, 2.0f));
+                    float cr = 132.0f - d1 * 42.0f + rim1 * 44.0f;
+                    float cg = 84.0f - d1 * 34.0f + rim1 * 32.0f;
+                    float cb = 112.0f - d1 * 24.0f + rim1 * 22.0f;
                     float a1 = clamp01((v - top1) / 0.018f);
                     r = r * (1.0f - a1) + cr * a1;
                     g = g * (1.0f - a1) + cg * a1;
                     b = b * (1.0f - a1) + cb * a1;
                 }
 
-                /* Layer 2: Mid pastel blush-pink & peach sunlit billows */
+                /* Layer 2: Mid muted blush-mauve & warm apricot sunlit billows */
                 float top2 = 0.68f - 0.16f * sinf(u * 4.8f - 0.6f)
                            - 0.14f * expf(-powf((u - 0.88f) * 4.8f, 2.0f))
                            - (f2 - 0.50f) * 0.26f;
                 if (v > top2) {
                     float d2 = clamp01((v - top2) / 0.18f);
                     float rim2 = expf(-powf((v - top2) / 0.036f, 2.0f));
-                    float cr = 248.0f - d2 * 36.0f + rim2 * 12.0f;
-                    float cg = 204.0f - d2 * 44.0f + rim2 * 38.0f;
-                    float cb = 228.0f - d2 * 8.0f + rim2 * 22.0f;
+                    float cr = 116.0f - d2 * 40.0f + rim2 * 42.0f;
+                    float cg = 70.0f - d2 * 28.0f + rim2 * 30.0f;
+                    float cb = 118.0f - d2 * 24.0f + rim2 * 18.0f;
                     float a2 = clamp01((v - top2) / 0.016f);
                     r = r * (1.0f - a2) + cr * a2;
                     g = g * (1.0f - a2) + cg * a2;
                     b = b * (1.0f - a2) + cb * a2;
                 }
 
-                /* Layer 3: Lower velvety lavender -> cool periwinkle-teal sea of clouds */
+                /* Layer 3: Lower velvety indigo-plum -> deep slate-teal sea of clouds */
                 float top3 = 0.78f - 0.09f * cosf(u * 6.5f + 0.9f)
                            - 0.06f * (f1 - 0.50f) * 2.4f;
                 if (v > top3) {
                     float d3 = clamp01((v - top3) / 0.22f);
-                    float cr = 188.0f - d3 * 102.0f;
-                    float cg = 192.0f - d3 * 36.0f;
-                    float cb = 224.0f - d3 * 24.0f;
+                    float cr = 58.0f - d3 * 36.0f;
+                    float cg = 54.0f - d3 * 22.0f;
+                    float cb = 92.0f - d3 * 34.0f;
                     float a3 = clamp01((v - top3) / 0.022f);
                     r = r * (1.0f - a3) + cr * a3;
                     g = g * (1.0f - a3) + cg * a3;
                     b = b * (1.0f - a3) + cb * a3;
                 }
 
-                /* Subtle dark top/bottom scrims so white HUD text & K1-K4 bars stay crisp */
-                float top_sc = clamp01(1.0f - v / 0.14f) * 0.38f;
-                float bot_sc = clamp01((v - 0.74f) / 0.26f) * 0.34f;
+                /* Dark top/bottom scrims so white HUD text & K1-K4 bars stay super crisp */
+                float top_sc = clamp01(1.0f - v / 0.16f) * 0.58f;
+                float bot_sc = clamp01((v - 0.70f) / 0.30f) * 0.56f;
                 float dim = 1.0f - fmaxf(top_sc, bot_sc);
                 s_cld[y * SF_W + x] = pack_rgb((int)(r * dim), (int)(g * dim), (int)(b * dim));
             }
@@ -3842,17 +3842,17 @@ static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side
             fb_line(fb, 18.0f, 177.0f, SF_W - 18.0f, 177.0f, 1.0f, c1, 0.36f);
             break;
         }
-        case 2: { /* FADING SCAPES: high-res dreamy pastel sky & sunlit cumulus cloud sea matching image_cc52a384.png */
+        case 2: { /* FADING SCAPES: moody dusk-teal & sunlit rose-lavender cumulus cloud sea */
             aj_render_pastel_clouds_bg(fb);
-            /* Warm sunlit pearl halo on left horizon */
-            fb_glow(fb, 74.0f, 136.0f, 82.0f + k_vs * 24.0f + pk * 22.0f, 0xFFF7D6u, 0.42f);
-            fb_line(fb, cx, 24.0f, cx, 192.0f, 1.0f, 0xFFFFFFu, 0.22f);
+            /* Soft muted apricot horizon glow (no harsh white wash) */
+            fb_glow(fb, 74.0f, 136.0f, 76.0f + k_vs * 20.0f + pk * 20.0f, 0xF59E0Bu, 0.22f);
+            fb_line(fb, cx, 24.0f, cx, 192.0f, 1.0f, 0xE2E8F0u, 0.28f);
             int nl = 4 + (int)(k_den * 3.0f);
             for (int l = 0; l < nl; l++) {
                 float fl = (float)l / (float)nl;
                 float by = 104.0f + fl * 62.0f;
-                uint32_t body_c = (l % 3 == 0) ? 0xFBCFE8u : ((l % 3 == 1) ? 0xDDD6FEu : 0xBAE6FDu);
-                uint32_t rim_c  = (l & 1) ? 0xFFF7EDu : 0xFFFFFFu;
+                uint32_t body_c = (l % 3 == 0) ? 0x831843u : ((l % 3 == 1) ? 0x4C1D95u : 0x155E75u);
+                uint32_t rim_c  = (l % 3 == 0) ? 0xF472B6u : ((l % 3 == 1) ? 0xC4B5FDu : 0x67E8F9u);
                 float px0 = 0.0f, py0 = by;
                 for (int s = 0; s <= 96; s++) {
                     float u = (float)s / 96.0f;
@@ -3863,16 +3863,16 @@ static void draw_autojam_pano(uint32_t *fb, const StarfishGfxState *st, int side
                     float y = by - fabsf(h);
                     if (s > 0) {
                         int rx0 = (int)px0, rx1 = (int)x;
-                        if (rx1 > rx0) fb_rect_blend(fb, rx0, (int)y, rx1 - rx0, (int)(204.0f - y), body_c, 0.11f + fl * 0.09f);
-                        fb_line(fb, px0, py0, x, y, 2.0f, rim_c, 0.58f - fl * 0.14f);
+                        if (rx1 > rx0) fb_rect_blend(fb, rx0, (int)y, rx1 - rx0, (int)(204.0f - y), body_c, 0.14f + fl * 0.12f);
+                        fb_line(fb, px0, py0, x, y, 1.8f, rim_c, 0.56f - fl * 0.10f);
                     }
                     px0 = x; py0 = y;
                 }
                 float c_hit = clamp01(1.0f - fabsf(sinf(4.5f + st_t * (0.2f + fl * 0.22f) + l * 1.9f)) * 4.5f);
                 if (c_hit > 0.10f) {
-                    fb_glow(fb, cx, by - 8.0f, 18.0f + c_hit * 22.0f, 0xFFFBEBu, c_hit * 0.72f);
-                    fb_ring(fb, cx, by - 8.0f, 6.0f + (1.0f - c_hit) * 24.0f, 1.4f, 0xFFFFFFu, c_hit * 0.76f);
-                    fb_circle(fb, cx, by - 8.0f, 2.8f + c_hit * 2.8f, 0xFFFFFFu, c_hit * 0.96f);
+                    fb_glow(fb, cx, by - 8.0f, 18.0f + c_hit * 22.0f, 0xFDE68Au, c_hit * 0.52f);
+                    fb_ring(fb, cx, by - 8.0f, 6.0f + (1.0f - c_hit) * 24.0f, 1.4f, 0xFBCFE8u, c_hit * 0.72f);
+                    fb_circle(fb, cx, by - 8.0f, 2.8f + c_hit * 2.6f, 0xFFF7EDu, c_hit * 0.90f);
                 }
             }
             break;
@@ -5434,20 +5434,20 @@ void mp_gfx_render_left(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int
         draw_swing_overlay(fb, st);
     } else if (st->perform_mode && st->page == PG_HOME) {
         static const char *const PFX[16] = {
-            "SPACE CLS", "SPACE SHM", "NOISE RZR", "SHPRD RZR",
-            "DJ LPF",    "DJ HPF",    "LOOP FWD",  "LOOP REV",
-            "DLY HPF",   "DLY LPF",   "SNAR ROLL", "TAPE STOP",
-            "GATE 1/8",  "GATE 1/16", "GATE TRIP", "GATE STUT"
+            "PUMP 1/4",  "KILL SUB",  "LPF 1/16",  "HPF 1/16",
+            "RPT 1/4",   "RPT 1/8",   "RPT 1/16",  "REV 1/16",
+            "DLY 1/16",  "DLY 3/16",  "ROLL 1/16", "TAPE BRK",
+            "CHOP 1/16", "OFFBT 16",  "ACID 16",   "TRIP 16"
         };
         static const uint32_t PFC[16] = {
-            0x22D3EEu, 0x22D3EEu, 0xFBBF24u, 0xFBBF24u,
-            0x34D399u, 0x34D399u, 0xA78BFAu, 0xA78BFAu,
+            0x22D3EEu, 0x22D3EEu, 0x34D399u, 0x34D399u,
+            0xA78BFAu, 0xA78BFAu, 0xA78BFAu, 0xA78BFAu,
             0x38BDF8u, 0x38BDF8u, 0xFB923Cu, 0xF59E0Bu,
             0xFB7185u, 0xFB7185u, 0xFB7185u, 0xFB7185u
         };
-        fb_rrect(fb, x0 + 6, y0 + 6, pw - 12, ph - 12, 4.0f, 0x050912u, 0.99f);
+        fb_rrect(fb, x0 + 6, y0 + 6, pw - 12, ph - 12, 4.0f, 0x04060Cu, 0.99f);
         fb_rrect_border(fb, x0 + 6, y0 + 6, pw - 12, ph - 12, 4.0f, 1.5f, C_ORANGE, 0.95f);
-        fb_text(fb, x0 + 14, y0 + 10, "OXI PERFORM FX + TAPE & GATES  (HOLD)", C_ORANGE, 1);
+        fb_text(fb, x0 + 14, y0 + 10, "4x4 PERFORM FX  (1/16 SYNC HOLD)", C_ORANGE, 1);
         int cw = (pw - 40) / 4, ch = (ph - 44) / 4;
         for (int r = 0; r < 4; r++) {
             for (int c = 0; c < 4; c++) {
