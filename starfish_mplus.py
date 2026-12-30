@@ -1539,6 +1539,7 @@ class StarfishApp:
             "rec_bars": 1, "rec_sync": 2, "rec_countin": 1, "metro_on": 0,
             "rec_auto_arm": 0, "rec_quant": 0,
         }
+        self._sync_drum_ui_from_voice()
         # 4-track harmonized ARP + PROG runtime state
         self.held_notes = []
         self.latch_notes = []
@@ -1766,7 +1767,8 @@ class StarfishApp:
         else:
             for v in range(8):
                 self.drum_params[v]["level"] = 90.0
-        self._sync_drum_ui_from_voice()
+        if hasattr(self, "ui"):
+            self._sync_drum_ui_from_voice()
 
     def _apply_drum_kit(self, kit_idx, show_hud=True):
         self.drum_kit = int(kit_idx) % max(1, len(self.drum_kits))
