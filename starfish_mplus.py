@@ -117,7 +117,7 @@ AUTOJAM_SCENES = [
     ("GOLDEN CAVE",     50, 36, 44, 84, 60, 76, 40, 62, 6, 4),
     ("BLACK HOLE",      34, 24, 40, 88, 48, 78, 52, 54, 7, 2),
     ("SINE RHYTHMS",    60, 54, 24, 50, 52, 76, 22, 78, 8, 8),
-    ("MANDALA DRIFT",   46, 42, 38, 74, 68, 72, 38, 76, 9, 6),
+    ("SACRED PRISM",    46, 42, 38, 74, 68, 72, 38, 76, 9, 6),
     ("GLASS TIDES",     42, 34, 44, 82, 74, 74, 44, 68, 10, 5),
     ("SOLAR ORBIT",     56, 46, 34, 66, 78, 70, 36, 78, 11, 1),
     ("ECHO CANYON",     54, 38, 52, 80, 56, 76, 32, 66, 12, 2),
@@ -170,7 +170,7 @@ PAD_VIS_KNOBS = [
       ("LOUD", "aj", "movement", 0, 100, "%"), ("DELAY", "aj", "evolve", 0, 100, "%")],
      [("SPACE", "aj", "space", 0, 100, "%"), ("SPREAD", "aj", "harmony", 0, 100, "%"),
       ("DECAY", "aj", "glitch", 0, 100, "%"), ("GLOW", "aj", "vis", 0, 100, "%")]),
-    # 8: MANDALA DRIFT
+    # 8: SACRED PRISM
     ([("SPIN", "aj", "energy", 0, 100, "%"), ("PETALS", "aj", "density", 0, 100, "%"),
       ("LOUD", "aj", "movement", 0, 100, "%"), ("TRAIL", "aj", "evolve", 0, 100, "%")],
      [("HALO", "aj", "space", 0, 100, "%"), ("TONE", "aj", "harmony", 0, 100, "%"),
@@ -772,14 +772,20 @@ def pack_u32(c):
     return ((int(c[0]) & 0xFF) << 16) | ((int(c[1]) & 0xFF) << 8) | (int(c[2]) & 0xFF)
 
 
-def unblank_fb(path="/dev/fb1"):
-    """Ensure Linux fbdev device is unblanked via sysfs and FBIOBLANK ioctl."""
+def unblank_fb(path="/dev/fb1", force_ioctl=False):
+    """Ensure Linux fbdev device is unblanked without stalling live mmap/fds."""
     name = os.path.basename(path)
     sysfs_blank = f"/sys/class/graphics/{name}/blank"
     try:
         if os.path.exists(sysfs_blank):
+            with open(sysfs_blank, "r") as f:
+                cur = f.read().strip()
+            if cur == "0" and not force_ioctl:
+                return
             with open(sysfs_blank, "w") as f:
                 f.write("0\n")
+            if not force_ioctl:
+                return
     except OSError:
         pass
     try:
@@ -1340,9 +1346,14 @@ class StarfishApp:
         self.hud_until = 0.0
         self.file_since = None
         self.file_menu_open = False
+        self.file_menu_needs_release = False
         self.exit_requested = False
         self.restart_requested = False
         self.shutdown_requested = False
+        self.aj_sim_t = 0.0
+        self.aj_last_t = None
+        self.aj_last_scene = -1
+        self._aj_tick_fires = 0
         self.drum_mute_mask = 0
         self.committed_preset_idx = 0
         self.committed_snap = None
@@ -2429,6 +2440,9 @@ class StarfishApp:
         self.vis_trig_state = [0] * 64
         self.vis_trig_prev = [0.0] * 64
         self.vis_trig_primed = False
+        self.aj_sim_t = 0.0
+        self.aj_last_t = None
+        self.aj_last_scene = int(s_idx) & 15
         self._build_autojam_motif()
         self.autojam_next_t = 0.0
         if not silent:
@@ -2551,8 +2565,26 @@ class StarfishApp:
 
     def _aj_fire(self, now, midi, vel, dur, stem=0, also=()):
         """Play a single Pad Mode note (plus optional chord tones) strictly on Synth Track 0."""
-        m0 = max(24, min(108, int(midi)))
-        v0 = max(24, min(122, int(vel)))
+        # Cap simultaneous trigger bursts per tick to prevent voice stealing / audio stutters
+        if getattr(self, "_aj_tick_fires", 0) >= 3:
+            return
+        self._aj_tick_fires = getattr(self, "_aj_tick_fires", 0) + 1
+        # Wide-range musical octave excursion so ambient phrases breathe across high bells & deep bass
+        cnt = getattr(self, "_aj_note_seq", 0) + 1
+        self._aj_note_seq = cnt
+        oct_jump = 0
+        if cnt % 11 == 0:
+            oct_jump = -12   # occasional deep bass anchor
+        elif cnt % 7 == 0:
+            oct_jump = 24    # shimmering crystalline top sparkle
+        elif cnt % 4 == 0:
+            oct_jump = 12    # airy upper octave answer
+        elif cnt % 9 == 0:
+            oct_jump = -12
+        m0 = max(28, min(98, int(midi) + oct_jump))
+        # Gently trim velocity on extreme high sparkles so highs stay silky, boost low anchors slightly
+        v_adj = -8 if oct_jump >= 24 else (6 if oct_jump <= -12 else 0)
+        v0 = max(24, min(122, int(vel) + v_adj))
         d0 = max(0.08, min(3.8, float(dur)))
         self.lib.mp_note_track(m0, v0, 0)
         self.autojam_chord_ring.append((now + d0, m0))
@@ -2623,10 +2655,10 @@ class StarfishApp:
             def push_aj(pid, val):
                 v_f = float(val)
                 prev = lp_cache.get(pid)
-                if prev is None or abs(v_f - prev) > 0.5 or pid == P_F1_TYPE:
-                    if prev != v_f:
-                        lp_cache[pid] = v_f
-                        self.set_param(pid, v_f)
+                thresh = 2.5 if pid == P_DELAY_TIME else 0.65
+                if prev is None or abs(v_f - prev) > thresh or (pid == P_F1_TYPE and prev != v_f):
+                    lp_cache[pid] = v_f
+                    self.set_param(pid, v_f)
             # Decouple cutoff from K3 loudness so turning volume up/down keeps the archetype timbre intact
             lvl = max(0.0, min(100.0, (12.0 + mv * 76.0) * mk))
             cut = max(240.0, min(11500.0, bc * (0.72 + vs * 0.55)))
@@ -2686,10 +2718,20 @@ class StarfishApp:
         # v24: Exact C timebase with ultra-slow curved tempo + K2 COUNT controls pendulum count!
         if sc_id == 0:
             tempo = 0.04 + (en ** 1.8) * 1.40
+            prev_p_t = getattr(self, "aj_last_t", None)
+            if prev_p_t is None or getattr(self, "aj_last_scene", -1) != 0:
+                self.aj_last_t = now
+                self.aj_last_scene = 0
+                dt_p = 0.0
+            else:
+                dt_p = max(0.0, min(0.05, now - prev_p_t))
+                self.aj_last_t = now
+            self.aj_sim_t = getattr(self, "aj_sim_t", 0.0) + dt_p * tempo
+            self._aj_tick_fires = 0
             n_outer = min(7, max(2, 2 + int(dn * 5.0 + 0.5)))
             n_inner = min(14, max(2, 2 + int(dn * 12.0 + 0.5)))
             phase_d = 0.014 + dn * 0.018
-            sim_t = now * tempo
+            sim_t = self.aj_sim_t
             decay_s = 0.4 + gl * 2.2
             mix_bc = hm
             for i in range(n_outer):
@@ -2719,9 +2761,19 @@ class StarfishApp:
             self.vis_trig_primed = True
             return
 
-        # Visuals 1..15: EXACT shared phase math with starfish_gfx.c draw_autojam_pano()!
+        # Visuals 1..15: smooth phase accumulator so turning SPEED knob NEVER jumps/bursts notes!
         k_spd = 0.06 + (en ** 1.8) * 1.55
-        st_t = now * k_spd
+        prev_aj_t = getattr(self, "aj_last_t", None)
+        if prev_aj_t is None or getattr(self, "aj_last_scene", -1) != sc_id:
+            self.aj_last_t = now
+            self.aj_last_scene = sc_id
+            dt_aj = 0.0
+        else:
+            dt_aj = max(0.0, min(0.05, now - prev_aj_t))
+            self.aj_last_t = now
+        self.aj_sim_t = getattr(self, "aj_sim_t", 0.0) + dt_aj * k_spd
+        self._aj_tick_fires = 0
+        st_t = self.aj_sim_t
         primed = self.vis_trig_primed
         ts = self.vis_trig_state
         tp = self.vis_trig_prev
@@ -2866,13 +2918,19 @@ class StarfishApp:
                 self._aj_fire(now, note_at(36, ts[12]), int(92 + ev * 12), 0.35 + gl * 0.5, 2)
                 ts[12] = (ts[12] + 2) % n_sc
 
-        elif sc_id == 12:  # CRYSTAL BLOOM: prism clusters reaching peak open pulse
+        elif sc_id == 12:  # CRYSTAL BLOOM: counter-rotating diagonal prism trigger lines slicing crystal clusters
             nc = 6 + int(dn * 5.0)
+            diag_a = st_t * 0.58
+            diag_b = -st_t * 0.42 + 1.5708
             for c_i in range(nc):
-                sv = math.sin(st_t * 0.65 + c_i)
-                if cross_sign(c_i, sv):
-                    midi = note_at(60 if c_i % 3 else 72, c_i)
-                    self._aj_fire(now, midi, int(78 + (c_i % 3) * 6 + hm * 10), 0.45 + gl * 1.15, 2, harm_intervals(hm, 1) if c_i % 3 == 0 else ())
+                ang = c_i * tau / float(nc) + st_t * 0.16
+                hit_a = 1 if math.sin(ang - diag_a) >= 0.0 else -1
+                hit_b = 1 if math.sin(ang - diag_b) >= 0.0 else -1
+                if primed and ((ts[c_i] != hit_a) or (ts[20 + c_i] != hit_b)):
+                    base = 72 if (c_i % 3 == 0) else (60 if (c_i & 1) else 48)
+                    self._aj_fire(now, note_at(base, c_i), int(78 + (c_i % 3) * 6 + hm * 10), 0.45 + gl * 1.15, 2, harm_intervals(hm, 1) if c_i % 3 == 0 else ())
+                ts[c_i] = hit_a
+                ts[20 + c_i] = hit_b
 
         elif sc_id == 13:  # SUBMERGED: sonar pulse sweep + bubbles popping at surface
             son_p = math.fmod(st_t * 0.55, 1.0)
@@ -2896,15 +2954,19 @@ class StarfishApp:
                     vel = int(76 + (i % 4) * 5 + hm * 10)
                     self._aj_fire(now, midi, vel, 0.42 + gl * 1.35, 1, (7,) if (hm > 0.7 and i % 4 == 0) else ())
 
-        else:  # 15: STARLIGHT PULSE: constellation web beams firing at zero-crossings
+        else:  # 15: STARLIGHT PULSE: twin moving diagonal constellation scanlines intersecting orbiting stars
             ns = 10 + int(dn * 6.0)
+            scan1 = st_t * 0.62 + 0.7854
+            scan2 = -st_t * 0.39 + 2.3562
             for i in range(ns):
-                sv = math.sin(st_t * 2.1 + i)
-                s = 1 if sv >= 0.0 else -1
-                if primed and ts[i] == -1 and s == 1:
+                a = i * tau / float(ns) + st_t * 0.12
+                s1 = 1 if math.sin(a - scan1) >= 0.0 else -1
+                s2 = 1 if math.sin(a - scan2) >= 0.0 else -1
+                if primed and ((ts[i] == -1 and s1 == 1) or (ts[20 + i] == -1 and s2 == 1)):
                     base = 72 if (i % 4 == 0) else (60 if i % 2 else 48)
                     self._aj_fire(now, note_at(base, i), int(76 + (i % 4) * 6 + hm * 10), 0.22 + gl * 0.75, 2, (7, 12) if (hm > 0.65 and i % 5 == 0) else ())
-                ts[i] = s
+                ts[i] = s1
+                ts[20 + i] = s2
 
         self.vis_trig_primed = True
 
@@ -3206,19 +3268,19 @@ class StarfishApp:
                     self.ui["arp_latch"] = 1
                     self.arp_next_t = now
                     self.show_hud("ARP + LATCH ON", 1.2)
-        # v25: Hold FX for 5.0s -> reset all FX to original preset defaults (clearing any added FX)
+        # v28: Hold FX for 3.5s -> reset all FX to original preset defaults (clearing any added FX)
         if self.fx_hold_since is not None and not self.fx_hold_fired:
             held = now - self.fx_hold_since
-            if held >= 5.0:
+            if held >= 3.5:
                 self.fx_hold_fired = True
                 self._reset_fx_to_preset()
             elif held >= 0.5 and (now - self.fx_hold_last_hud) >= 0.15:
                 self.fx_hold_last_hud = now
-                self.show_hud(f"HOLD FX: RESET IN {max(0.0, 5.0 - held):.1f}S", 0.3)
-        # v25: Hold SEQ for 5.0s -> clear ALL drum notes across all 8 voices x 64 steps + p-locks
+                self.show_hud(f"HOLD FX: RESET IN {max(0.0, 3.5 - held):.1f}S", 0.3)
+        # v28: Hold SEQ for 3.5s -> clear ALL drum notes across all 8 voices x 64 steps + p-locks
         if self.seq_hold_since is not None and not self.seq_hold_fired:
             held = now - self.seq_hold_since
-            if held >= 5.0:
+            if held >= 3.5:
                 self.seq_hold_fired = True
                 self._push_undo()
                 for v_i in range(8):
@@ -3228,7 +3290,7 @@ class StarfishApp:
                 self.show_hud("ALL DRUMS CLEARED", 1.5)
             elif held >= 0.5 and (now - self.seq_hold_last_hud) >= 0.15:
                 self.seq_hold_last_hud = now
-                self.show_hud(f"HOLD SEQ: CLEAR IN {max(0.0, 5.0 - held):.1f}S", 0.3)
+                self.show_hud(f"HOLD SEQ: CLEAR IN {max(0.0, 3.5 - held):.1f}S", 0.3)
         self.tick_autojam(now)
 
         dt_w = max(0.0, min(0.1, now - self.wheel_last_t))
@@ -4013,11 +4075,20 @@ class StarfishApp:
         if unit == "AF": return AUTO_FILLS[iv & 3]
         if unit == "DS": return DUCK_SRCS[iv & 3]
         if unit == "DBU": return DRUM_BUSES[iv & 3]
-        if unit == "PT": return f"P{iv + 1}"
+        if unit == "PT":
+            if self.drum_patterns:
+                return str(self.drum_patterns[iv % len(self.drum_patterns)].get("name", f"P{iv + 1}")).upper()[:9]
+            return f"P{iv + 1}"
         if unit == "SL":
+            slot_d = self.bank_x.get(str(iv))
+            if isinstance(slot_d, dict) and slot_d.get("name"):
+                return str(slot_d["name"]).upper()[:8]
             mark = "*" if str(iv) in self.bank_x else ""
             return f"X{iv:03d}{mark}"
         if unit == "LS":
+            lk_d = self.lock_mem.get(str(iv))
+            if isinstance(lk_d, dict) and lk_d.get("preset_name"):
+                return f"{iv + 1}:{str(lk_d['preset_name']).upper()[:6]}"
             mark = "*" if str(iv) in self.lock_mem else ""
             return f"L{iv + 1}{mark}"
         if unit == "LA": return f"{(iv % 4) + 1}.{LOCK_ACTIONS[iv % 4]}"
@@ -4029,7 +4100,11 @@ class StarfishApp:
         if unit == "MD": return MOD_DESTS[iv & 7]
         if unit == "RSY": return REC_SYNC_OPTS[iv % 3]
         if unit == "RCI": return REC_COUNTIN_OPTS[iv % 3]
-        if unit == "BK": return self.banks[iv % len(self.banks)].get("id", "A")
+        if unit == "BK":
+            bk = self.banks[iv % len(self.banks)]
+            bid = bk.get("id", "A")
+            bnm = str(bk.get("name", "")).split("&")[0].strip().split(" ")[0]
+            return f"{bid}:{bnm[:6].upper()}" if bnm else bid
         if unit == "RK": return ROOT_NAMES[iv % 12]
         if unit == "SC": return SCALE_NAMES[iv % len(SCALE_NAMES)]
         if unit == "CR": return CHORD_NAMES[iv % len(CHORD_NAMES)]
@@ -4437,10 +4512,12 @@ class StarfishApp:
                 for ev in new_evs:
                     self.boot_until = 0.0
                     now_ev = time.monotonic()
-                    # v20: Real FILE SYSTEM MENU intercepts top 4 buttons (1=CANCEL, 2=RESTART, 3=EXIT, 4=SHUTDOWN)
+                    # v20/v27: Real FILE SYSTEM MENU intercepts top 4 buttons (1=CANCEL, 2=RESTART, 3=EXIT, 4=SHUTDOWN) + FILE/STOP to cancel
                     if self.file_menu_open:
-                        if ev == "BUTTON_1":
+                        self.log(f"SYSTEM MENU btn: {ev}")
+                        if ev in ("BUTTON_1", "STOP", "LOCK"):
                             self.file_menu_open = False
+                            self.file_menu_needs_release = False
                             self.show_hud("CANCELLED", 0.8)
                         elif ev == "BUTTON_2":
                             self.file_menu_open = False
@@ -4454,6 +4531,9 @@ class StarfishApp:
                             self.file_menu_open = False
                             self.shutdown_requested = True
                             self.show_hud("SHUTTING DOWN...", 1.5)
+                        elif ev == "FILE" and not getattr(self, "file_menu_needs_release", False):
+                            self.file_menu_open = False
+                            self.show_hud("CANCELLED", 0.8)
                         continue
                     # v20: Any action/mode/page button cancels an uncommitted preset browser preview!
                     if self.browser_open and ev not in ("VOLUME", "TEMPO", "SWING_BTN", "UNDO_BTN", "REDO_BTN", "PLAY", "STOP"):
@@ -4946,11 +5026,20 @@ class StarfishApp:
                 self.rec_hold_cleared = False
 
             file_down = any(_bit_set(d, b) for b in self.file_bits)
-            if file_down and self.file_since is None:
-                self.file_since = time.monotonic()
-                self.log("FILE button pressed")
-            elif not file_down and self.file_since is not None:
+            if self.file_menu_open:
+                if not file_down:
+                    self.file_menu_needs_release = False
+                elif not getattr(self, "file_menu_needs_release", False) and not getattr(self, "_file_was_down", False):
+                    self.file_menu_open = False
+                    self.show_hud("CANCELLED", 0.8)
                 self.file_since = None
+            else:
+                if file_down and self.file_since is None:
+                    self.file_since = time.monotonic()
+                    self.log("FILE button pressed")
+                elif not file_down and self.file_since is not None:
+                    self.file_since = None
+            self._file_was_down = file_down
 
             pos = d[n.ENCODER_OFFSET] & 0x0F if n.ENCODER_OFFSET < len(d) else 0
             if self.enc_pos is not None and not initial:
@@ -6149,10 +6238,11 @@ def main():
                 except Exception:
                     say("MIDI ERROR:\n" + traceback.format_exc())
             if app.file_since is not None and not app.file_menu_open and time.monotonic() - app.file_since >= FILE_HOLD_SECS:
-                # v20: Wake both framebuffers and open SYSTEM MENU instead of blanking to black!
+                # v27: Open SYSTEM MENU cleanly without blocking ioctl on live fbdevs
                 unblank_fb("/dev/fb0")
                 unblank_fb("/dev/fb1")
                 app.file_menu_open = True
+                app.file_menu_needs_release = True
                 app.file_since = None
                 say("FILE held 1.5s -> SYSTEM MENU opened")
             if getattr(app, "exit_requested", False):
@@ -6199,31 +6289,35 @@ def main():
                     pos = int(round((app.strip_scrub_idx / 15.0) * (n_sled - 1)))
                     sbuf[max(0, min(n_sled - 1, pos))] = nimh.led_byte(lit_col, nimh.BRIGHT)
                 else:
-                    # v19: Smart Strip ALWAYS reflects live MIDI or touch PB/MW even if button isn't toggled!
-                    use_mw = (app.strip_mode == 2) or (app.strip_mode == 0 and app.strip_last_src == "mw" and app.mod_wheel > 0.01)
-                    if use_mw:
-                        val_n = max(0.0, min(1.0, float(app.mod_wheel)))
-                        lit_col = ni_led_color(nimh, "LED_PURPLE")
-                        hi_i = int(round(val_n * (n_sled - 1)))
-                        for si in range(hi_i + 1):
-                            sbuf[si] = nimh.led_byte(lit_col, nimh.BRIGHT) if val_n > 0.02 else 0
-                        if val_n <= 0.02:
-                            sbuf[0] = nimh.led_byte(lit_col, nimh.DIM)
-                    else:
-                        val_n = max(0.0, min(1.0, (app.pitch_bend + 1.0) * 0.5))
-                        lit_col = ni_led_color(nimh, "LED_CYAN")
-                        mid = n_sled // 2
-                        if val_n <= 0.02:
-                            pos = 0
-                        elif val_n >= 0.98:
-                            pos = n_sled - 1
+                    # v28: Keep Smart Strip LEDs completely OFF at boot until PITCH/MOD/PERFORM/NOTES is active or live MIDI moves!
+                    strip_on = (app.strip_mode in (1, 2)) or (app.perform_mode or app.notes_mode)
+                    live_pb = abs(app.pitch_bend) > 0.02
+                    live_mw = app.mod_wheel > 0.02
+                    if strip_on or live_pb or live_mw:
+                        use_mw = (app.strip_mode == 2) or (app.strip_mode == 0 and app.strip_last_src == "mw" and live_mw)
+                        if use_mw:
+                            val_n = max(0.0, min(1.0, float(app.mod_wheel)))
+                            lit_col = ni_led_color(nimh, "LED_PURPLE")
+                            hi_i = int(round(val_n * (n_sled - 1)))
+                            for si in range(hi_i + 1):
+                                sbuf[si] = nimh.led_byte(lit_col, nimh.BRIGHT) if live_mw else 0
+                            if not live_mw:
+                                sbuf[0] = nimh.led_byte(lit_col, nimh.DIM)
                         else:
-                            pos = int(round(val_n * (n_sled - 1)))
-                        if abs(app.pitch_bend) > 0.02:
-                            for si in range(min(mid, pos), max(mid, pos) + 1):
-                                sbuf[si] = nimh.led_byte(lit_col, nimh.BRIGHT)
-                        else:
-                            sbuf[mid] = nimh.led_byte(lit_col, nimh.DIM)
+                            val_n = max(0.0, min(1.0, (app.pitch_bend + 1.0) * 0.5))
+                            lit_col = ni_led_color(nimh, "LED_CYAN")
+                            mid = n_sled // 2
+                            if val_n <= 0.02:
+                                pos = 0
+                            elif val_n >= 0.98:
+                                pos = n_sled - 1
+                            else:
+                                pos = int(round(val_n * (n_sled - 1)))
+                            if live_pb:
+                                for si in range(min(mid, pos), max(mid, pos) + 1):
+                                    sbuf[si] = nimh.led_byte(lit_col, nimh.BRIGHT)
+                            else:
+                                sbuf[mid] = nimh.led_byte(lit_col, nimh.DIM)
                 sbytes_out = bytes(sbuf)
                 if not hasattr(nimh, "REPORT_STRIP_LEDS"):
                     for _k in ("LED_SLIDER", "LED_STRIP", "LED_TOUCHSTRIP"):
@@ -6246,8 +6340,6 @@ def main():
                     pass
             if args.stats and now >= next_stats:
                 next_stats += args.stats
-                unblank_fb("/dev/fb0")
-                unblank_fb("/dev/fb1")
                 lib.mp_stats(stats_buf)
                 say(f"audio: load {stats_buf[2]}% worst {stats_buf[3]/1000:.1f}ms xruns {stats_buf[0]} peak {stats_buf[4]}%")
     except BaseException:
