@@ -20,6 +20,7 @@ Optional enhancements (automatically used if installed):
 
 import argparse
 import datetime
+import glob
 import json
 import math
 import os
@@ -174,6 +175,7 @@ class DeckRenderer:
         self._cache_r1 = b""
         self._cache_s2 = None
         self._cache_r2 = b""
+        self._render_lock = threading.Lock()
 
     def _fill_rect(self, buf, x, y, w, h, rgb):
         bw = self.w
@@ -346,6 +348,10 @@ class DeckRenderer:
         self._draw_text(buf, x + w // 2, y + h // 2, label, lcol, scale=scale)
 
     def render(self, s1_565: bytes, s2_565: bytes, ctrl: dict, connected: bool = False) -> bytes:
+        with self._render_lock:
+            return self._render_unlocked(s1_565, s2_565, ctrl, connected)
+
+    def _render_unlocked(self, s1_565: bytes, s2_565: bytes, ctrl: dict, connected: bool = False) -> bytes:
         buf = self._work
         buf[:] = self._base
 
@@ -570,6 +576,41 @@ def rgb24_to_ppm(rgb24: bytes, w: int, h: int) -> bytes:
     return f"P6\n{w} {h}\n255\n".encode("ascii") + rgb24
 
 
+def find_ffmpeg() -> str:
+    """Locate ffmpeg on Windows/macOS/Linux (PATH, imageio-ffmpeg, WinGet/Scoop/Choco)."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        cand = imageio_ffmpeg.get_ffmpeg_exe()
+        if cand and os.path.isfile(cand):
+            return cand
+    except Exception:
+        pass
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        user_prof = os.environ.get("USERPROFILE", "")
+        prog_data = os.environ.get("ProgramData", r"C:\ProgramData")
+        candidates = [
+            os.path.join(local_app, "Microsoft", "WinGet", "Links", "ffmpeg.exe"),
+            r"C:\ffmpeg\bin\ffmpeg.exe",
+            os.path.join(prog_files, "ffmpeg", "bin", "ffmpeg.exe"),
+            os.path.join(user_prof, "scoop", "shims", "ffmpeg.exe"),
+            os.path.join(prog_data, "chocolatey", "bin", "ffmpeg.exe"),
+        ]
+        for c in candidates:
+            if c and os.path.isfile(c):
+                return c
+        if local_app:
+            wg_pat = os.path.join(local_app, "Microsoft", "WinGet", "Packages", "*FFmpeg*", "**", "ffmpeg.exe")
+            for c in glob.glob(wg_pat, recursive=True):
+                if os.path.isfile(c):
+                    return c
+    return ""
+
+
 def recv_exact(sock: socket.socket, n: int) -> bytes:
     buf = bytearray()
     while len(buf) < n:
@@ -599,6 +640,7 @@ class StreamClient:
         self.audio_bytes_rx = 0
         self.status = f"Connecting to {host}:{port}..."
         self.deck = DeckRenderer()
+        self.ffmpeg_path = find_ffmpeg()
 
         # Recording state machine: offline / standby / recording / encoding
         self.recording = False
@@ -694,7 +736,9 @@ class StreamClient:
                 return self.rec_out_path or ""
             ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             if not out_path:
-                out_path = f"starfish_demo_{ts}.mp4"
+                out_path = os.path.abspath(f"starfish_demo_{ts}.mp4")
+            else:
+                out_path = os.path.abspath(out_path)
             base, _ext = os.path.splitext(out_path)
             self.rec_out_path = out_path
             self.rec_wav_path = base + ".wav"
@@ -711,15 +755,17 @@ class StreamClient:
             self.rec_frames_dir = tempfile.mkdtemp(prefix="sf_rec_")
             self.recording = True
             self.status = f"ON AIR — recording {os.path.basename(out_path)}"
-            return self.rec_out_path
+        # Guarantee frame 0 exists immediately even for very short takes
+        self._capture_rec_frame(force=True)
+        return self.rec_out_path
 
-    def _capture_rec_frame(self):
+    def _capture_rec_frame(self, force: bool = False):
         with self.rec_lock:
             if not self.recording or not self.rec_frames_dir:
                 return
             now = time.monotonic()
             interval = 1.0 / float(self.rec_fps)
-            if now - self._last_vid_push < interval:
+            if not force and (now - self._last_vid_push < interval):
                 return
             self._last_vid_push = now
             fdir = self.rec_frames_dir
@@ -731,54 +777,92 @@ class StreamClient:
             fp = os.path.join(fdir, f"f_{fidx:06d}.ppm")
             with open(fp, "wb") as f:
                 f.write(ppm)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[STARFISH MIRROR] Frame write error: {exc}")
 
     def _encode_worker(self, wav_path: str, out_path: str, fdir: str, fcnt: int, dur: float):
         try:
-            ffmpeg = shutil.which("ffmpeg")
+            ffmpeg = find_ffmpeg()
+            self.ffmpeg_path = ffmpeg
             if ffmpeg and fdir and fcnt > 0:
-                actual_fps = max(1.0, fcnt / max(0.2, dur))
-                cmd = [
-                    ffmpeg, "-y", "-loglevel", "error",
-                    "-framerate", f"{actual_fps:.2f}",
-                    "-i", os.path.join(fdir, "f_%06d.ppm"),
-                    "-i", wav_path,
-                    # Compact shareable H.264 tuned for flat dark UI + animated LEDs
-                    "-c:v", "libx264", "-preset", "slow", "-crf", "27",
-                    "-tune", "animation", "-movflags", "+faststart",
-                    "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "128k",
-                    "-shortest",
-                    out_path,
-                ]
-                try:
-                    subprocess.run(cmd, check=True)
+                actual_fps = max(1.0, min(60.0, fcnt / max(0.2, dur)))
+                print(f"[STARFISH MIRROR] Encoding {fcnt} frames ({actual_fps:.1f} fps) -> {out_path}")
+                print(f"[STARFISH MIRROR] Using ffmpeg: {ffmpeg}")
+                cflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                in_pat = os.path.join(fdir, "f_%06d.ppm")
+                attempts = (
+                    (
+                        "h264",
+                        [
+                            ffmpeg, "-y", "-loglevel", "error",
+                            "-framerate", f"{actual_fps:.2f}",
+                            "-i", in_pat,
+                            "-i", wav_path,
+                            "-c:v", "libx264", "-preset", "slow", "-crf", "27",
+                            "-tune", "animation", "-r", "25", "-movflags", "+faststart",
+                            "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "128k",
+                            "-shortest",
+                            out_path,
+                        ],
+                    ),
+                    (
+                        "mpeg4",
+                        [
+                            ffmpeg, "-y", "-loglevel", "error",
+                            "-framerate", f"{actual_fps:.2f}",
+                            "-i", in_pat,
+                            "-i", wav_path,
+                            "-c:v", "mpeg4", "-q:v", "6", "-r", "25",
+                            "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "128k",
+                            "-shortest",
+                            out_path,
+                        ],
+                    ),
+                )
+                last_err = "unknown error"
+                for codec_name, cmd in attempts:
+                    try:
+                        res = subprocess.run(cmd, check=False, capture_output=True, text=True, creationflags=cflags)
+                        if res.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                            shutil.rmtree(fdir, ignore_errors=True)
+                            if wav_path and os.path.exists(wav_path):
+                                try:
+                                    os.remove(wav_path)
+                                except OSError:
+                                    pass
+                            sz = os.path.getsize(out_path)
+                            self.last_saved_path = out_path
+                            self.last_saved_size = sz
+                            self.status = f"Saved {os.path.basename(out_path)} ({fmt_size(sz)}) — Standby"
+                            print(f"[STARFISH MIRROR] Saved MP4 ({codec_name}): {out_path} ({fmt_size(sz)})")
+                            return
+                        err_lines = (res.stderr or "").strip().splitlines()
+                        last_err = err_lines[-1] if err_lines else f"exit code {res.returncode}"
+                        print(f"[STARFISH MIRROR] {codec_name} encode failed: {last_err}")
+                    except Exception as exc:
+                        last_err = str(exc)
+                        print(f"[STARFISH MIRROR] {codec_name} exception: {last_err}")
+                if fdir:
                     shutil.rmtree(fdir, ignore_errors=True)
-                    if wav_path and os.path.exists(wav_path):
-                        try:
-                            os.remove(wav_path)
-                        except OSError:
-                            pass
-                    sz = os.path.getsize(out_path) if os.path.exists(out_path) else 0
-                    self.last_saved_path = out_path
-                    self.last_saved_size = sz
-                    self.status = f"Saved {os.path.basename(out_path)} ({fmt_size(sz)}) — Standby"
-                    return
-                except Exception as exc:
-                    if fdir:
-                        shutil.rmtree(fdir, ignore_errors=True)
-                    sz = os.path.getsize(wav_path) if (wav_path and os.path.exists(wav_path)) else 0
-                    self.last_saved_path = wav_path or ""
-                    self.last_saved_size = sz
-                    self.status = f"Saved WAV ({fmt_size(sz)}, ffmpeg err: {exc})"
-                    return
+                sz = os.path.getsize(wav_path) if (wav_path and os.path.exists(wav_path)) else 0
+                self.last_saved_path = wav_path or ""
+                self.last_saved_size = sz
+                self.status = f"Saved WAV ONLY ({fmt_size(sz)}) — MP4 failed: {last_err}"
+                return
             if fdir:
                 shutil.rmtree(fdir, ignore_errors=True)
             sz = os.path.getsize(wav_path) if (wav_path and os.path.exists(wav_path)) else 0
             self.last_saved_path = wav_path or ""
             self.last_saved_size = sz
-            self.status = f"Saved WAV: {os.path.basename(wav_path)} ({fmt_size(sz)}) — install ffmpeg for MP4"
+            if not ffmpeg:
+                self.status = f"Saved WAV ONLY ({fmt_size(sz)}) — run: pip install imageio-ffmpeg"
+                print("[STARFISH MIRROR] ffmpeg not found! Video frames were discarded and only WAV audio was saved.")
+                print("[STARFISH MIRROR] Fix (Windows): pip install imageio-ffmpeg   (or: winget install Gyan.FFmpeg)")
+            else:
+                self.status = f"Saved WAV ONLY ({fmt_size(sz)}) — 0 video frames captured"
+                print("[STARFISH MIRROR] WARNING: 0 video frames were captured during take.")
         finally:
             with self.rec_lock:
                 self.encoding = False
@@ -1037,7 +1121,8 @@ def run_gui(client: StreamClient):
             else:
                 discard_btn.configure(bg="#1e293b", fg="#64748b", state="disabled", text="DISCARD TAKE")
             ctrl_tag = " + LEDs" if client.ctrl_rx > 0 else ""
-            status_var.set(f"{client.status} | {client.frames_rx} fr | {client.audio_bytes_rx // 1024} KB{ctrl_tag}")
+            ff_tag = "" if client.ffmpeg_path else " | NO FFMPEG (WAV ONLY)"
+            status_var.set(f"{client.status} | {client.frames_rx} fr | {client.audio_bytes_rx // 1024} KB{ctrl_tag}{ff_tag}")
         else:
             rec_btn.configure(text="OFFLINE", bg="#334155", fg="#94a3b8", state="disabled")
             deck_chk.configure(state="normal")
@@ -1075,6 +1160,11 @@ def main():
         monitor_audio=not args.no_audio_monitor and args.record_secs <= 0,
         show_deck=not args.no_deck,
     )
+    if client.ffmpeg_path:
+        print(f"[STARFISH MIRROR] MP4 encoder ready: {client.ffmpeg_path}")
+    else:
+        print("[STARFISH MIRROR] WARNING: ffmpeg not found — recordings will be WAV ONLY (no video)!")
+        print("[STARFISH MIRROR] To enable MP4 (video + audio), run:  pip install imageio-ffmpeg")
     client.start()
     try:
         if args.record_secs > 0:
