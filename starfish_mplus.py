@@ -7168,6 +7168,121 @@ def compute_strip_leds(app, nimh, n_sled):
     return bytes(sbuf)
 
 
+def build_led_rev_lut(nimh):
+    """Build exact reverse lookup table: nimh LED byte -> (color_idx, brightness_0_1_2)."""
+    lut = {0: (0, 0)}
+    try:
+        dim_b = getattr(nimh, "DIM", 1)
+        bri_b = getattr(nimh, "BRIGHT", 2)
+        for c in range(1, 20):
+            lut[int(nimh.led_byte(c, dim_b)) & 0xFF] = (c, 1)
+            lut[int(nimh.led_byte(c, bri_b)) & 0xFF] = (c, 2)
+    except Exception:
+        pass
+    return lut
+
+
+def build_ctrl_packet(app, nimh, leds, sbytes_out, st, rev_lut):
+    """Serialize compact JSON control/LED snapshot (<= 1024 B) for the PC mirror deck."""
+    def _dec(val):
+        c, br = rev_lut.get(int(val) & 0xFF, (0, 0))
+        return (c << 2) | br
+
+    def _btn_led(bit_or_list):
+        if isinstance(bit_or_list, (list, tuple, set)):
+            best = 0
+            for b in bit_or_list:
+                bn = nimh.BUTTONS.get(b)
+                ld = nimh.LEDS.get(bn) if bn else None
+                if ld is not None and 0 <= ld < len(leds):
+                    v = _dec(leds[ld])
+                    if (v & 3) > (best & 3) or (best == 0 and v != 0):
+                        best = v
+            return best
+        bn = nimh.BUTTONS.get(bit_or_list)
+        ld = nimh.LEDS.get(bn) if bn else None
+        return _dec(leds[ld]) if (ld is not None and 0 <= ld < len(leds)) else 0
+
+    def _name_led(*names):
+        for nm in names:
+            ld = nimh.LEDS.get(nm) if nm in nimh.LEDS else None
+            if ld is not None and 0 <= ld < len(leds):
+                return _dec(leds[ld])
+        return 0
+
+    # 16 logical pads (0=bottom-left Pad 1 .. 15=top-right Pad 16): (col<<3)|(br<<1)|held
+    pads = [0] * 16
+    for pad in range(min(16, getattr(nimh, "NUM_PADS", 16))):
+        pnum = (nimh.PAD_NUMBER[pad] - 1) if pad < len(nimh.PAD_NUMBER) else pad
+        if 0 <= pnum < 16:
+            ld = nimh.LED_PAD + pad
+            c, br = rev_lut.get(int(leds[ld]) & 0xFF, (0, 0)) if 0 <= ld < len(leds) else (0, 0)
+            held = 1 if (pad < len(app.pad_down) and app.pad_down[pad]) else 0
+            pads[pnum] = (c << 3) | (br << 1) | held
+
+    # Buttons dictionary using short semantic keys (omit zero/off entries to keep packet tiny!)
+    btns = {}
+    for bbit, idx1 in app.top_btn_bits.items():
+        v = _btn_led(bbit)
+        if v:
+            btns[f"B{idx1}"] = v
+    for bbit, d_idx in app.vert_map.items():
+        v = _btn_led(bbit)
+        if v:
+            btns[f"V{d_idx}"] = v
+    for bbit, t_idx in app.mute_map.items():
+        v = _btn_led(bbit)
+        if v:
+            btns[f"G{chr(65 + (t_idx & 3))}"] = v
+    for key, src in (
+        ("GE", app.group_e_bits), ("GF", app.group_f_bits),
+        ("VL", app.vol_bits), ("TM", app.tempo_bits), ("SW", app.swing_bits),
+        ("SV", app.save_bits), ("CH", app.chord_bits), ("PF", app.perform_bits),
+        ("NT", app.notes_bits), ("PI", app.pitch_bits), ("MO", app.mod_bits),
+        ("NR", app.arp_btn_bits), ("FV", app.fixed_vel_bits), ("MX", app.mixer_bits),
+    ):
+        v = _btn_led(src)
+        if v:
+            btns[key] = v
+    for key, names in (
+        ("PM", ("PAD_MODE",)), ("KB", ("KEYBOARD",)), ("ST", ("STEP",)),
+        ("PL", ("PLAY",)), ("RC", ("REC", "RECORD")), ("SP", ("STOP",)),
+        ("ER", ("ERASE",)), ("LK", ("LOCK",)), ("LT", ("LEFT",)), ("RT", ("RIGHT",)),
+        ("SH", ("SHIFT",)), ("FL", ("FILE",)),
+    ):
+        v = _name_led(*names)
+        if v:
+            btns[key] = v
+    if app.shift_down and "SH" not in btns:
+        btns["SH"] = (17 << 2) | 2
+
+    knobs = [max(0, min(100, int(round(float(st.k_pct[i]) * 100.0)))) for i in range(8)]
+    strip = []
+    if sbytes_out:
+        strip = [_dec(b) for b in sbytes_out[:25]]
+
+    # Compact state bitmask
+    flags = (
+        (1 if app.playing else 0)
+        | (2 if app.recording else 0)
+        | (4 if (app.ideas_mode and app.ideas_rec_armed) else 0)
+        | (8 if app.shift_down else 0)
+        | (16 if app.autojam_mode else 0)
+        | (32 if app.ideas_mode else 0)
+        | (64 if app.perform_mode else 0)
+        | (128 if app.notes_mode else 0)
+        | (256 if app.kb_mode else 0)
+        | (512 if app.chord_mode else 0)
+        | (1024 if app.page == "SEQ" else 0)
+    )
+    pkt = {"p": pads, "b": btns, "k": knobs, "s": strip, "e": flags}
+    raw = json.dumps(pkt, separators=(",", ":")).encode("utf-8")
+    if len(raw) > 1024:
+        pkt.pop("s", None)
+        raw = json.dumps(pkt, separators=(",", ":")).encode("utf-8")
+    return raw if len(raw) <= 1024 else None
+
+
 def main():
     parser = argparse.ArgumentParser(description="STARFISH native 60-FPS runner on Maschine+")
     parser.add_argument("--gain", type=float, default=1.6, help="Master output gain (default 1.6)")
@@ -7245,6 +7360,10 @@ def main():
     lib.mp_gfx_clear.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int)
     lib.mp_gfx_render_left.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(StarfishGfxState))
     lib.mp_gfx_render_right.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(StarfishGfxState))
+    has_stream_ctrl = hasattr(lib, "mp_stream_submit_ctrl") and hasattr(lib, "mp_stream_active")
+    if has_stream_ctrl:
+        lib.mp_stream_submit_ctrl.argtypes = (ctypes.c_char_p, ctypes.c_int)
+        lib.mp_stream_active.restype = ctypes.c_int
 
     lib.mp_set_gain(args.gain)
     lib.mp_boot()
@@ -7446,6 +7565,20 @@ def main():
                     sent_strip = sbytes_out
                 except Exception:
                     pass
+            if has_stream_ctrl and lib.mp_stream_active():
+                _last_ct = getattr(app, "_last_stream_ctrl_t", 0.0)
+                if (now - _last_ct) >= 0.045:
+                    _lut = getattr(app, "_led_rev_lut", None)
+                    if _lut is None:
+                        _lut = build_led_rev_lut(nimh)
+                        app._led_rev_lut = _lut
+                    try:
+                        _cp = build_ctrl_packet(app, nimh, leds, sbytes_out, st, _lut)
+                        if _cp:
+                            lib.mp_stream_submit_ctrl(_cp, len(_cp))
+                    except Exception:
+                        pass
+                    app._last_stream_ctrl_t = now
             if args.stats and now >= next_stats:
                 next_stats += args.stats
                 lib.mp_stats(stats_buf)

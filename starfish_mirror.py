@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
 """
-starfish_mirror.py — Zero-dependency PC live dual-screen viewer & demo recorder for Starfish on Maschine+
+starfish_mirror.py — Zero-dependency PC live Maschine+ deck viewer & demo recorder for Starfish
 
 Connects directly to Starfish's built-in TCP stream server (default port 47100) and receives:
   - Screen 1 & Screen 2 (480x272 RGB565, RLE16 compressed)
-  - Stereo 48 kHz 16-bit PCM audio
+  - Stereo 48 kHz 16-bit PCM audio (direct digital from DSP — no USB audio cable needed)
+  - Live LED / pad / button / knob / Smart Strip control telemetry (packet type 5)
 
 Usage (Windows / macOS / Linux):
   python starfish_mirror.py                           # connects to maschine-plus.local:47100
   python starfish_mirror.py 192.168.1.50              # connect by IP
   python starfish_mirror.py maschine-plus.local --record-secs 10 --out demo.mp4
+  python starfish_mirror.py maschine-plus.local --no-deck   # dual screens only
 
 Optional enhancements (automatically used if installed):
   pip install sounddevice numpy   -> live PC audio monitoring while viewing
-  ffmpeg in PATH                  -> one-click MP4 video+audio export (otherwise saves lossless .wav + frames)
+  ffmpeg in PATH                  -> compact shareable MP4 video+audio export
 """
 
 import argparse
 import datetime
 import json
+import math
 import os
 import queue
 import shutil
@@ -34,7 +37,468 @@ import wave
 W, H = 480, 272
 PX_COUNT = W * H
 MAGIC = b"SFST"
-TYPE_S1, TYPE_S2, TYPE_AUDIO, TYPE_HELLO = 1, 2, 3, 4
+TYPE_S1, TYPE_S2, TYPE_AUDIO, TYPE_HELLO, TYPE_CTRL = 1, 2, 3, 4, 5
+
+# Full hardware deck canvas dimensions (even width/height for H.264 yuv420p)
+DECK_W, DECK_H = 1000, 632
+
+# Verified NI Maschine+ RGB palette (matches NI_LED_FALLBACK indices 0..19)
+NI_PALETTE = {
+    0:  (40, 46, 58),
+    1:  (255, 56, 56),    # RED
+    2:  (255, 136, 32),   # ORANGE
+    3:  (255, 168, 52),   # WARM_ORANGE
+    4:  (255, 196, 48),   # AMBER
+    5:  (250, 224, 56),   # YELLOW
+    6:  (148, 240, 62),   # LIME
+    7:  (48, 228, 110),   # GREEN
+    8:  (64, 232, 180),   # MINT
+    9:  (46, 220, 255),   # CYAN
+    10: (38, 196, 206),   # TEAL
+    11: (66, 135, 255),   # BLUE
+    12: (126, 92, 230),   # PLUM
+    13: (154, 96, 255),   # VIOLET
+    14: (188, 92, 255),   # PURPLE
+    15: (255, 86, 206),   # MAGENTA
+    16: (255, 92, 152),   # ROSE/FUCHSIA
+    17: (236, 244, 255),  # WHITE
+    18: (120, 220, 255),
+    19: (255, 255, 255),
+}
+
+# Compact 3x5 uppercase bitmap font for crisp hardware deck legends
+FONT_3X5 = {
+    "A": (0b010, 0b101, 0b111, 0b101, 0b101),
+    "B": (0b110, 0b101, 0b110, 0b101, 0b110),
+    "C": (0b011, 0b100, 0b100, 0b100, 0b011),
+    "D": (0b110, 0b101, 0b101, 0b101, 0b110),
+    "E": (0b111, 0b100, 0b110, 0b100, 0b111),
+    "F": (0b111, 0b100, 0b110, 0b100, 0b100),
+    "G": (0b011, 0b100, 0b101, 0b101, 0b011),
+    "H": (0b101, 0b101, 0b111, 0b101, 0b101),
+    "I": (0b111, 0b010, 0b010, 0b010, 0b111),
+    "J": (0b001, 0b001, 0b001, 0b101, 0b010),
+    "K": (0b101, 0b101, 0b110, 0b101, 0b101),
+    "L": (0b100, 0b100, 0b100, 0b100, 0b111),
+    "M": (0b101, 0b111, 0b111, 0b101, 0b101),
+    "N": (0b111, 0b101, 0b101, 0b101, 0b101),
+    "O": (0b010, 0b101, 0b101, 0b101, 0b010),
+    "P": (0b110, 0b101, 0b110, 0b100, 0b100),
+    "Q": (0b010, 0b101, 0b101, 0b111, 0b011),
+    "R": (0b110, 0b101, 0b110, 0b101, 0b101),
+    "S": (0b011, 0b100, 0b010, 0b001, 0b110),
+    "T": (0b111, 0b010, 0b010, 0b010, 0b010),
+    "U": (0b101, 0b101, 0b101, 0b101, 0b111),
+    "V": (0b101, 0b101, 0b101, 0b101, 0b010),
+    "W": (0b101, 0b101, 0b111, 0b111, 0b101),
+    "X": (0b101, 0b101, 0b010, 0b101, 0b101),
+    "Y": (0b101, 0b101, 0b010, 0b010, 0b010),
+    "Z": (0b111, 0b001, 0b010, 0b100, 0b111),
+    "0": (0b111, 0b101, 0b101, 0b101, 0b111),
+    "1": (0b010, 0b110, 0b010, 0b010, 0b111),
+    "2": (0b111, 0b001, 0b111, 0b100, 0b111),
+    "3": (0b111, 0b001, 0b111, 0b001, 0b111),
+    "4": (0b101, 0b101, 0b111, 0b001, 0b001),
+    "5": (0b111, 0b100, 0b111, 0b001, 0b111),
+    "6": (0b111, 0b100, 0b111, 0b101, 0b111),
+    "7": (0b111, 0b001, 0b001, 0b010, 0b010),
+    "8": (0b111, 0b101, 0b111, 0b101, 0b111),
+    "9": (0b111, 0b101, 0b111, 0b001, 0b111),
+    "<": (0b001, 0b010, 0b100, 0b010, 0b001),
+    ">": (0b100, 0b010, 0b001, 0b010, 0b100),
+    "-": (0b000, 0b000, 0b111, 0b000, 0b000),
+    "+": (0b000, 0b010, 0b111, 0b010, 0b000),
+    "/": (0b001, 0b001, 0b010, 0b100, 0b100),
+    ".": (0b000, 0b000, 0b000, 0b000, 0b010),
+    ":": (0b000, 0b010, 0b000, 0b010, 0b000),
+    " ": (0b000, 0b000, 0b000, 0b000, 0b000),
+}
+
+
+def fmt_size(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.0f} KB"
+    return f"{num_bytes} B"
+
+
+def _led_rgb(packed_btn: int, off_rgb=(32, 37, 46)):
+    """Decode packed (col<<2)|br into (fill_rgb, border_rgb, bright_level)."""
+    br = packed_btn & 3
+    col = packed_btn >> 2
+    if br == 0 or col == 0:
+        return off_rgb, (50, 58, 72), 0
+    r, g, b = NI_PALETTE.get(col, (200, 220, 240))
+    if br == 1:  # DIM
+        return (r * 38 // 100, g * 38 // 100, b * 38 // 100), (r * 58 // 100, g * 58 // 100, b * 58 // 100), 1
+    return (r, g, b), (min(255, r + 42), min(255, g + 42), min(255, b + 42)), 2
+
+
+def _pad_rgb(packed_pad: int):
+    """Decode packed (col<<3)|(br<<1)|held into (fill_rgb, border_rgb, br, held)."""
+    held = packed_pad & 1
+    br = (packed_pad >> 1) & 3
+    col = packed_pad >> 3
+    if br == 0 or col == 0:
+        if held:
+            return (140, 210, 255), (255, 255, 255), 2, 1
+        return (36, 41, 50), (58, 66, 80), 0, 0
+    r, g, b = NI_PALETTE.get(col, (46, 220, 255))
+    if held:
+        return (min(255, r + 35), min(255, g + 35), min(255, b + 35)), (255, 255, 255), 2, 1
+    if br == 1:  # DIM
+        return (r * 30 // 100, g * 30 // 100, b * 30 // 100), (r * 52 // 100, g * 52 // 100, b * 52 // 100), 1, 0
+    return (r, g, b), (min(255, r + 55), min(255, g + 55), min(255, b + 55)), 2, 0
+
+
+def _mix_rgb(a, b, t: float):
+    it = 1.0 - t
+    return (
+        max(0, min(255, int(a[0] * it + b[0] * t))),
+        max(0, min(255, int(a[1] * it + b[1] * t))),
+        max(0, min(255, int(a[2] * it + b[2] * t))),
+    )
+
+
+class DeckRenderer:
+    """Fast pure-Python RGB24 software renderer for the full Maschine+ hardware surface."""
+
+    def __init__(self):
+        self.w = DECK_W
+        self.h = DECK_H
+        self._base = bytearray(DECK_W * DECK_H * 3)
+        self._build_static_chassis()
+        self._work = bytearray(self._base)
+        self._cache_s1 = None
+        self._cache_r1 = b""
+        self._cache_s2 = None
+        self._cache_r2 = b""
+
+    def _fill_rect(self, buf, x, y, w, h, rgb):
+        bw = self.w
+        bh = self.h
+        x0 = max(0, x)
+        y0 = max(0, y)
+        x1 = min(bw, x + w)
+        y1 = min(bh, y + h)
+        if x1 <= x0 or y1 <= y0:
+            return
+        span = bytes(rgb) * (x1 - x0)
+        row_stride = bw * 3
+        start_x = x0 * 3
+        end_x = x1 * 3
+        for ry in range(y0, y1):
+            off = ry * row_stride
+            buf[off + start_x:off + end_x] = span
+
+    def _stroke_rect(self, buf, x, y, w, h, rgb, t=1):
+        self._fill_rect(buf, x, y, w, t, rgb)
+        self._fill_rect(buf, x, y + h - t, w, t, rgb)
+        self._fill_rect(buf, x, y, t, h, rgb)
+        self._fill_rect(buf, x + w - t, y, t, h, rgb)
+
+    def _fill_bevel_rect(self, buf, x, y, w, h, fill, border, inner_hi=None):
+        self._fill_rect(buf, x, y, w, h, border)
+        if w > 2 and h > 2:
+            self._fill_rect(buf, x + 1, y + 1, w - 2, h - 2, fill)
+        if inner_hi and w > 6 and h > 6:
+            self._fill_rect(buf, x + 2, y + 2, w - 4, 2, inner_hi)
+
+    def _draw_text(self, buf, cx, cy, text, rgb, scale=1, align="center"):
+        s = text.upper()
+        if not s:
+            return
+        cw = 4 * scale
+        tw = len(s) * cw - scale
+        ch = 5 * scale
+        if align == "center":
+            x0 = cx - tw // 2
+        elif align == "right":
+            x0 = cx - tw
+        else:
+            x0 = cx
+        y0 = cy - ch // 2
+        bw = self.w
+        bh = self.h
+        stride = bw * 3
+        col_b = bytes(rgb) * scale
+        for idx, ch_c in enumerate(s):
+            glyph = FONT_3X5.get(ch_c)
+            if not glyph:
+                continue
+            gx = x0 + idx * cw
+            for gy, row in enumerate(glyph):
+                if not row:
+                    continue
+                for bit in range(3):
+                    if row & (1 << (2 - bit)):
+                        px = gx + bit * scale
+                        if px < 0 or px + scale > bw:
+                            continue
+                        for sy in range(scale):
+                            py = y0 + gy * scale + sy
+                            if 0 <= py < bh:
+                                off = py * stride + px * 3
+                                buf[off:off + scale * 3] = col_b
+
+    def _fill_circle(self, buf, cx, cy, r, rgb):
+        bw, bh = self.w, self.h
+        stride = bw * 3
+        r2 = r * r
+        col = bytes(rgb)
+        for dy in range(-r, r + 1):
+            py = cy + dy
+            if py < 0 or py >= bh:
+                continue
+            dx = int(math.isqrt(max(0, r2 - dy * dy)))
+            x0 = max(0, cx - dx)
+            x1 = min(bw, cx + dx + 1)
+            if x1 > x0:
+                off = py * stride
+                buf[off + x0 * 3:off + x1 * 3] = col * (x1 - x0)
+
+    def _draw_arc(self, buf, cx, cy, r, start_deg, end_deg, rgb, thickness=3):
+        bw, bh = self.w, self.h
+        stride = bw * 3
+        col = bytes(rgb)
+        steps = max(8, int(abs(end_deg - start_deg) * 1.1))
+        for i in range(steps + 1):
+            ang = math.radians(start_deg + (end_deg - start_deg) * (i / steps))
+            ca, sa = math.cos(ang), math.sin(ang)
+            for dr in range(thickness):
+                rr = r - dr
+                px = int(round(cx + ca * rr))
+                py = int(round(cy + sa * rr))
+                if 0 <= px < bw and 0 <= py < bh:
+                    off = py * stride + px * 3
+                    buf[off:off + 3] = col
+
+    def _draw_line(self, buf, x0, y0, x1, y1, rgb, thick=1):
+        steps = max(1, int(max(abs(x1 - x0), abs(y1 - y0))))
+        for i in range(steps + 1):
+            t = i / steps
+            px = int(round(x0 + (x1 - x0) * t))
+            py = int(round(y0 + (y1 - y0) * t))
+            self._fill_rect(buf, px, py, thick, thick, rgb)
+
+    def _build_static_chassis(self):
+        b = self._base
+        # Brushed dark aluminum chassis
+        self._fill_rect(b, 0, 0, DECK_W, DECK_H, (18, 22, 29))
+        # Subtle vertical brushed gradient strips at top/bottom edge
+        self._fill_rect(b, 0, 0, DECK_W, 2, (46, 54, 68))
+        self._fill_rect(b, 0, DECK_H - 2, DECK_W, 2, (9, 11, 16))
+        self._fill_rect(b, 0, 0, 2, DECK_H, (36, 43, 55))
+        self._fill_rect(b, DECK_W - 2, 0, 2, DECK_H, (11, 14, 20))
+
+        # Recessed dual screen bezel bay
+        self._fill_bevel_rect(b, 8, 36, 984, 280, (6, 8, 12), (38, 46, 60))
+        # Center mullion divider between Screen 1 and Screen 2
+        self._fill_rect(b, 492, 40, 16, 272, (12, 16, 23))
+        self._fill_rect(b, 499, 44, 2, 264, (28, 34, 46))
+
+        # Lower control deck panel recess
+        self._fill_rect(b, 10, 322, 980, 48, (14, 18, 24))
+        self._stroke_rect(b, 10, 322, 980, 48, (30, 36, 48))
+
+        # Lower deck divider lines between Left (utility/groups/strip/transport), Vert, Modes, Pads
+        self._fill_rect(b, 10, 376, 980, 246, (15, 19, 26))
+        self._stroke_rect(b, 10, 376, 980, 246, (30, 37, 49))
+        for vx in (354, 466, 576):
+            self._fill_rect(b, vx, 384, 2, 230, (28, 34, 46))
+
+        # Smart Strip recessed groove
+        self._fill_bevel_rect(b, 18, 539, 326, 26, (6, 8, 12), (42, 50, 64))
+        # Tiny "STARFISH M+" branding badge above 4D encoder
+        self._draw_text(b, 72, 426, "STARFISH", (88, 106, 134), scale=1)
+        self._draw_text(b, 72, 436, "MASCHINE+", (62, 76, 98), scale=1)
+        self._draw_text(b, 184, 382, "UTILITY", (68, 80, 100), scale=1)
+        self._draw_text(b, 410, 382, "VARIATION / DRUMS", (68, 80, 100), scale=1)
+        self._draw_text(b, 521, 382, "MODES", (68, 80, 100), scale=1)
+        self._draw_text(b, 782, 382, "PERFORMANCE PADS", (68, 80, 100), scale=1)
+
+        # Static 4D encoder base ring
+        self._fill_circle(b, 162, 434, 20, (54, 62, 76))
+        self._fill_circle(b, 162, 434, 17, (22, 26, 34))
+        self._fill_circle(b, 162, 434, 12, (36, 42, 54))
+        self._draw_text(b, 162, 434, "4D", (148, 163, 184), scale=1)
+        # Subtle directional ticks around 4D encoder
+        self._fill_rect(b, 161, 410, 2, 3, (94, 110, 132))
+        self._fill_rect(b, 161, 455, 2, 3, (94, 110, 132))
+        self._fill_rect(b, 138, 433, 3, 2, (94, 110, 132))
+        self._fill_rect(b, 183, 433, 3, 2, (94, 110, 132))
+
+    def _draw_button(self, buf, x, y, w, h, label, packed_val, scale=1, force_lbl_rgb=None):
+        fill, border, br = _led_rgb(packed_val)
+        inner_hi = _mix_rgb(fill, (255, 255, 255), 0.25) if br == 2 else None
+        self._fill_bevel_rect(buf, x, y, w, h, fill, border, inner_hi)
+        if force_lbl_rgb is not None:
+            lcol = force_lbl_rgb
+        elif br == 2:
+            # Dark text on very bright buttons for sharp legibility
+            lum = fill[0] * 0.299 + fill[1] * 0.587 + fill[2] * 0.114
+            lcol = (12, 16, 22) if lum > 150 else (245, 249, 255)
+        elif br == 1:
+            lcol = (205, 218, 236)
+        else:
+            lcol = (115, 128, 150)
+        self._draw_text(buf, x + w // 2, y + h // 2, label, lcol, scale=scale)
+
+    def render(self, s1_565: bytes, s2_565: bytes, ctrl: dict, connected: bool = False) -> bytes:
+        buf = self._work
+        buf[:] = self._base
+
+        btns = ctrl.get("b", {}) if isinstance(ctrl, dict) else {}
+        pads = ctrl.get("p", [0] * 16) if isinstance(ctrl, dict) else [0] * 16
+        knobs = ctrl.get("k", [50] * 8) if isinstance(ctrl, dict) else [50] * 8
+        strip = ctrl.get("s", []) if isinstance(ctrl, dict) else []
+        flags = int(ctrl.get("e", 0)) if isinstance(ctrl, dict) else 0
+        autojam = bool(flags & 16)
+        ideas = bool(flags & 32)
+        armed = bool(flags & 4)
+        recording = bool(flags & 2)
+
+        # 1. Top 8 buttons aligned directly above Screen 1 & Screen 2
+        top_labels = ("HOME", "SEL", "ENV", "FX", "LFO", "EDIT", "GLO", "RND" if autojam else "SEQ")
+        for i in range(8):
+            bx = (12 + i * 120) if i < 4 else (508 + (i - 4) * 120)
+            self._draw_button(buf, bx + 4, 10, 112, 22, top_labels[i], btns.get(f"B{i+1}", 0))
+
+        # 2. Blit dual 480x272 RGB565 screens row-by-row (cache RGB24 per screen for fast LED-only updates)
+        if s1_565 is not self._cache_s1:
+            self._cache_s1 = s1_565
+            self._cache_r1 = rgb565_to_rgb24(s1_565)
+        if s2_565 is not self._cache_s2:
+            self._cache_s2 = s2_565
+            self._cache_r2 = rgb565_to_rgb24(s2_565)
+        r1 = self._cache_r1
+        r2 = self._cache_r2
+        row_b = W * 3
+        stride = DECK_W * 3
+        s1_off_x = 12 * 3
+        s2_off_x = 508 * 3
+        for y in range(H):
+            so = y * row_b
+            do = (40 + y) * stride
+            buf[do + s1_off_x:do + s1_off_x + row_b] = r1[so:so + row_b]
+            buf[do + s2_off_x:do + s2_off_x + row_b] = r2[so:so + row_b]
+
+        # 3. 8 Rotary Encoder Knobs with position arcs
+        for i in range(8):
+            kx = (72 + i * 120) if i < 4 else (568 + (i - 4) * 120)
+            ky = 345
+            pct = max(0, min(100, int(knobs[i] if i < len(knobs) else 50)))
+            # Track arc (135 deg -> 405 deg = 270 deg sweep)
+            self._draw_arc(buf, kx, ky, 19, 135, 405, (42, 50, 64), thickness=3)
+            arc_col = (46, 220, 255) if i < 4 else (255, 168, 52)
+            if pct > 0:
+                self._draw_arc(buf, kx, ky, 19, 135, 135 + 270 * (pct / 100.0), arc_col, thickness=3)
+            # Knob metallic cap
+            self._fill_circle(buf, kx, ky, 14, (56, 65, 80))
+            self._fill_circle(buf, kx, ky, 12, (24, 28, 36))
+            # Indicator needle
+            ang = math.radians(135 + 270 * (pct / 100.0))
+            ix = kx + math.cos(ang) * 10
+            iy = ky + math.sin(ang) * 10
+            self._draw_line(buf, kx + math.cos(ang) * 4, ky + math.sin(ang) * 4, ix, iy, arc_col, thick=2)
+            self._draw_text(buf, kx + 30, ky + 1, f"{pct}", (124, 140, 164), scale=1, align="left")
+
+        # 4. Left Zone — Utility row
+        util_btns = (
+            ("SV", "SAVE"), ("FL", "FILE"), ("VL", "VOL"),
+            ("TM", "BPM"), ("SW", "SWING"), ("LK", "LOCK"),
+        )
+        for i, (k, lbl) in enumerate(util_btns):
+            self._draw_button(buf, 18 + i * 55, 390, 50, 22, lbl, btns.get(k, 0))
+
+        # Left Zone — Octave arrows & play modifiers beside 4D encoder
+        self._draw_button(buf, 194, 422, 30, 24, "<", btns.get("LT", 0))
+        self._draw_button(buf, 228, 422, 30, 24, ">", btns.get("RT", 0))
+        self._draw_button(buf, 266, 422, 42, 24, "FIX", btns.get("FV", 0))
+        self._draw_button(buf, 312, 422, 34, 24, "MIX", btns.get("MX", 0))
+        self._draw_button(buf, 18, 444, 52, 20, "ARP", btns.get("NR", 0))
+        # Connection LED dot in left panel corner
+        dot_col = (48, 228, 110) if connected else (100, 116, 139)
+        self._fill_circle(buf, 86, 454, 4, dot_col)
+        self._draw_text(buf, 95, 454, "LINK" if connected else "WAIT", dot_col, scale=1, align="left")
+
+        # Left Zone — Group A..F buttons
+        grp_labels = ("A", "B", "C", "D", "E PAD", "F IDEA" if not ideas else "F ON")
+        for i in range(6):
+            gk = f"G{chr(65 + i)}"
+            gw = 46 if i < 4 else 62
+            gx = (18 + i * 51) if i < 4 else (222 + (i - 4) * 66)
+            self._draw_button(buf, gx, 472, gw, 26, grp_labels[i], btns.get(gk, 0))
+
+        # Left Zone — Smart Strip mode buttons
+        sm_btns = (("PI", "PITCH"), ("MO", "MOD"), ("PF", "PERFORM"), ("NT", "NOTES"))
+        for i, (k, lbl) in enumerate(sm_btns):
+            self._draw_button(buf, 18 + i * 82, 506, 78, 24, lbl, btns.get(k, 0))
+
+        # Left Zone — 25-LED Smart Strip bar
+        n_led = 25
+        seg_w = 12
+        sx0 = 22
+        for i in range(n_led):
+            sv = strip[i] if i < len(strip) else 0
+            sfill, _sb, sbr = _led_rgb(sv, off_rgb=(18, 22, 30))
+            lx = sx0 + i * 12.7
+            self._fill_rect(buf, int(lx), 544, seg_w - 2, 16, sfill)
+            if sbr == 2:
+                self._fill_rect(buf, int(lx) + 2, 548, seg_w - 6, 8, _mix_rgb(sfill, (255, 255, 255), 0.35))
+
+        # Left Zone — Transport row
+        tr_btns = (
+            ("PL", "PLAY", 68),
+            ("RC", "ARM" if (armed and not recording) else "REC", 62),
+            ("SP", "STOP", 60),
+            ("ER", "ERASE", 62),
+            ("SH", "SHIFT", 60),
+        )
+        tx = 18
+        for k, lbl, tw in tr_btns:
+            self._draw_button(buf, tx, 576, tw, 36, lbl, btns.get(k, 0))
+            tx += tw + 4
+
+        # 5. Vertical 8-button column (SCENE..MUTE)
+        v_labels = ("SCENE", "PAT", "EVENTS", "VAR", "DUP", "SELECT", "SOLO", "MUTE")
+        for i in range(8):
+            vy = 390 + i * 28
+            self._draw_button(buf, 366, vy, 88, 24, v_labels[i], btns.get(f"V{i}", 0))
+
+        # 6. Play-Mode Column (PAD / KEYS / CHORD / STEP)
+        mode_btns = (("PM", "PAD"), ("KB", "KEYS"), ("CH", "CHORD"), ("ST", "STEP"))
+        for i, (k, lbl) in enumerate(mode_btns):
+            my = 396 + i * 54
+            self._draw_button(buf, 476, my, 90, 44, lbl, btns.get(k, 0), scale=2)
+
+        # 7. Authentic 4x4 RGB Velocity Pad Grid (row 0 top = pads 13..16, row 3 bottom = pads 1..4)
+        pw, ph = 94, 51
+        pgap = 6
+        px0, py0 = 588, 392
+        for row in range(4):
+            for col in range(4):
+                pnum = (3 - row) * 4 + col  # 0=bottom-left Pad 1, 15=top-right Pad 16
+                pv = pads[pnum] if pnum < len(pads) else 0
+                fill, border, br, held = _pad_rgb(pv)
+                px = px0 + col * (pw + pgap)
+                py = py0 + row * (ph + pgap)
+                # Slight press offset when held
+                if held:
+                    self._fill_rect(buf, px, py, pw, ph, (10, 14, 20))
+                    self._fill_bevel_rect(buf, px + 1, py + 2, pw - 2, ph - 2, fill, border, (255, 255, 255))
+                else:
+                    hi = _mix_rgb(fill, (255, 255, 255), 0.30) if br == 2 else None
+                    self._fill_bevel_rect(buf, px, py, pw, ph, fill, border, hi)
+                    if br == 2:
+                        # Subtle inner LED frame glow
+                        self._stroke_rect(buf, px + 2, py + 2, pw - 4, ph - 4, _mix_rgb(fill, (255, 255, 255), 0.28))
+                lum = fill[0] * 0.299 + fill[1] * 0.587 + fill[2] * 0.114
+                num_col = (18, 22, 28) if lum > 155 else (180, 198, 220) if br >= 1 else (78, 90, 110)
+                self._draw_text(buf, px + 10, py + 10, str(pnum + 1), num_col, scale=1, align="left")
+
+        return bytes(buf)
 
 
 def decode_rle16(payload: bytes) -> bytes:
@@ -102,6 +566,10 @@ def rgb565_to_ppm(s1_565: bytes, s2_565: bytes, gap: int = 12) -> bytes:
     return b"".join(rows)
 
 
+def rgb24_to_ppm(rgb24: bytes, w: int, h: int) -> bytes:
+    return f"P6\n{w} {h}\n255\n".encode("ascii") + rgb24
+
+
 def recv_exact(sock: socket.socket, n: int) -> bytes:
     buf = bytearray()
     while len(buf) < n:
@@ -113,23 +581,28 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
 
 
 class StreamClient:
-    def __init__(self, host: str, port: int, monitor_audio: bool = True):
+    def __init__(self, host: str, port: int, monitor_audio: bool = True, show_deck: bool = True):
         self.host = host
         self.port = port
         self.monitor_audio = monitor_audio
+        self.show_deck = show_deck
         self.stop_evt = threading.Event()
         self.lock = threading.Lock()
         self.connected = False
         self.hello = {}
         self.s1 = bytes(PX_COUNT * 2)
         self.s2 = bytes(PX_COUNT * 2)
+        self.ctrl = {}
         self.dirty = False
         self.frames_rx = 0
+        self.ctrl_rx = 0
         self.audio_bytes_rx = 0
         self.status = f"Connecting to {host}:{port}..."
+        self.deck = DeckRenderer()
 
-        # Recording state
+        # Recording state machine: offline / standby / recording / encoding
         self.recording = False
+        self.encoding = False
         self.rec_lock = threading.Lock()
         self.rec_wav = None
         self.rec_wav_path = None
@@ -139,15 +612,27 @@ class StreamClient:
         self.rec_start_t = 0.0
         self.rec_frame_idx = 0
         self.rec_audio_frames = 0
-        self.rec_ffmpeg = None
-        self.rec_video_raw = None
+        self.rec_show_deck = True
+        self.last_saved_path = ""
+        self.last_saved_size = 0
         self._last_vid_push = 0.0
+        self._enc_thread = None
 
         # Optional live audio monitor
         self._aud_q = queue.Queue(maxsize=48)
         self._sd_stream = None
 
         self.thread = threading.Thread(target=self._run, daemon=True)
+
+    @property
+    def rec_state(self) -> str:
+        if self.encoding:
+            return "encoding"
+        if self.recording:
+            return "recording"
+        if not self.connected:
+            return "offline"
+        return "standby"
 
     def start(self):
         if self.monitor_audio:
@@ -157,7 +642,9 @@ class StreamClient:
     def stop(self):
         self.stop_evt.set()
         if self.recording:
-            self.stop_recording()
+            self.stop_recording(wait=True)
+        if self._enc_thread is not None and self._enc_thread.is_alive():
+            self._enc_thread.join(timeout=15.0)
         if self._sd_stream is not None:
             try:
                 self._sd_stream.stop()
@@ -189,9 +676,21 @@ class StreamClient:
         except Exception:
             self._sd_stream = None
 
-    def start_recording(self, out_path: str = None) -> str:
+    def render_current_ppm(self, use_deck: bool = None) -> bytes:
+        if use_deck is None:
+            use_deck = self.show_deck
+        with self.lock:
+            s1, s2 = self.s1, self.s2
+            ctrl = dict(self.ctrl)
+            conn = self.connected
+        if use_deck:
+            rgb24 = self.deck.render(s1, s2, ctrl, connected=conn)
+            return rgb24_to_ppm(rgb24, DECK_W, DECK_H)
+        return rgb565_to_ppm(s1, s2, gap=12)
+
+    def start_recording(self, out_path: str = None, record_deck: bool = None) -> str:
         with self.rec_lock:
-            if self.recording:
+            if self.recording or self.encoding:
                 return self.rec_out_path or ""
             ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             if not out_path:
@@ -207,10 +706,11 @@ class StreamClient:
             self.rec_start_t = time.monotonic()
             self.rec_frame_idx = 0
             self.rec_audio_frames = 0
+            self.rec_show_deck = self.show_deck if record_deck is None else bool(record_deck)
             self._last_vid_push = 0.0
-            self.rec_ffmpeg = shutil.which("ffmpeg")
             self.rec_frames_dir = tempfile.mkdtemp(prefix="sf_rec_")
             self.recording = True
+            self.status = f"ON AIR — recording {os.path.basename(out_path)}"
             return self.rec_out_path
 
     def _capture_rec_frame(self):
@@ -222,19 +722,73 @@ class StreamClient:
             if now - self._last_vid_push < interval:
                 return
             self._last_vid_push = now
-            with self.lock:
-                s1, s2 = self.s1, self.s2
-            ppm = rgb565_to_ppm(s1, s2, gap=12)
-            fp = os.path.join(self.rec_frames_dir, f"f_{self.rec_frame_idx:06d}.ppm")
+            fdir = self.rec_frames_dir
+            fidx = self.rec_frame_idx
+            use_deck = self.rec_show_deck
+            self.rec_frame_idx += 1
+        ppm = self.render_current_ppm(use_deck=use_deck)
+        try:
+            fp = os.path.join(fdir, f"f_{fidx:06d}.ppm")
             with open(fp, "wb") as f:
                 f.write(ppm)
-            self.rec_frame_idx += 1
+        except Exception:
+            pass
 
-    def stop_recording(self) -> str:
+    def _encode_worker(self, wav_path: str, out_path: str, fdir: str, fcnt: int, dur: float):
+        try:
+            ffmpeg = shutil.which("ffmpeg")
+            if ffmpeg and fdir and fcnt > 0:
+                actual_fps = max(1.0, fcnt / max(0.2, dur))
+                cmd = [
+                    ffmpeg, "-y", "-loglevel", "error",
+                    "-framerate", f"{actual_fps:.2f}",
+                    "-i", os.path.join(fdir, "f_%06d.ppm"),
+                    "-i", wav_path,
+                    # Compact shareable H.264 tuned for flat dark UI + animated LEDs
+                    "-c:v", "libx264", "-preset", "slow", "-crf", "27",
+                    "-tune", "animation", "-movflags", "+faststart",
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-shortest",
+                    out_path,
+                ]
+                try:
+                    subprocess.run(cmd, check=True)
+                    shutil.rmtree(fdir, ignore_errors=True)
+                    if wav_path and os.path.exists(wav_path):
+                        try:
+                            os.remove(wav_path)
+                        except OSError:
+                            pass
+                    sz = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+                    self.last_saved_path = out_path
+                    self.last_saved_size = sz
+                    self.status = f"Saved {os.path.basename(out_path)} ({fmt_size(sz)}) — Standby"
+                    return
+                except Exception as exc:
+                    if fdir:
+                        shutil.rmtree(fdir, ignore_errors=True)
+                    sz = os.path.getsize(wav_path) if (wav_path and os.path.exists(wav_path)) else 0
+                    self.last_saved_path = wav_path or ""
+                    self.last_saved_size = sz
+                    self.status = f"Saved WAV ({fmt_size(sz)}, ffmpeg err: {exc})"
+                    return
+            if fdir:
+                shutil.rmtree(fdir, ignore_errors=True)
+            sz = os.path.getsize(wav_path) if (wav_path and os.path.exists(wav_path)) else 0
+            self.last_saved_path = wav_path or ""
+            self.last_saved_size = sz
+            self.status = f"Saved WAV: {os.path.basename(wav_path)} ({fmt_size(sz)}) — install ffmpeg for MP4"
+        finally:
+            with self.rec_lock:
+                self.encoding = False
+
+    def stop_recording(self, wait: bool = False) -> str:
         with self.rec_lock:
             if not self.recording:
                 return ""
             self.recording = False
+            self.encoding = True
             wf = self.rec_wav
             self.rec_wav = None
             wav_path = self.rec_wav_path
@@ -243,35 +797,69 @@ class StreamClient:
             fcnt = self.rec_frame_idx
             dur = max(0.2, time.monotonic() - self.rec_start_t)
             self.rec_frames_dir = None
+            self.status = f"Encoding compact MP4 ({fcnt} frames)..."
         if wf is not None:
             try:
                 wf.close()
             except Exception:
                 pass
-        ffmpeg = shutil.which("ffmpeg")
-        if ffmpeg and fdir and fcnt > 0:
-            actual_fps = max(1.0, fcnt / dur)
-            cmd = [
-                ffmpeg, "-y", "-loglevel", "warning",
-                "-framerate", f"{actual_fps:.2f}",
-                "-i", os.path.join(fdir, "f_%06d.ppm"),
-                "-i", wav_path,
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "20",
-                "-c:a", "aac", "-b:a", "192k", "-shortest",
-                out_path,
-            ]
-            try:
-                subprocess.run(cmd, check=True)
+        if wait:
+            self._encode_worker(wav_path, out_path, fdir, fcnt, dur)
+            return self.last_saved_path
+        t = threading.Thread(target=self._encode_worker, args=(wav_path, out_path, fdir, fcnt, dur), daemon=True)
+        self._enc_thread = t
+        t.start()
+        return out_path or ""
+
+    def discard_take(self) -> str:
+        """Abort live recording OR delete the just-saved take and return cleanly to standby."""
+        with self.rec_lock:
+            if self.encoding:
+                return "Encoding in progress..."
+            if self.recording:
+                self.recording = False
+                wf = self.rec_wav
+                self.rec_wav = None
+                wav_path = self.rec_wav_path
+                fdir = self.rec_frames_dir
+                self.rec_frames_dir = None
+                self.rec_frame_idx = 0
+                self.rec_audio_frames = 0
+                self.status = "Take discarded — Standby"
+                mode = "abort"
+            elif self.last_saved_path:
+                wav_path = self.last_saved_path
+                fdir = None
+                self.last_saved_path = ""
+                self.last_saved_size = 0
+                mode = "delete"
+            else:
+                return "No take to discard"
+
+        if mode == "abort":
+            if wf is not None:
+                try:
+                    wf.close()
+                except Exception:
+                    pass
+            if fdir:
                 shutil.rmtree(fdir, ignore_errors=True)
-                self.status = f"Saved MP4: {out_path}"
-                return out_path
-            except Exception as exc:
-                self.status = f"Saved WAV (ffmpeg err: {exc})"
-                return wav_path or ""
-        if fdir:
-            shutil.rmtree(fdir, ignore_errors=True)
-        self.status = f"Saved WAV: {wav_path} (install ffmpeg for MP4)"
-        return wav_path or ""
+            if wav_path and os.path.exists(wav_path):
+                try:
+                    os.remove(wav_path)
+                except OSError:
+                    pass
+            return "Take discarded — Standby"
+
+        fname = os.path.basename(wav_path)
+        if wav_path and os.path.exists(wav_path):
+            try:
+                os.remove(wav_path)
+            except OSError as exc:
+                self.status = f"Could not delete {fname}: {exc}"
+                return self.status
+        self.status = f"Deleted {fname} — Standby"
+        return self.status
 
     def _run(self):
         while not self.stop_evt.is_set():
@@ -282,7 +870,7 @@ class StreamClient:
                 sock.settimeout(3.0)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self.connected = True
-                self.status = f"Connected: {self.host}:{self.port}"
+                self.status = f"Connected: {self.host}:{self.port} — Standby"
                 while not self.stop_evt.is_set():
                     hdr = recv_exact(sock, 16)
                     if hdr[:4] != MAGIC:
@@ -296,6 +884,16 @@ class StreamClient:
                             self.hello = json.loads(payload.decode("utf-8", "ignore"))
                         except Exception:
                             self.hello = {}
+                    elif ptype == TYPE_CTRL:
+                        try:
+                            cobj = json.loads(payload.decode("utf-8", "ignore"))
+                            if isinstance(cobj, dict):
+                                with self.lock:
+                                    self.ctrl = cobj
+                                    self.ctrl_rx += 1
+                                    self.dirty = True
+                        except Exception:
+                            pass
                     elif ptype in (TYPE_S1, TYPE_S2):
                         raw = decode_rle16(payload) if (flags & 1) else payload
                         if len(raw) == PX_COUNT * 2:
@@ -311,7 +909,6 @@ class StreamClient:
                     elif ptype == TYPE_AUDIO:
                         self.audio_bytes_rx += len(payload)
                         if self._sd_stream is not None:
-                            # Split into 2048-byte (512-frame) chunks for smooth playback
                             for off in range(0, len(payload), 2048):
                                 try:
                                     self._aud_q.put_nowait(payload[off:off + 2048])
@@ -343,51 +940,113 @@ def run_gui(client: StreamClient):
     import tkinter as tk
 
     root = tk.Tk()
-    root.title("Starfish Maschine+ Live Mirror & Recorder")
+    root.title("Starfish Maschine+ Live Mirror & Demo Recorder")
     root.configure(bg="#060b14")
+    root.resizable(False, False)
 
-    canvas_w = W * 2 + 12
-    lbl = tk.Label(root, bg="#000000", bd=0)
+    lbl = tk.Label(root, bg="#060b14", bd=0)
     lbl.pack(padx=10, pady=(10, 6))
 
     bar = tk.Frame(root, bg="#060b14")
-    bar.pack(fill="x", padx=10, pady=(0, 10))
+    bar.pack(fill="x", padx=12, pady=(0, 10))
 
     status_var = tk.StringVar(value=client.status)
-    status_lbl = tk.Label(bar, textvariable=status_var, fg="#94a3b8", bg="#060b14", font=("Consolas", 10))
+    status_lbl = tk.Label(bar, textvariable=status_var, fg="#cbd5e1", bg="#060b14", font=("Consolas", 10))
     status_lbl.pack(side="left")
 
-    rec_btn = tk.Button(bar, text="● REC DEMO", bg="#7f1d1d", fg="#ffffff", relief="flat", padx=14, pady=5, font=("Consolas", 10, "bold"))
-    rec_btn.pack(side="right")
+    rec_btn = tk.Button(
+        bar, text="OFFLINE", bg="#334155", fg="#e2e8f0",
+        activebackground="#16a34a", activeforeground="#ffffff",
+        relief="flat", padx=16, pady=6, font=("Consolas", 10, "bold"),
+        disabledforeground="#94a3b8",
+    )
+    rec_btn.pack(side="right", padx=(6, 0))
 
-    def toggle_rec():
-        if not client.recording:
-            p = client.start_recording()
-            rec_btn.configure(text="■ STOP REC", bg="#dc2626")
-            status_var.set(f"Recording -> {os.path.basename(p)}")
-        else:
-            rec_btn.configure(text="● REC DEMO", bg="#7f1d1d")
-            saved = client.stop_recording()
-            status_var.set(client.status if client.status else f"Saved {saved}")
+    discard_btn = tk.Button(
+        bar, text="DISCARD TAKE", bg="#1e293b", fg="#64748b",
+        activebackground="#b91c1c", activeforeground="#ffffff",
+        relief="flat", padx=12, pady=6, font=("Consolas", 10, "bold"),
+        state="disabled", disabledforeground="#475569",
+    )
+    discard_btn.pack(side="right", padx=(6, 0))
 
-    rec_btn.configure(command=toggle_rec)
+    deck_var = tk.BooleanVar(value=client.show_deck)
+
+    def on_deck_toggle():
+        client.show_deck = bool(deck_var.get())
+        with client.lock:
+            client.dirty = True
+
+    deck_chk = tk.Checkbutton(
+        bar, text="Show M+ Deck", variable=deck_var, command=on_deck_toggle,
+        bg="#060b14", fg="#cbd5e1", selectcolor="#1e293b",
+        activebackground="#060b14", activeforeground="#ffffff",
+        font=("Consolas", 9, "bold"), highlightthickness=0,
+    )
+    deck_chk.pack(side="right", padx=(0, 12))
+
+    def on_rec_click():
+        st = client.rec_state
+        if st == "standby":
+            client.start_recording(record_deck=client.show_deck)
+        elif st == "recording":
+            client.stop_recording(wait=False)
+
+    def on_discard_click():
+        msg = client.discard_take()
+        status_var.set(msg)
+
+    rec_btn.configure(command=on_rec_click)
+    discard_btn.configure(command=on_discard_click)
+
     photo_ref = {"img": None}
 
     def tick():
         with client.lock:
             is_dirty = client.dirty
-            s1, s2 = client.s1, client.s2
             client.dirty = False
         if is_dirty or photo_ref["img"] is None:
-            ppm = rgb565_to_ppm(s1, s2, gap=12)
+            ppm = client.render_current_ppm(use_deck=client.show_deck)
             img = tk.PhotoImage(data=ppm, format="PPM")
             photo_ref["img"] = img
             lbl.configure(image=img)
-        if client.recording:
+
+        st = client.rec_state
+        if st == "recording":
             el = time.monotonic() - client.rec_start_t
-            status_var.set(f"REC {el:05.1f}s | {client.rec_frame_idx} frames | {client.rec_audio_frames // 48000}s audio")
+            mm, ss = divmod(int(el), 60)
+            pulse = (int(time.monotonic() * 2.4) & 1) == 0
+            rec_btn.configure(
+                text=f"■ ON AIR {mm:02d}:{ss:02d}",
+                bg="#ef4444" if pulse else "#b91c1c",
+                fg="#ffffff", state="normal",
+            )
+            discard_btn.configure(bg="#991b1b", fg="#fee2e2", state="normal", text="DISCARD TAKE")
+            deck_chk.configure(state="disabled")
+            status_var.set(f"ON AIR {mm:02d}:{ss:02d} | {client.rec_frame_idx} fr | {client.rec_audio_frames // 48000}s PCM")
+        elif st == "encoding":
+            rec_btn.configure(text="ENCODING...", bg="#d97706", fg="#ffffff", state="disabled")
+            discard_btn.configure(bg="#1e293b", fg="#475569", state="disabled", text="DISCARD TAKE")
+            deck_chk.configure(state="disabled")
+            status_var.set(client.status)
+        elif st == "standby":
+            rec_btn.configure(text="● REC DEMO", bg="#15803d", fg="#ffffff", state="normal")
+            deck_chk.configure(state="normal")
+            if client.last_saved_path:
+                discard_btn.configure(bg="#7f1d1d", fg="#fecaca", state="normal", text="DELETE TAKE")
+            else:
+                discard_btn.configure(bg="#1e293b", fg="#64748b", state="disabled", text="DISCARD TAKE")
+            ctrl_tag = " + LEDs" if client.ctrl_rx > 0 else ""
+            status_var.set(f"{client.status} | {client.frames_rx} fr | {client.audio_bytes_rx // 1024} KB{ctrl_tag}")
         else:
-            status_var.set(f"{client.status} | {client.frames_rx} frames | {client.audio_bytes_rx // 1024} KB audio")
+            rec_btn.configure(text="OFFLINE", bg="#334155", fg="#94a3b8", state="disabled")
+            deck_chk.configure(state="normal")
+            if client.last_saved_path:
+                discard_btn.configure(bg="#7f1d1d", fg="#fecaca", state="normal", text="DELETE TAKE")
+            else:
+                discard_btn.configure(bg="#1e293b", fg="#64748b", state="disabled", text="DISCARD TAKE")
+            status_var.set(client.status)
+
         if not client.stop_evt.is_set():
             root.after(33, tick)
 
@@ -396,21 +1055,26 @@ def run_gui(client: StreamClient):
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
-    root.minsize(canvas_w + 20, H + 58)
     root.after(33, tick)
     root.mainloop()
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Starfish Maschine+ Live Dual-Screen + Audio Mirror & Recorder")
+    ap = argparse.ArgumentParser(description="Starfish Maschine+ Live Deck Mirror & Demo Recorder")
     ap.add_argument("host", nargs="?", default="maschine-plus.local", help="Maschine+ hostname or IP")
     ap.add_argument("--port", type=int, default=47100, help="Starfish stream TCP port (default 47100)")
     ap.add_argument("--no-audio-monitor", action="store_true", help="Disable live PC audio playback")
+    ap.add_argument("--no-deck", action="store_true", help="Show dual screens only (hide Maschine+ deck)")
     ap.add_argument("--record-secs", type=float, default=0.0, help="Headless capture mode for N seconds")
     ap.add_argument("--out", default="", help="Output MP4 path when using --record-secs")
     args = ap.parse_args()
 
-    client = StreamClient(args.host, args.port, monitor_audio=not args.no_audio_monitor and args.record_secs <= 0)
+    client = StreamClient(
+        args.host,
+        args.port,
+        monitor_audio=not args.no_audio_monitor and args.record_secs <= 0,
+        show_deck=not args.no_deck,
+    )
     client.start()
     try:
         if args.record_secs > 0:
@@ -420,11 +1084,11 @@ def main():
             if not client.connected:
                 print(f"ERROR: Could not connect to {args.host}:{args.port}")
                 sys.exit(1)
-            out_p = client.start_recording(args.out or None)
+            out_p = client.start_recording(args.out or None, record_deck=not args.no_deck)
             print(f"Recording {args.record_secs:.1f}s -> {out_p} ...")
             time.sleep(args.record_secs)
-            saved = client.stop_recording()
-            print(f"DONE: {saved} | frames={client.frames_rx} | audio_bytes={client.audio_bytes_rx}")
+            saved = client.stop_recording(wait=True)
+            print(f"DONE: {saved} ({fmt_size(client.last_saved_size)}) | frames={client.frames_rx} | ctrl={client.ctrl_rx} | audio_bytes={client.audio_bytes_rx}")
         else:
             run_gui(client)
     finally:

@@ -46,13 +46,15 @@ ssh root@maschine-plus.local "chmod +x /ni/starfish-mplus-kit/run.sh && bash /ni
 Start with Headphone & Line Out knobs turned low. Adjust gain with `bash run.sh --gain 1.0`.
 Override ALSA device with `STARFISH_ALSA_DEV=hw:CARD=Plus,DEV=0 bash run.sh`.
 
-## Live PC Mirror & Demo Recorder (Screen + Audio)
-Starfish includes a built-in TCP streamer on port `47100` (zero CPU overhead while disconnected; disable with `STARFISH_STREAM_PORT=0`).
+## Live PC Mirror & Demo Recorder (Full Deck + Screen + Audio)
+Starfish includes a built-in TCP streamer on port `47100` (zero CPU overhead while disconnected; disable with `STARFISH_STREAM_PORT=0`). **No USB audio cable needed** — it streams lossless 48 kHz stereo PCM audio straight from the DSP alongside both screens and live LED/control state (`~9 KB/s`).
 On your PC (Windows / macOS / Linux), run:
 
 ```powershell
 python starfish_mirror.py maschine-plus.local
 ```
 
-- Displays **both `480×272` screens** live side-by-side with zero required pip packages.
-- Click **`● REC DEMO`** to record lossless **48 kHz stereo `.wav`** + video (install `ffmpeg` for automatic `.mp4` export, and optionally `pip install sounddevice numpy` for live PC speaker monitoring).
+- Displays the **full Maschine+ hardware deck** (16 RGB pads, top 8 buttons, 8 rotary knobs, Smart Strip, Group A–F, vertical buttons, play modes, transport) with both live `480×272` screens. Toggle **`Show M+ Deck`** (or pass `--no-deck`) for dual screens only.
+- **`REC DEMO`** is color-coded: **green** = ready/standby, **pulsing red** = ON AIR recording, **amber** = encoding compact shareable `.mp4` (`libx264 -crf 27 -tune animation -movflags +faststart`), **slate** = offline.
+- **`DISCARD TAKE`** cancels a live take immediately or deletes the just-saved `.mp4`/`.wav` and returns to standby.
+- Install `ffmpeg` for automatic compact `.mp4` export (auto-cleans temp `.wav` and frames), and optionally `pip install sounddevice numpy` for live PC speaker monitoring.

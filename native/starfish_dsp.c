@@ -2469,12 +2469,14 @@ static void *audio_loop(void *arg) {
  *   type 2: Screen 2 480x272 RGB565 (flags=1 RLE16, flags=0 raw)
  *   type 3: Stereo interleaved int16 LE PCM @ 48000 Hz
  *   type 4: Hello JSON metadata
+ *   type 5: Compact JSON LED/control state (pads, buttons, knobs, strip, flags)
  */
 #define SF_STREAM_W          480
 #define SF_STREAM_H          272
 #define SF_STREAM_PX         (SF_STREAM_W * SF_STREAM_H)
 #define SF_STREAM_AUD_FRAMES 65536u /* power-of-2, ~1.36s @ 48 kHz */
 #define SF_STREAM_AUD_MASK   (SF_STREAM_AUD_FRAMES - 1u)
+#define SF_STREAM_CTRL_MAX   1024u
 
 static volatile int      g_stream_active = 0;
 static volatile int      g_stream_run    = 0;
@@ -2487,6 +2489,11 @@ static volatile uint32_t g_stream_aud_r  = 0;
 static pthread_mutex_t   g_stream_fb_mu  = PTHREAD_MUTEX_INITIALIZER;
 static uint16_t          g_stream_fb565[2][SF_STREAM_PX];
 static uint8_t           g_stream_fb_dirty[2] = {0, 0};
+
+static pthread_mutex_t   g_stream_ctrl_mu = PTHREAD_MUTEX_INITIALIZER;
+static char              g_stream_ctrl_buf[SF_STREAM_CTRL_MAX];
+static uint32_t          g_stream_ctrl_len = 0;
+static uint8_t           g_stream_ctrl_dirty = 0;
 
 static inline uint32_t stream_ms(void) {
     return (uint32_t)(now_us() / 1000ULL);
@@ -2529,6 +2536,15 @@ void mp_stream_submit_frame(int screen_idx, const uint32_t *xrgb) {
     }
     g_stream_fb_dirty[screen_idx] = 1;
     pthread_mutex_unlock(&g_stream_fb_mu);
+}
+
+void mp_stream_submit_ctrl(const uint8_t *buf, int len) {
+    if (!g_stream_active || !buf || len <= 0 || (uint32_t)len > SF_STREAM_CTRL_MAX) return;
+    if (pthread_mutex_trylock(&g_stream_ctrl_mu) != 0) return; /* never stall Python loop */
+    memcpy(g_stream_ctrl_buf, buf, (size_t)len);
+    g_stream_ctrl_len = (uint32_t)len;
+    g_stream_ctrl_dirty = 1;
+    pthread_mutex_unlock(&g_stream_ctrl_mu);
 }
 
 int mp_stream_active(void) {
@@ -2646,11 +2662,16 @@ static void *stream_loop(void *arg) {
         g_stream_fb_dirty[0] = 1;
         g_stream_fb_dirty[1] = 1;
         pthread_mutex_unlock(&g_stream_fb_mu);
+        pthread_mutex_lock(&g_stream_ctrl_mu);
+        if (g_stream_ctrl_len > 0) g_stream_ctrl_dirty = 1;
+        pthread_mutex_unlock(&g_stream_ctrl_mu);
         g_stream_active = 1;
 
-        const char *hello = "{\"w\":480,\"h\":272,\"sr\":48000,\"ch\":2,\"fmt\":\"rgb565_rle\",\"ver\":18}";
+        const char *hello = "{\"w\":480,\"h\":272,\"sr\":48000,\"ch\":2,\"fmt\":\"rgb565_rle\",\"ctrl\":1,\"ver\":18}";
         int ok = (send_packet(cli, 4, 0, stream_ms(), hello, (uint32_t)strlen(hello)) == 0);
         uint32_t last_fb_ms[2] = {0, 0};
+        uint32_t last_ctrl_ms = 0;
+        char ctrl_work[SF_STREAM_CTRL_MAX];
 
         while (ok && g_stream_run) {
             /* 1. Drain stereo PCM audio ring in tight chunks */
@@ -2694,6 +2715,22 @@ static void *stream_loop(void *arg) {
                         ok = (send_packet(cli, (uint8_t)(1 + sc), 0, now_m, work_fb, (uint32_t)sizeof(work_fb)) == 0);
                     }
                     last_fb_ms[sc] = now_m;
+                }
+            }
+
+            /* 3. Push compact LED/control snapshot (<= 1024 B) at up to ~33 Hz */
+            if (ok && (uint32_t)(now_m - last_ctrl_ms) >= 30u) {
+                uint32_t clen = 0;
+                pthread_mutex_lock(&g_stream_ctrl_mu);
+                if (g_stream_ctrl_dirty && g_stream_ctrl_len > 0 && g_stream_ctrl_len <= SF_STREAM_CTRL_MAX) {
+                    memcpy(ctrl_work, g_stream_ctrl_buf, g_stream_ctrl_len);
+                    clen = g_stream_ctrl_len;
+                    g_stream_ctrl_dirty = 0;
+                }
+                pthread_mutex_unlock(&g_stream_ctrl_mu);
+                if (clen > 0) {
+                    ok = (send_packet(cli, 5, 0, now_m, ctrl_work, clen) == 0);
+                    last_ctrl_ms = now_m;
                 }
             }
 
