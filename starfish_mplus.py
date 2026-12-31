@@ -847,6 +847,15 @@ class StarfishGfxState(ctypes.Structure):
         ("ideas_part_inst_mask", ctypes.c_uint8 * 32),
         ("ideas_pad0", ctypes.c_uint8 * 2),
         ("ideas_inst_names", (ctypes.c_char * 12) * 8),
+        # v20: IDEAS EDIT mode (Button 8) + 8-knob OG M+ note editing
+        ("ideas_edit_mode", ctypes.c_uint8),
+        ("ideas_edit_note", ctypes.c_int8),
+        ("ideas_edit_sel_x", ctypes.c_int16),
+        ("ideas_edit_sel_y", ctypes.c_int16),
+        ("ideas_edit_vel", ctypes.c_uint8),
+        ("ideas_edit_len10", ctypes.c_uint8),
+        ("ideas_edit_pitch", ctypes.c_uint8),
+        ("ideas_edit_pad", ctypes.c_uint8 * 3),
     ]
 
 
@@ -1553,6 +1562,8 @@ class StarfishApp:
         self.ideas_erase_sel = 0   # 0=DELETE PART, 1=CANCEL
         self.ideas_active_lane = 0      # 0..7: BASS, SUB, CHORD, PAD, ARP, MEL, LEAD, FX
         self.ideas_overdub = 1          # 1=OVD ON (layer over existing), 0=REPLACE (retake active inst only)
+        self.ideas_edit_mode = False    # Top-right BUTTON_8 toggles OG M+ EDIT knobs ON/OFF
+        self.ideas_edit_note = -1       # -1=ALL notes in active slot, >=0 single note index
         self.ideas_chain_pos = 0
         self.ideas_play_start_t = time.monotonic()
         self.ideas_last_step = -1.0
@@ -2911,6 +2922,7 @@ class StarfishApp:
         part = self.ideas_parts[pi % IDEAS_MAX_PARTS]
         part["events"] = [ev for ev in part["events"] if self._ideas_event_lane(ev) != ln]
         self.ideas_active_notes.clear()
+        self.ideas_edit_note = -1
         self._save_ideas()
         self.show_hud(f"P{pi % IDEAS_MAX_PARTS + 1:02d} {ln + 1}:{IDEAS_LANE_NAMES[ln]} CLR", 1.0)
 
@@ -2920,6 +2932,7 @@ class StarfishApp:
         part["events"] = []
         self._ideas_stop_playing_notes()
         self.ideas_erase_confirm = False
+        self.ideas_edit_note = -1
         self._save_ideas()
         self.show_hud(f"DELETED P{pi + 1:02d} RECORDING", 1.05)
 
@@ -3043,9 +3056,11 @@ class StarfishApp:
         self.ideas_rec_knobs = 0
         self.ideas_rec_armed = False
         self.ideas_erase_confirm = False
+        self.ideas_edit_mode = False
+        self.ideas_edit_note = -1
         self._ideas_apply_part_preset(self.ideas_sel_part)
         self._ideas_sync_mutes()
-        self.show_hud("IDEAS MODE (F:EXIT | REC:ARM)", 1.3)
+        self.show_hud("IDEAS MODE (F:EXIT | BTN8:EDIT)", 1.3)
 
     def exit_ideas(self, to_page=None, msg="IDEAS OFF"):
         now = time.monotonic()
@@ -3054,6 +3069,8 @@ class StarfishApp:
         self.recording = False
         self.ideas_rec_armed = False
         self.ideas_erase_confirm = False
+        self.ideas_edit_mode = False
+        self.ideas_edit_note = -1
         self.ideas_mode = False
         if self.ideas_saved_mute_mask is not None:
             self.mute_mask = int(self.ideas_saved_mute_mask)
@@ -3071,6 +3088,209 @@ class StarfishApp:
         if not self.ideas_chain:
             return int(self.ideas_parts[self.ideas_sel_part % IDEAS_MAX_PARTS]["bars"])
         return sum(int(self.ideas_parts[p % IDEAS_MAX_PARTS]["bars"]) for p in self.ideas_chain)
+
+    def _ideas_slot_event_indices(self, part, lane):
+        ln = int(lane) & 7
+        return [i for i, ev in enumerate(part["events"]) if isinstance(ev, (list, tuple)) and len(ev) >= 4 and self._ideas_event_lane(ev) == ln]
+
+    def _ideas_edit_targets(self, part, lane):
+        idxs = self._ideas_slot_event_indices(part, lane)
+        if not idxs:
+            self.ideas_edit_note = -1
+            return []
+        if self.ideas_edit_note >= 0:
+            sel = int(self.ideas_edit_note)
+            if sel >= len(idxs):
+                sel = len(idxs) - 1
+                self.ideas_edit_note = sel
+            return [idxs[sel]]
+        return idxs
+
+    def _ideas_on_knob(self, knob, delta):
+        """OG Maschine+ 8-knob control for IDEAS Screens 1 & 2 (Song Mode vs Button-8 Edit Mode)."""
+        if self.ideas_erase_confirm:
+            return
+        now = time.monotonic()
+        idle = now - self.knob_time[knob]
+        self.knob_time[knob] = now
+        if idle > 0.45:
+            self.knob_rest[knob] = 0.0
+            self.knob_speed[knob] = 0.0
+        # Equal-width detent steps for crisp, predictable knob feel
+        detent = 8.0 if (not self.ideas_edit_mode and knob == 1) else 10.0
+        self.knob_rest[knob] += float(delta)
+        if abs(self.knob_rest[knob]) < detent:
+            return
+        step = 1 if self.knob_rest[knob] > 0 else -1
+        self.knob_rest[knob] = 0.0
+
+        sp = self.ideas_sel_part % IDEAS_MAX_PARTS
+        part = self._ideas_ensure_part_fields(self.ideas_parts[sp])
+        lane = int(self.ideas_active_lane) & 7
+        tot = self._ideas_part_steps(sp)
+
+        if not self.ideas_edit_mode:
+            # SONG / INSTRUMENT MODE (Default):
+            # K1=SLOT, K2=PRESET, K3=MUTE, K4=OVERDUB | K5=PART, K6=BARS, K7=TYPE, K8=MODE
+            if knob == 0:
+                nl = (lane + step) & 7
+                self.ideas_active_lane = nl
+                self.ideas_cfg_row = nl
+                self.ideas_edit_note = -1
+                self._ideas_apply_part_preset(sp, inst_idx=nl)
+                self.show_hud(f"SLOT {nl + 1}:{IDEAS_LANE_NAMES[nl]}", 0.85)
+            elif knob == 1:
+                if self.presets:
+                    cur_pi = int(part["inst_presets"][lane])
+                    if cur_pi < 0 or cur_pi >= len(self.presets):
+                        cur_pi = int(self.preset_idx)
+                    nxt_pi = (cur_pi + step) % len(self.presets)
+                    part["inst_presets"][lane] = nxt_pi
+                    part["preset_idx"] = nxt_pi
+                    self.apply_preset(nxt_pi, silent=True)
+                    self._save_ideas()
+                    pname = str(self.presets[nxt_pi].get("name", "SYNTH"))[:15]
+                    self.show_hud(f"{lane + 1}:{IDEAS_LANE_NAMES[lane]} > {pname}", 0.9)
+            elif knob == 2:
+                want_mute = step > 0
+                cur_m = bool(int(part.get("inst_mute", 0)) & (1 << lane))
+                if want_mute != cur_m:
+                    part["inst_mute"] = (int(part.get("inst_mute", 0)) ^ (1 << lane)) & 0xFF
+                    self._save_ideas()
+                is_m = bool(int(part.get("inst_mute", 0)) & (1 << lane))
+                self.show_hud(f"{lane + 1}:{IDEAS_LANE_NAMES[lane]} {'MUTED' if is_m else 'ON'}", 0.85)
+            elif knob == 3:
+                nv = 1 if step > 0 else 0
+                if nv != int(self.ideas_overdub):
+                    self.ideas_overdub = nv
+                    self._save_ideas()
+                self.show_hud("OVERDUB ON (LAYER)" if self.ideas_overdub else "REPLACE ACTIVE INST", 0.95)
+            elif knob == 4:
+                self.ideas_sel_part = (self.ideas_sel_part + step) % IDEAS_MAX_PARTS
+                self.ideas_play_part = self.ideas_sel_part
+                self.ideas_edit_note = -1
+                self._ideas_apply_part_preset(self.ideas_sel_part)
+                self._ideas_sync_mutes()
+                self.show_hud(f"PART P{self.ideas_sel_part + 1:02d}/32", 0.8)
+            elif knob == 5:
+                cur_b = int(part["bars"])
+                bi = IDEAS_BAR_OPTS.index(cur_b) if cur_b in IDEAS_BAR_OPTS else 2
+                part["bars"] = IDEAS_BAR_OPTS[max(0, min(len(IDEAS_BAR_OPTS) - 1, bi + step))]
+                self._save_ideas()
+                self.show_hud(f"P{sp + 1:02d} LENGTH: {part['bars']} BARS", 0.85)
+            elif knob == 6:
+                part["type"] = (int(part["type"]) + step) % len(IDEAS_PART_TYPES)
+                self._save_ideas()
+                self.show_hud(f"P{sp + 1:02d} {IDEAS_PART_TYPES[part['type']]}", 0.85)
+            elif knob == 7:
+                nm = 1 if step > 0 else 0
+                if nm != int(self.ideas_play_mode):
+                    self.ideas_play_mode = nm
+                    self.ideas_chain_pos = 0
+                    self.ideas_play_start_t = now
+                    self.ideas_last_step = -1.0
+                self.show_hud("SONG CHAIN" if self.ideas_play_mode else "PART LOOP", 0.9)
+            return
+
+        # EDIT MODE (Top-Right BUTTON_8 ON — OG Maschine+ Event/Note editing):
+        # K1=SLOT, K2=NOTE (ALL/#N), K3=NUDGE, K4=LEN | K5=PITCH, K6=OCT, K7=VEL, K8=QUANT
+        if knob == 0:
+            nl = (lane + step) & 7
+            self.ideas_active_lane = nl
+            self.ideas_cfg_row = nl
+            self.ideas_edit_note = -1
+            self._ideas_apply_part_preset(sp, inst_idx=nl)
+            self.show_hud(f"EDIT SLOT {nl + 1}:{IDEAS_LANE_NAMES[nl]}", 0.85)
+            return
+        if knob == 1:
+            idxs = self._ideas_slot_event_indices(part, lane)
+            if not idxs:
+                self.ideas_edit_note = -1
+                self.show_hud(f"{lane + 1}:{IDEAS_LANE_NAMES[lane]} EMPTY", 0.8)
+            else:
+                cur_n = int(self.ideas_edit_note)
+                nxt_n = max(-1, min(len(idxs) - 1, cur_n + step))
+                self.ideas_edit_note = nxt_n
+                if nxt_n < 0:
+                    self.show_hud(f"EDIT: ALL ({len(idxs)}N)", 0.8)
+                else:
+                    ev = part["events"][idxs[nxt_n]]
+                    self.show_hud(f"NOTE #{nxt_n + 1}/{len(idxs)} @{ev[0]:.1f}", 0.85)
+            return
+
+        targets = self._ideas_edit_targets(part, lane)
+        if not targets:
+            self.show_hud(f"{lane + 1}:{IDEAS_LANE_NAMES[lane]} NO NOTES", 0.8)
+            return
+
+        if knob == 2:
+            # Nudge start timing left/right inside part loop (0.25 fine with SHIFT, 0.5 default)
+            nudge = (0.25 if self.shift_down else 0.5) * step
+            for idx in targets:
+                ev = part["events"][idx]
+                ev[0] = round((float(ev[0]) + nudge) % tot, 2)
+            self._save_ideas()
+            self.show_hud(f"NUDGE {'+' if nudge > 0 else ''}{nudge:.2f} ST", 0.8)
+        elif knob == 3:
+            # Adjust note length/duration
+            dl = 0.25 * step
+            last_d = 1.0
+            for idx in targets:
+                ev = part["events"][idx]
+                nd = max(0.15, min(float(tot), float(ev[3]) + dl))
+                ev[3] = round(nd, 2)
+                last_d = nd
+            self._save_ideas()
+            self.show_hud(f"LEN: {last_d:.2f} ST", 0.8)
+        elif knob == 4:
+            # Transpose pitch by semitone
+            last_m = 60
+            for idx in targets:
+                ev = part["events"][idx]
+                nm = max(24, min(108, int(ev[1]) + step))
+                ev[1] = nm
+                last_m = nm
+            self._save_ideas()
+            if len(targets) == 1:
+                self.lib.mp_note_track(last_m, 96, 0)
+                self.ideas_playing_offs.append((now + 0.16, last_m))
+            self.show_hud(f"PITCH {'+' if step > 0 else ''}{step} ST (M{last_m})", 0.85)
+        elif knob == 5:
+            # Transpose pitch by octave
+            last_m = 60
+            for idx in targets:
+                ev = part["events"][idx]
+                nm = max(24, min(108, int(ev[1]) + 12 * step))
+                ev[1] = nm
+                last_m = nm
+            self._save_ideas()
+            if len(targets) == 1:
+                self.lib.mp_note_track(last_m, 96, 0)
+                self.ideas_playing_offs.append((now + 0.18, last_m))
+            self.show_hud(f"OCT {'+1' if step > 0 else '-1'} (M{last_m})", 0.85)
+        elif knob == 6:
+            # Adjust note velocity
+            last_v = 100
+            for idx in targets:
+                ev = part["events"][idx]
+                nv = max(1, min(127, int(ev[2]) + 4 * step))
+                ev[2] = nv
+                last_v = nv
+            self._save_ideas()
+            self.show_hud(f"VELOCITY: {last_v}", 0.8)
+        elif knob == 7:
+            # Quantize grid (1/16, 1/8, FREE) & immediately snap target notes!
+            self.ideas_quant = max(0, min(2, int(self.ideas_quant) + step))
+            q_lbl = ("1/16", "1/8", "FREE")[self.ideas_quant]
+            if self.ideas_quant == 0:
+                for idx in targets:
+                    part["events"][idx][0] = round(round(float(part["events"][idx][0])) % tot, 2)
+                self._save_ideas()
+            elif self.ideas_quant == 1:
+                for idx in targets:
+                    part["events"][idx][0] = round((round(float(part["events"][idx][0]) / 2.0) * 2.0) % tot, 2)
+                self._save_ideas()
+            self.show_hud(f"QUANT: {q_lbl}", 0.9)
 
     def tick_ideas(self, now):
         if not self.ideas_mode:
@@ -4710,8 +4930,11 @@ class StarfishApp:
     def on_knob(self, knob, delta):
         if not delta:
             return
-        if self.ideas_mode and self.recording and self.playing:
-            self.ideas_rec_knobs = min(99, self.ideas_rec_knobs + 1)
+        if self.ideas_mode:
+            if self.recording and self.playing:
+                self.ideas_rec_knobs = min(99, self.ideas_rec_knobs + 1)
+            self._ideas_on_knob(knob, delta)
+            return
         if self.autojam_mode:
             k14_page = "AUTOJAM_L"
         elif self.mixer_open:
@@ -5013,6 +5236,12 @@ class StarfishApp:
                     if self.autojam_mode and btn in self.top_btn_bits:
                         if btn == self.top_btn8_bit:
                             pressed.add("AJ_RAND")
+                        continue
+                    # In IDEAS Mode, top 8 physical buttons (BUTTON_1..8) are disengaged so we never
+                    # rudely jump to another mode; BUTTON_8 toggles OG M+ EDIT mode ON/OFF!
+                    if self.ideas_mode and btn in self.top_btn_bits:
+                        if btn == self.top_btn8_bit:
+                            pressed.add("IDEAS_EDIT")
                         continue
                     pressed.add(pg)
             for btn, d_idx in self.vert_map.items():
@@ -5379,6 +5608,15 @@ class StarfishApp:
                     elif ev == "AJ_RAND":
                         if self.autojam_mode:
                             self.randomize_autojam_knobs()
+                    elif ev == "IDEAS_EDIT":
+                        if self.ideas_mode:
+                            self.ideas_edit_mode = not self.ideas_edit_mode
+                            self.ideas_edit_note = -1
+                            self.show_hud(
+                                "EDIT MODE ON (KNOBS: NOTE/NUDGE/LEN/PITCH)" if self.ideas_edit_mode
+                                else "EDIT MODE OFF (KNOBS: SLOT/PRST/PART)",
+                                1.15,
+                            )
                     elif ev == "GROUP_F":
                         # Standalone IDEAS songwriting mode (Group F: A Synth ON, D Drums optional, B/C muted!)
                         if self.ideas_mode:
@@ -6400,6 +6638,12 @@ class StarfishApp:
                     if self.autojam_mode and btn in self.top_btn_bits:
                         # Pad Mode: top buttons 1..7 OFF; button 8 BRIGHT MAGENTA (Randomizer)
                         leds[led] = n.led_byte(cv, n.BRIGHT) if btn == self.top_btn8_bit else 0
+                    elif self.ideas_mode and btn in self.top_btn_bits:
+                        # IDEAS Mode: top buttons 1..7 OFF; button 8 AMBER BRIGHT (Edit ON) / WHITE DIM (Edit OFF)
+                        if btn == self.top_btn8_bit:
+                            leds[led] = n.led_byte(cs, n.BRIGHT) if self.ideas_edit_mode else n.led_byte(cw, n.DIM)
+                        else:
+                            leds[led] = 0
                     elif bname and bname.upper() == "STEP":
                         leds[led] = n.led_byte(cs, n.BRIGHT) if pm == "STEP" else n.led_byte(cw, n.DIM)
                     else:
@@ -7160,6 +7404,34 @@ class StarfishApp:
         st.ideas_rec_armed = 1 if self.ideas_rec_armed else 0
         st.ideas_part_bank = 1 if sp_idx >= 16 else 0
         st.ideas_active_lane = int(self.ideas_active_lane) & 7
+        st.ideas_edit_mode = 1 if self.ideas_edit_mode else 0
+        _slot_idxs = self._ideas_slot_event_indices(cur_ip, st.ideas_active_lane)
+        if not _slot_idxs:
+            self.ideas_edit_note = -1
+            st.ideas_edit_note = -1
+            st.ideas_edit_sel_x = 0
+            st.ideas_edit_sel_y = 0
+            st.ideas_edit_vel = 100
+            st.ideas_edit_len10 = 10
+            st.ideas_edit_pitch = 60
+        else:
+            if self.ideas_edit_note >= len(_slot_idxs):
+                self.ideas_edit_note = len(_slot_idxs) - 1
+            st.ideas_edit_note = int(self.ideas_edit_note)
+            if st.ideas_edit_note >= 0:
+                _ev = evts[_slot_idxs[st.ideas_edit_note]]
+                st.ideas_edit_sel_x = max(0, min(100, int(round((float(_ev[0]) / float(sel_steps)) * 100.0))))
+                st.ideas_edit_sel_y = max(0, min(100, int(round(((float(_ev[1]) - 36.0) / 48.0) * 100.0))))
+                st.ideas_edit_vel = max(0, min(127, int(_ev[2])))
+                st.ideas_edit_len10 = max(0, min(255, int(round(float(_ev[3]) * 10.0))))
+                st.ideas_edit_pitch = max(0, min(127, int(_ev[1])))
+            else:
+                st.ideas_edit_sel_x = 0
+                st.ideas_edit_sel_y = 0
+                _evs = [evts[i] for i in _slot_idxs]
+                st.ideas_edit_vel = max(0, min(127, int(round(sum(float(e[2]) for e in _evs) / len(_evs)))))
+                st.ideas_edit_len10 = max(0, min(255, int(round(sum(float(e[3]) for e in _evs) * 10.0 / len(_evs)))))
+                st.ideas_edit_pitch = max(0, min(127, int(round(sum(float(e[1]) for e in _evs) / len(_evs)))))
         st.ideas_erase_confirm = 1 if (self.ideas_mode and self.ideas_erase_confirm) else 0
         st.ideas_erase_sel = 1 if self.ideas_erase_sel else 0
         p_pi = int(cur_ip["inst_presets"][st.ideas_active_lane])
@@ -7395,8 +7667,8 @@ def main():
 
     nimh = load_demo()
     lib = ctypes.CDLL(so_path)
-    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 19:
-        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v19). Re-upload & rebuild via GitHub Actions.")
+    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 20:
+        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v20). Re-upload & rebuild via GitHub Actions.")
         sys.exit(1)
 
     lib.mp_set_gain.argtypes = (ctypes.c_float,)
