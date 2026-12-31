@@ -45,3 +45,14 @@ ssh root@maschine-plus.local "chmod +x /ni/starfish-mplus-kit/run.sh && bash /ni
 ## Audio Safety
 Start with Headphone & Line Out knobs turned low. Adjust gain with `bash run.sh --gain 1.0`.
 Override ALSA device with `STARFISH_ALSA_DEV=hw:CARD=Plus,DEV=0 bash run.sh`.
+
+## Live PC Mirror & Demo Recorder (Screen + Audio)
+Starfish includes a built-in TCP streamer on port `47100` (zero CPU overhead while disconnected; disable with `STARFISH_STREAM_PORT=0`).
+On your PC (Windows / macOS / Linux), run:
+
+```powershell
+python starfish_mirror.py maschine-plus.local
+```
+
+- Displays **both `480×272` screens** live side-by-side with zero required pip packages.
+- Click **`● REC DEMO`** to record lossless **48 kHz stereo `.wav`** + video (install `ffmpeg` for automatic `.mp4` export, and optionally `pip install sounddevice numpy` for live PC speaker monitoring).

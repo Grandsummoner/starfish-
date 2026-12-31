@@ -21,13 +21,19 @@
 #include <xmmintrin.h>
 #endif
 
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+
 #ifndef NO_ALSA
 #include <alsa/asoundlib.h>
 #include <sched.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <unistd.h>
 #endif
 
 #ifndef M_PI
@@ -871,6 +877,8 @@ static void trigger_drum(int v, float vel) {
     h->body_mul = expf(-1.0f / (fmaxf(0.025f, body_dec) * SAMPLE_RATE));
     h->snap_mul = expf(-1.0f / (fmaxf(0.030f, snap_dec) * SAMPLE_RATE));
 }
+
+static void stream_push_audio(const float *out_lr, int frames);
 
 static void render_block(float *out_lr, int frames) {
     pthread_mutex_lock(&g_lock);
@@ -2319,6 +2327,7 @@ static void render_block(float *out_lr, int frames) {
     }
     for (int w = 0; w < 4; w++) g_active_notes_mask[w] = amask[w];
     pthread_mutex_unlock(&g_lock);
+    stream_push_audio(out_lr, frames);
 }
 
 static uint64_t now_us(void) {
@@ -2453,6 +2462,271 @@ static void *audio_loop(void *arg) {
 #endif
 }
 
+/* ==================== BUILT-IN SCREEN + AUDIO TCP STREAMER ==================== */
+/* Single TCP port (default 47100, override via STARFISH_STREAM_PORT, 0=disable)
+ * Packet header (16B LE): "SFST" | u8 type | u8 flags | u16 res | u32 seq_ms | u32 len
+ *   type 1: Screen 1 480x272 RGB565 (flags=1 RLE16, flags=0 raw)
+ *   type 2: Screen 2 480x272 RGB565 (flags=1 RLE16, flags=0 raw)
+ *   type 3: Stereo interleaved int16 LE PCM @ 48000 Hz
+ *   type 4: Hello JSON metadata
+ */
+#define SF_STREAM_W          480
+#define SF_STREAM_H          272
+#define SF_STREAM_PX         (SF_STREAM_W * SF_STREAM_H)
+#define SF_STREAM_AUD_FRAMES 65536u /* power-of-2, ~1.36s @ 48 kHz */
+#define SF_STREAM_AUD_MASK   (SF_STREAM_AUD_FRAMES - 1u)
+
+static volatile int      g_stream_active = 0;
+static volatile int      g_stream_run    = 0;
+static pthread_t         g_stream_thread;
+static int               g_stream_started = 0;
+static int16_t           g_stream_aud_buf[SF_STREAM_AUD_FRAMES * 2u];
+static volatile uint32_t g_stream_aud_w  = 0;
+static volatile uint32_t g_stream_aud_r  = 0;
+
+static pthread_mutex_t   g_stream_fb_mu  = PTHREAD_MUTEX_INITIALIZER;
+static uint16_t          g_stream_fb565[2][SF_STREAM_PX];
+static uint8_t           g_stream_fb_dirty[2] = {0, 0};
+
+static inline uint32_t stream_ms(void) {
+    return (uint32_t)(now_us() / 1000ULL);
+}
+
+static void stream_push_audio(const float *out_lr, int frames) {
+    if (!g_stream_active || !out_lr || frames <= 0) return;
+    uint32_t w = g_stream_aud_w;
+    uint32_t r = g_stream_aud_r;
+    uint32_t avail = SF_STREAM_AUD_FRAMES - (w - r);
+    if ((uint32_t)frames > avail) {
+        /* Drop oldest instead of blocking realtime audio */
+        r = w + (uint32_t)frames - SF_STREAM_AUD_FRAMES;
+        g_stream_aud_r = r;
+    }
+    for (int i = 0; i < frames; i++) {
+        uint32_t idx = (w & SF_STREAM_AUD_MASK) * 2u;
+        float sl = out_lr[i * 2];
+        float sr = out_lr[i * 2 + 1];
+        if (!isfinite(sl)) sl = 0.0f;
+        if (!isfinite(sr)) sr = 0.0f;
+        g_stream_aud_buf[idx]     = (int16_t)clampf(sl * 32767.0f, -32768.0f, 32767.0f);
+        g_stream_aud_buf[idx + 1] = (int16_t)clampf(sr * 32767.0f, -32768.0f, 32767.0f);
+        w++;
+    }
+    __sync_synchronize();
+    g_stream_aud_w = w;
+}
+
+void mp_stream_submit_frame(int screen_idx, const uint32_t *xrgb) {
+    if (!g_stream_active || !xrgb || (screen_idx != 0 && screen_idx != 1)) return;
+    if (pthread_mutex_trylock(&g_stream_fb_mu) != 0) return; /* never stall render */
+    uint16_t *dst = g_stream_fb565[screen_idx];
+    for (int i = 0; i < SF_STREAM_PX; i++) {
+        uint32_t c = xrgb[i];
+        uint16_t r5 = (uint16_t)((c >> 19) & 0x1Fu);
+        uint16_t g6 = (uint16_t)((c >> 10) & 0x3Fu);
+        uint16_t b5 = (uint16_t)((c >> 3)  & 0x1Fu);
+        dst[i] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+    }
+    g_stream_fb_dirty[screen_idx] = 1;
+    pthread_mutex_unlock(&g_stream_fb_mu);
+}
+
+int mp_stream_active(void) {
+    return g_stream_active;
+}
+
+/* Packbits-style RLE16: c < 128 -> repeat next u16 (c+1) times; c >= 128 -> copy (c-127) literal u16s */
+static size_t rle16_encode(const uint16_t *src, size_t count, uint8_t *dst, size_t dst_cap) {
+    size_t i = 0, o = 0;
+    while (i < count) {
+        size_t run = 1;
+        while (i + run < count && run < 128 && src[i + run] == src[i]) run++;
+        if (run >= 2) {
+            if (o + 3 > dst_cap) return 0;
+            dst[o++] = (uint8_t)(run - 1);
+            dst[o++] = (uint8_t)(src[i] & 0xFFu);
+            dst[o++] = (uint8_t)(src[i] >> 8);
+            i += run;
+        } else {
+            size_t lit = 1;
+            while (i + lit < count && lit < 128) {
+                if (i + lit + 1 < count && src[i + lit] == src[i + lit + 1]) break;
+                lit++;
+            }
+            if (o + 1 + lit * 2 > dst_cap) return 0;
+            dst[o++] = (uint8_t)(127 + lit);
+            for (size_t k = 0; k < lit; k++) {
+                uint16_t px = src[i + k];
+                dst[o++] = (uint8_t)(px & 0xFFu);
+                dst[o++] = (uint8_t)(px >> 8);
+            }
+            i += lit;
+        }
+    }
+    return o;
+}
+
+static int send_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len && g_stream_run) {
+        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            struct pollfd pf;
+            pf.fd = fd; pf.events = POLLOUT; pf.revents = 0;
+            if (poll(&pf, 1, 250) <= 0) return -1;
+        } else {
+            return -1;
+        }
+    }
+    return (sent == len) ? 0 : -1;
+}
+
+static int send_packet(int fd, uint8_t type, uint8_t flags, uint32_t seq_ms, const void *payload, uint32_t len) {
+    uint8_t hdr[16];
+    hdr[0] = 'S'; hdr[1] = 'F'; hdr[2] = 'S'; hdr[3] = 'T';
+    hdr[4] = type; hdr[5] = flags; hdr[6] = 0; hdr[7] = 0;
+    hdr[8]  = (uint8_t)(seq_ms & 0xFFu);
+    hdr[9]  = (uint8_t)((seq_ms >> 8) & 0xFFu);
+    hdr[10] = (uint8_t)((seq_ms >> 16) & 0xFFu);
+    hdr[11] = (uint8_t)((seq_ms >> 24) & 0xFFu);
+    hdr[12] = (uint8_t)(len & 0xFFu);
+    hdr[13] = (uint8_t)((len >> 8) & 0xFFu);
+    hdr[14] = (uint8_t)((len >> 16) & 0xFFu);
+    hdr[15] = (uint8_t)((len >> 24) & 0xFFu);
+    if (send_all(fd, hdr, sizeof(hdr)) != 0) return -1;
+    if (len > 0 && send_all(fd, payload, len) != 0) return -1;
+    return 0;
+}
+
+static void *stream_loop(void *arg) {
+    (void)arg;
+    int port = 47100;
+    const char *env_p = getenv("STARFISH_STREAM_PORT");
+    if (env_p && env_p[0]) {
+        port = atoi(env_p);
+        if (port <= 0 || port > 65535) return NULL;
+    }
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return NULL;
+    int one = 1;
+    (void)setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 1) != 0) {
+        close(srv);
+        return NULL;
+    }
+
+    static uint16_t work_fb[SF_STREAM_PX];
+    static uint8_t  rle_buf[SF_STREAM_PX * 2 + 4096];
+    static int16_t  aud_chunk[2048 * 2];
+
+    while (g_stream_run) {
+        struct pollfd pf;
+        pf.fd = srv; pf.events = POLLIN; pf.revents = 0;
+        if (poll(&pf, 1, 200) <= 0) continue;
+        int cli = accept(srv, NULL, NULL);
+        if (cli < 0) continue;
+        (void)setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        int sndbuf = 262144;
+        (void)setsockopt(cli, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+        struct timeval tv; tv.tv_sec = 0; tv.tv_usec = 500000;
+        (void)setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        /* Reset audio read pointer and mark both screens dirty for instant frame */
+        g_stream_aud_r = g_stream_aud_w;
+        pthread_mutex_lock(&g_stream_fb_mu);
+        g_stream_fb_dirty[0] = 1;
+        g_stream_fb_dirty[1] = 1;
+        pthread_mutex_unlock(&g_stream_fb_mu);
+        g_stream_active = 1;
+
+        const char *hello = "{\"w\":480,\"h\":272,\"sr\":48000,\"ch\":2,\"fmt\":\"rgb565_rle\",\"ver\":18}";
+        int ok = (send_packet(cli, 4, 0, stream_ms(), hello, (uint32_t)strlen(hello)) == 0);
+        uint32_t last_fb_ms[2] = {0, 0};
+
+        while (ok && g_stream_run) {
+            /* 1. Drain stereo PCM audio ring in tight chunks */
+            uint32_t w = g_stream_aud_w;
+            uint32_t r = g_stream_aud_r;
+            uint32_t avail = w - r;
+            if (avail > SF_STREAM_AUD_FRAMES) {
+                r = w - 2048u;
+                avail = 2048u;
+            }
+            while (avail >= 256u && ok) {
+                uint32_t take = avail > 1024u ? 1024u : avail;
+                for (uint32_t i = 0; i < take; i++) {
+                    uint32_t idx = ((r + i) & SF_STREAM_AUD_MASK) * 2u;
+                    aud_chunk[i * 2]     = g_stream_aud_buf[idx];
+                    aud_chunk[i * 2 + 1] = g_stream_aud_buf[idx + 1];
+                }
+                r += take;
+                g_stream_aud_r = r;
+                avail -= take;
+                ok = (send_packet(cli, 3, 0, stream_ms(), aud_chunk, take * 4u) == 0);
+            }
+
+            /* 2. Push updated screens at up to 25 fps (40 ms spacing per screen) */
+            uint32_t now_m = stream_ms();
+            for (int sc = 0; sc < 2 && ok; sc++) {
+                if ((uint32_t)(now_m - last_fb_ms[sc]) < 40u) continue;
+                int have = 0;
+                pthread_mutex_lock(&g_stream_fb_mu);
+                if (g_stream_fb_dirty[sc]) {
+                    memcpy(work_fb, g_stream_fb565[sc], sizeof(work_fb));
+                    g_stream_fb_dirty[sc] = 0;
+                    have = 1;
+                }
+                pthread_mutex_unlock(&g_stream_fb_mu);
+                if (have) {
+                    size_t rlen = rle16_encode(work_fb, SF_STREAM_PX, rle_buf, sizeof(rle_buf));
+                    if (rlen > 0 && rlen < sizeof(work_fb)) {
+                        ok = (send_packet(cli, (uint8_t)(1 + sc), 1, now_m, rle_buf, (uint32_t)rlen) == 0);
+                    } else {
+                        ok = (send_packet(cli, (uint8_t)(1 + sc), 0, now_m, work_fb, (uint32_t)sizeof(work_fb)) == 0);
+                    }
+                    last_fb_ms[sc] = now_m;
+                }
+            }
+
+            if (ok) {
+                struct timespec ts = {0, 6000000}; /* 6 ms sleep = low CPU, tight A/V sync */
+                nanosleep(&ts, NULL);
+            }
+        }
+        g_stream_active = 0;
+        close(cli);
+    }
+    close(srv);
+    return NULL;
+}
+
+static void stream_start(void) {
+    if (g_stream_started) return;
+    g_stream_run = 1;
+    if (pthread_create(&g_stream_thread, NULL, stream_loop, NULL) == 0) {
+        g_stream_started = 1;
+    } else {
+        g_stream_run = 0;
+    }
+}
+
+static void stream_stop(void) {
+    if (!g_stream_started) return;
+    g_stream_active = 0;
+    g_stream_run = 0;
+    pthread_join(g_stream_thread, NULL);
+    g_stream_started = 0;
+}
+
 /* ==================== PUBLIC C ABI ==================== */
 
 void mp_boot(void) {
@@ -2540,10 +2814,12 @@ int mp_audio_start(void) {
     if (g_running) return 0;
     g_audio_err = 0;
     g_running = 1;
+    stream_start();
     return pthread_create(&g_audio_thread, NULL, audio_loop, NULL);
 }
 
 void mp_audio_stop(void) {
+    stream_stop();
     if (!g_running) return;
     g_running = 0;
     pthread_join(g_audio_thread, NULL);

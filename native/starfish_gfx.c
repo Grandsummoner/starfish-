@@ -232,6 +232,10 @@ typedef struct {
     int32_t ideas_active_lane;
     int32_t ideas_lane_counts[4];
     uint8_t ideas_roll_lane[48];
+    /* v18: IDEAS erase confirm toast + per-part instrument preset name */
+    int32_t ideas_erase_confirm;
+    int32_t ideas_erase_sel;
+    char ideas_part_preset[20];
 } StarfishGfxState;
 
 /* Pitch-black OLED-grade high-contrast palette for Maschine+ IPS LCD */
@@ -764,7 +768,11 @@ static void fb_text_right(uint32_t *fb, int rx, int y, const char *s, uint32_t c
     fb_text(fb, rx - len * 6 * scale, y, s, col, scale);
 }
 
+extern void mp_stream_submit_frame(int screen_idx, const uint32_t *xrgb);
+
 static void blit_buf(const uint32_t *src, uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int buf_len) {
+    if (src == g_fb_a) mp_stream_submit_frame(0, src);
+    else if (src == g_fb_b) mp_stream_submit_frame(1, src);
     if (!dst || buf_len <= 0) return;
     if (dst_x < 0) dst_x = 0;
     if (dst_y < 0) dst_y = 0;
@@ -5617,7 +5625,7 @@ static void draw_ideas_left(uint32_t *fb, const StarfishGfxState *st) {
     if (rcnt > 48) rcnt = 48;
     if (rcnt == 0) {
         const char *empty_msg = rec_on ? "PLAY KEYS / PADS / KNOBS TO RECORD..."
-            : (armed ? "REC ARMED  -  PRESS PLAY TO START TAKING" : "EMPTY PART  -  PRESS REC TO ARM");
+            : (armed ? "REC ARMED  -  PLAY ANY NOTE TO START" : "EMPTY PART  -  PRESS REC TO ARM");
         fb_text_center(fb, rx + rw / 2, ry + rh / 2 - 4, empty_msg, (rec_on || armed) ? 0xFCA5A5u : 0x475569u, 1);
     } else {
         /* Draw background lanes first, then active lane crisply on top */
@@ -5691,7 +5699,35 @@ static void draw_ideas_left(uint32_t *fb, const StarfishGfxState *st) {
         }
     }
 
-    fb_text_center(fb, SF_W / 2, SF_H - 13, "KEYS/PADS/KNOBS | REC:ARM/REC | HOLD REC:CLR LANE | PLAY:GO", C_SEC, 1);
+    fb_text_center(fb, SF_W / 2, SF_H - 13, "PLAY NOTE:AUTO-REC | REC:ARM | ERASE:DEL PART | F:EXIT", C_SEC, 1);
+
+    if (st->ideas_erase_confirm) {
+        int mx = 74, my = 72, mw = SF_W - 148, mh = 114;
+        fb_glow(fb, SF_W * 0.5f, my + mh * 0.5f, 96.0f, 0xEF4444u, 0.24f);
+        fb_rrect(fb, mx, my, mw, mh, 6.0f, 0x050A14u, 0.98f);
+        fb_rrect_border(fb, mx, my, mw, mh, 6.0f, 2.0f, 0xEF4444u, 1.0f);
+        char title[48];
+        snprintf(title, sizeof(title), "DELETE P%02d RECORDING?", sp + 1);
+        fb_text_center(fb, SF_W / 2, my + 13, title, 0xFCA5A5u, 2);
+        char sub[48];
+        snprintf(sub, sizeof(sub), "%s  |  %d NOTES  |  %d BARS", IDEAS_TYPE_NM[sp_type], st->ideas_evt_count, pbars);
+        fb_text_center(fb, SF_W / 2, my + 38, sub, C_SEC, 1);
+
+        int sel_cancel = (st->ideas_erase_sel != 0);
+        int bw_m = 132, bh_m = 30, by_m = my + 56, gap_m = 18;
+        int bx0 = SF_W / 2 - bw_m - gap_m / 2;
+        int bx1 = SF_W / 2 + gap_m / 2;
+
+        fb_rrect(fb, bx0, by_m, bw_m, bh_m, 4.0f, !sel_cancel ? 0x7F1D1Du : 0x0F172Au, 1.0f);
+        fb_rrect_border(fb, bx0, by_m, bw_m, bh_m, 4.0f, !sel_cancel ? 2.0f : 1.0f, !sel_cancel ? 0xFCA5A5u : 0x475569u, 1.0f);
+        fb_text_center(fb, bx0 + bw_m / 2, by_m + 11, "DELETE PART", !sel_cancel ? C_WHITE : C_SEC, 1);
+
+        fb_rrect(fb, bx1, by_m, bw_m, bh_m, 4.0f, sel_cancel ? 0x083344u : 0x0F172Au, 1.0f);
+        fb_rrect_border(fb, bx1, by_m, bw_m, bh_m, 4.0f, sel_cancel ? 2.0f : 1.0f, sel_cancel ? C_CYAN : 0x475569u, 1.0f);
+        fb_text_center(fb, bx1 + bw_m / 2, by_m + 11, "CANCEL", sel_cancel ? C_WHITE : C_SEC, 1);
+
+        fb_text_center(fb, SF_W / 2, my + mh - 15, "4D L/R:PICK  PUSH/ERASE:OK  STOP:CANCEL", C_SEC, 1);
+    }
 }
 
 static void draw_ideas_right(uint32_t *fb, const StarfishGfxState *st) {
@@ -5701,7 +5737,7 @@ static void draw_ideas_right(uint32_t *fb, const StarfishGfxState *st) {
     int pp = st->ideas_play_part & 31;
     int row_sel = st->ideas_cfg_row;
     if (row_sel < 0) row_sel = 0;
-    if (row_sel > 8) row_sel = row_sel % 9;
+    if (row_sel > 9) row_sel = row_sel % 10;
     int sp_type = st->ideas_part_type[sp] & 7;
     uint32_t ac = IDEAS_TYPE_COL[sp_type];
     int alane = st->ideas_active_lane & 3;
@@ -5720,36 +5756,38 @@ static void draw_ideas_right(uint32_t *fb, const StarfishGfxState *st) {
     snprintf(len_s, sizeof(len_s), "%d BARS  (%d:%02d)  |  Q:%s", st->ideas_total_bars, mm, ss, IDEAS_QUANT_NM[st->ideas_quant % 3]);
     fb_text_right(fb, SF_W - 13, 12, len_s, C_AMBER, 1);
 
-    /* Left Panel: 9-row interactive 4D configuration menu */
+    /* Left Panel: 10-row interactive 4D configuration menu (includes per-part INST preset!) */
     int lx = 8, ly = 34, lw = 218, lh = 216;
     fb_rrect(fb, lx, ly, lw, lh, 4.0f, 0x070C17u, 0.96f);
     fb_rrect_border(fb, lx, ly, lw, lh, 4.0f, 1.0f, C_BORDER, 0.9f);
 
-    static const char *const labels[9] = { "PART", "TYPE", "BARS", "LANE", "DRUMS", "MODE", "CHAIN", "QUANT", "CLEAR" };
-    char vals[9][28];
+    static const char *const labels[10] = { "PART", "INST", "TYPE", "BARS", "LANE", "DRUMS", "MODE", "CHAIN", "QUANT", "CLEAR" };
+    char vals[10][28];
     snprintf(vals[0], sizeof(vals[0]), "P%02d / 32", sp + 1);
-    snprintf(vals[1], sizeof(vals[1]), "%s", IDEAS_TYPE_NM[sp_type]);
-    snprintf(vals[2], sizeof(vals[2]), "%d BARS", pbars);
-    snprintf(vals[3], sizeof(vals[3]), "%s (%d)", IDEAS_LANE_NM[alane], st->ideas_lane_counts[alane]);
-    snprintf(vals[4], sizeof(vals[4]), "%s", st->ideas_drums_on ? "ON (GROUP D)" : "MUTED");
-    snprintf(vals[5], sizeof(vals[5]), "%s", st->ideas_play_mode == 1 ? "SONG CHAIN" : "PART LOOP");
-    snprintf(vals[6], sizeof(vals[6]), "+ ADD (%d/32)", st->ideas_chain_len);
-    snprintf(vals[7], sizeof(vals[7]), "%s", IDEAS_QUANT_NM[st->ideas_quant % 3]);
-    snprintf(vals[8], sizeof(vals[8]), "%s %dN", IDEAS_LANE_NM[alane], st->ideas_lane_counts[alane]);
+    snprintf(vals[1], sizeof(vals[1]), "%.15s", st->ideas_part_preset[0] ? st->ideas_part_preset : "CURRENT");
+    snprintf(vals[2], sizeof(vals[2]), "%s", IDEAS_TYPE_NM[sp_type]);
+    snprintf(vals[3], sizeof(vals[3]), "%d BARS", pbars);
+    snprintf(vals[4], sizeof(vals[4]), "%s (%d)", IDEAS_LANE_NM[alane], st->ideas_lane_counts[alane]);
+    snprintf(vals[5], sizeof(vals[5]), "%s", st->ideas_drums_on ? "ON (GROUP D)" : "MUTED");
+    snprintf(vals[6], sizeof(vals[6]), "%s", st->ideas_play_mode == 1 ? "SONG CHAIN" : "PART LOOP");
+    snprintf(vals[7], sizeof(vals[7]), "+ ADD (%d/32)", st->ideas_chain_len);
+    snprintf(vals[8], sizeof(vals[8]), "%s", IDEAS_QUANT_NM[st->ideas_quant % 3]);
+    snprintf(vals[9], sizeof(vals[9]), "%s %dN", IDEAS_LANE_NM[alane], st->ideas_lane_counts[alane]);
 
-    int rh = 22;
-    for (int r = 0; r < 9; r++) {
-        int ry = ly + 5 + r * (rh + 1);
+    int rh = 20;
+    for (int r = 0; r < 10; r++) {
+        int ry = ly + 4 + r * (rh + 1);
         int is_sel = (r == row_sel);
-        uint32_t vc = (r == 1) ? ac
-            : (r == 3 ? lac
-            : (r == 4 ? (st->ideas_drums_on ? C_GREEN : 0xEF4444u)
-            : (r == 8 ? 0xFB7185u : C_WHITE)));
-        fb_rrect(fb, lx + 6, ry, lw - 12, rh - 1, 3.0f, is_sel ? 0x0E3A54u : 0x0B1322u, 1.0f);
-        fb_rrect_border(fb, lx + 6, ry, lw - 12, rh - 1, 3.0f, is_sel ? 1.4f : 0.8f, is_sel ? C_CYAN : 0x1E293Bu, 0.92f);
-        fb_text(fb, lx + 14, ry + 7, is_sel ? ">" : " ", C_CYAN, 1);
-        fb_text(fb, lx + 24, ry + 7, labels[r], is_sel ? C_WHITE : C_SEC, 1);
-        fb_text_right(fb, lx + lw - 14, ry + 7, vals[r], is_sel ? vc : dim_c(vc, 0.80f), 1);
+        uint32_t vc = (r == 1) ? C_AMBER
+            : (r == 2 ? ac
+            : (r == 4 ? lac
+            : (r == 5 ? (st->ideas_drums_on ? C_GREEN : 0xEF4444u)
+            : (r == 9 ? 0xFB7185u : C_WHITE))));
+        fb_rrect(fb, lx + 6, ry, lw - 12, rh - 1, 2.5f, is_sel ? 0x0E3A54u : 0x0B1322u, 1.0f);
+        fb_rrect_border(fb, lx + 6, ry, lw - 12, rh - 1, 2.5f, is_sel ? 1.4f : 0.8f, is_sel ? C_CYAN : 0x1E293Bu, 0.92f);
+        fb_text(fb, lx + 13, ry + 6, is_sel ? ">" : " ", C_CYAN, 1);
+        fb_text(fb, lx + 23, ry + 6, labels[r], is_sel ? C_WHITE : C_SEC, 1);
+        fb_text_right(fb, lx + lw - 12, ry + 6, vals[r], is_sel ? vc : dim_c(vc, 0.80f), 1);
     }
 
     /* Right Panel: 4x4 Overview Matrix for active Bank (A: P1-P16, B: P17-P32) */
@@ -5801,7 +5839,7 @@ static void draw_ideas_right(uint32_t *fb, const StarfishGfxState *st) {
 
 /* ==================== PUBLIC C ABI ==================== */
 
-int mp_gfx_version(void) { return 17; }
+int mp_gfx_version(void) { return 18; }
 
 void mp_gfx_clear(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int buf_len) {
     fb_clear(g_fb_a, 0x000000u);
