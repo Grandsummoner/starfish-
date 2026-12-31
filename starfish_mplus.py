@@ -43,7 +43,57 @@ KNOB_ACCEL_REF = float(os.environ.get("MP_KNOB_REF", "500"))
 KNOB_ACCEL_MAX = float(os.environ.get("MP_KNOB_MAX", "4"))
 FILE_HOLD_SECS = 1.5
 BOOT_SPLASH_SECS = 3.2
-TARGET_FPS = 45.0
+TARGET_FPS = 40.0
+
+_json_save_lock = threading.Lock()
+_json_save_pending = {}
+_json_save_evt = threading.Event()
+_json_writer_started = False
+
+
+def _json_writer_loop():
+    while True:
+        _json_save_evt.wait(0.25)
+        _json_save_evt.clear()
+        with _json_save_lock:
+            items = list(_json_save_pending.items())
+            _json_save_pending.clear()
+        for path, payload in items:
+            try:
+                tmp = path + ".tmp"
+                with open(tmp, "w") as f:
+                    f.write(payload)
+                os.replace(tmp, path)
+            except OSError:
+                pass
+
+
+def _async_json_save(path, obj):
+    global _json_writer_started
+    try:
+        payload = json.dumps(obj)
+    except Exception:
+        return
+    with _json_save_lock:
+        _json_save_pending[path] = payload
+        if not _json_writer_started:
+            _json_writer_started = True
+            threading.Thread(target=_json_writer_loop, daemon=True).start()
+    _json_save_evt.set()
+
+
+def _flush_json_saves():
+    with _json_save_lock:
+        items = list(_json_save_pending.items())
+        _json_save_pending.clear()
+    for path, payload in items:
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(payload)
+            os.replace(tmp, path)
+        except OSError:
+            pass
 
 # Parameter indices matching native/starfish_dsp.c
 P_OSC_WAVE, P_UNISON, P_DETUNE, P_PW = 0, 1, 2, 3
@@ -109,9 +159,10 @@ DEFAULT_PAGE_SUBS = {
 }
 IDEAS_PATH = os.path.join(HERE, "starfish_song_ideas.json")
 IDEAS_PART_TYPES = ("INTRO", "VERSE", "PRE", "CHORUS", "BRIDGE", "DROP", "BREAK", "OUTRO")
+IDEAS_LANE_NAMES = ("BASS", "CHORD", "MELODY", "LEAD")
 IDEAS_BAR_OPTS = (1, 2, 4, 8, 16)
 IDEAS_QUANT_NAMES = ("1/16", "1/8", "FREE")
-IDEAS_MAX_PARTS = 16
+IDEAS_MAX_PARTS = 32
 IDEAS_MAX_CHAIN = 32
 # v25: 16 generative styles inspired by Lucid Rhythms (@LucidRhythms)
 # (name, energy=SPD, density=DEN, evolve=DLY, space=REV, harmony=TONE, movement=LOUD, glitch=DECAY, vis_spd=GLOW, prog_id, scale_id)
@@ -377,7 +428,7 @@ VOLUME_ALIASES = ("VOLUME", "VOL", "MASTER_VOL", "MST_VOL")
 TEMPO_ALIASES = ("TEMPO", "TAP", "BPM")
 SHIFT_ALIASES = ("SHIFT",)
 ARP_BTN_ALIASES = ("NOTE_REPEAT", "NOTEREPEAT", "REPEAT", "ARP")
-CHORD_ALIASES = ("CHORD", "CHORDS")
+CHORD_ALIASES = ("CHORD", "CHORDS", "CHORD_MODE")
 PERFORM_ALIASES = ("PERFORM", "PERF")
 NOTES_ALIASES = ("NOTES", "NOTE")
 PITCH_ALIASES = ("PITCH",)
@@ -761,9 +812,9 @@ class StarfishGfxState(ctypes.Structure):
         ("ideas_total_bars", ctypes.c_int32),
         ("ideas_chain_len", ctypes.c_int32),
         ("ideas_chain_pos", ctypes.c_int32),
-        ("ideas_part_bars", ctypes.c_int32 * 16),
-        ("ideas_part_used", ctypes.c_uint8 * 16),
-        ("ideas_part_type", ctypes.c_uint8 * 16),
+        ("ideas_part_bars", ctypes.c_int32 * 32),
+        ("ideas_part_used", ctypes.c_uint8 * 32),
+        ("ideas_part_type", ctypes.c_uint8 * 32),
         ("ideas_chain", ctypes.c_uint8 * 32),
         ("ideas_prog", ctypes.c_float),
         ("ideas_song_prog", ctypes.c_float),
@@ -775,7 +826,15 @@ class StarfishGfxState(ctypes.Structure):
         ("ideas_roll_cnt", ctypes.c_int32),
         ("ideas_quant", ctypes.c_int32),
         ("ideas_rec_knobs", ctypes.c_int32),
-        ("ideas_part_events", ctypes.c_int32 * 16),
+        ("ideas_part_events", ctypes.c_int32 * 32),
+        # v17: MIDI IN/OUT activity LEDs + IDEAS arm-first REC, 32-part Bank A/B & 4-lane overdub
+        ("midi_in_pulse", ctypes.c_float),
+        ("midi_out_pulse", ctypes.c_float),
+        ("ideas_rec_armed", ctypes.c_int32),
+        ("ideas_part_bank", ctypes.c_int32),
+        ("ideas_active_lane", ctypes.c_int32),
+        ("ideas_lane_counts", ctypes.c_int32 * 4),
+        ("ideas_roll_lane", ctypes.c_uint8 * 48),
     ]
 
 
@@ -1301,9 +1360,19 @@ class StarfishApp:
         self.tempo_overlay_until = 0.0
         self.swing_overlay_until = 0.0
         self.shift_down = False
-        # v12: global master volume (persisted), per-preset synth gain (autosaved)
+        # v12: global master volume + remembered sub-pages (persisted, excluding MIXER)
         self.global_state = self._load_json_dict(GLOBAL_STATE_PATH)
         self.master_gain_db = max(-24.0, min(6.0, float(self.global_state.get("master_gain_db", 0.0))))
+        saved_subs = self.global_state.get("page_sub_idx")
+        if isinstance(saved_subs, dict):
+            for pk, pv in saved_subs.items():
+                if pk in DEFAULT_PAGE_SUBS and pk != "MIXER":
+                    try:
+                        self.sub_idx[pk] = max(0, int(pv))
+                    except Exception:
+                        pass
+        self.midi_in_t = 0.0
+        self.midi_out_t = 0.0
         self.preset_gains = self._load_json_dict(PRESET_GAINS_PATH)
         self.drum_kit_levels = self._load_json_dict(DRUM_LEVELS_PATH)
         self._load_drum_kit_levels(self.drum_kit)
@@ -1461,8 +1530,10 @@ class StarfishApp:
         self.ideas_sel_part = 0
         self.ideas_play_part = 0
         self.ideas_play_mode = 0   # 0=PART LOOP, 1=SONG CHAIN
-        self.ideas_cfg_row = 0     # 0=PART, 1=TYPE, 2=BARS, 3=DRUMS, 4=MODE, 5=CHAIN, 6=QUANT, 7=CLEAR
+        self.ideas_cfg_row = 0     # 0=PART, 1=TYPE, 2=BARS, 3=LANE, 4=DRUMS, 5=MODE, 6=CHAIN, 7=QUANT, 8=CLEAR
         self.ideas_quant = 0       # 0=1/16, 1=1/8, 2=FREE
+        self.ideas_rec_armed = False
+        self.ideas_active_lane = 0 # 0=BASS, 1=CHORD, 2=MELODY, 3=LEAD
         self.ideas_chain_pos = 0
         self.ideas_play_start_t = time.monotonic()
         self.ideas_last_step = -1.0
@@ -1651,11 +1722,7 @@ class StarfishApp:
         return {}
 
     def _save_json_dict(self, path, obj):
-        try:
-            with open(path, "w") as f:
-                json.dump(obj, f)
-        except Exception:
-            pass
+        _async_json_save(path, obj)
 
     def capture_snapshot(self):
         drums = []
@@ -1801,7 +1868,11 @@ class StarfishApp:
 
     def save_global_state(self):
         self.global_state["master_gain_db"] = round(float(self.master_gain_db), 2)
+        self.global_state["page_sub_idx"] = {k: int(v) for k, v in self.sub_idx.items() if k != "MIXER"}
         self._save_json_dict(GLOBAL_STATE_PATH, self.global_state)
+
+    def mark_midi_out(self, now=None):
+        self.midi_out_t = time.monotonic() if now is None else now
 
     def save_preset_gain(self):
         if self.presets:
@@ -2040,6 +2111,7 @@ class StarfishApp:
         """Route external Bluetooth / USB MIDI keyboard input (respects Octave & REC)."""
         if now is None:
             now = time.monotonic()
+        self.midi_in_t = now
         kind, ch, a, b = ev
         synth_ch = int(self.ui.get("midi_synth_ch", 0))
         drum_ch = int(self.ui.get("midi_drum_ch", 10))
@@ -2699,24 +2771,30 @@ class StarfishApp:
                     raw = json.load(f)
                 if isinstance(raw, dict):
                     parts = raw.get("parts")
-                    if isinstance(parts, list) and len(parts) == IDEAS_MAX_PARTS:
-                        clean = []
-                        for p in parts:
+                    if isinstance(parts, list) and len(parts) >= 1:
+                        clean = self._default_ideas_parts()
+                        for i in range(min(IDEAS_MAX_PARTS, len(parts))):
+                            p = parts[i]
                             if not isinstance(p, dict):
-                                p = {}
+                                continue
                             b = int(p.get("bars", 4))
                             if b not in IDEAS_BAR_OPTS:
                                 b = 4
                             evts = p.get("events", [])
                             if not isinstance(evts, list):
                                 evts = []
-                            clean.append({
-                                "type": int(p.get("type", 1)) & 7,
+                            norm_evts = []
+                            for ev in evts[:512]:
+                                if isinstance(ev, (list, tuple)) and len(ev) >= 4:
+                                    ln = int(ev[4]) & 3 if len(ev) >= 5 else 0
+                                    norm_evts.append([ev[0], int(ev[1]), int(ev[2]), ev[3], ln])
+                            clean[i] = {
+                                "type": int(p.get("type", clean[i]["type"])) & 7,
                                 "bars": b,
                                 "drums": 1 if int(p.get("drums", 1)) else 0,
-                                "events": evts[:256],
+                                "events": norm_evts,
                                 "preset_idx": int(p.get("preset_idx", -1)),
-                            })
+                            }
                         self.ideas_parts = clean
                     ch = raw.get("chain")
                     if isinstance(ch, list):
@@ -2726,15 +2804,11 @@ class StarfishApp:
             pass
 
     def _save_ideas(self):
-        try:
-            with open(IDEAS_PATH, "w") as f:
-                json.dump({
-                    "parts": self.ideas_parts,
-                    "chain": self.ideas_chain[:IDEAS_MAX_CHAIN],
-                    "quant": int(self.ideas_quant),
-                }, f)
-        except OSError:
-            pass
+        _async_json_save(IDEAS_PATH, {
+            "parts": self.ideas_parts,
+            "chain": self.ideas_chain[:IDEAS_MAX_CHAIN],
+            "quant": int(self.ideas_quant),
+        })
 
     def _ideas_part_steps(self, part_idx=None):
         pi = self.ideas_sel_part if part_idx is None else int(part_idx)
@@ -2752,17 +2826,31 @@ class StarfishApp:
         self.ideas_playing_offs.clear()
         self.ideas_active_notes.clear()
 
+    def _ideas_event_lane(self, ev):
+        return (int(ev[4]) & 3) if (isinstance(ev, (list, tuple)) and len(ev) >= 5) else 0
+
+    def ideas_clear_lane(self, part_idx=None, lane=None):
+        pi = self.ideas_sel_part if part_idx is None else int(part_idx)
+        ln = self.ideas_active_lane if lane is None else (int(lane) & 3)
+        part = self.ideas_parts[pi % IDEAS_MAX_PARTS]
+        part["events"] = [ev for ev in part["events"] if self._ideas_event_lane(ev) != ln]
+        self.ideas_active_notes.clear()
+        self._save_ideas()
+        self.show_hud(f"P{pi % IDEAS_MAX_PARTS + 1:02d} {IDEAS_LANE_NAMES[ln]} CLEARED", 1.0)
+
     def _ideas_note_on(self, midi, vel, now):
         if not (self.ideas_mode and self.recording and self.playing):
             return
         st_s = self._ideas_step_now(now, self.ideas_sel_part)
-        self.ideas_active_notes[int(midi)] = (st_s, int(vel))
+        self.ideas_active_notes[int(midi)] = (st_s, int(vel), int(self.ideas_active_lane) & 3)
 
     def _ideas_note_off(self, midi, now):
         m = int(midi)
         if m not in self.ideas_active_notes:
             return
-        st_s, vel = self.ideas_active_notes.pop(m)
+        item = self.ideas_active_notes.pop(m)
+        st_s, vel = item[0], item[1]
+        ln = int(item[2]) & 3 if len(item) >= 3 else (int(self.ideas_active_lane) & 3)
         part = self.ideas_parts[self.ideas_sel_part % IDEAS_MAX_PARTS]
         tot = self._ideas_part_steps(self.ideas_sel_part)
         cur_s = self._ideas_step_now(now, self.ideas_sel_part)
@@ -2776,8 +2864,8 @@ class StarfishApp:
             q_st = (round(st_s / 2.0) * 2.0) % tot
         else:
             q_st = st_s
-        if len(part["events"]) < 256:
-            part["events"].append([round(float(q_st), 2), m, vel, round(float(dur), 2)])
+        if len(part["events"]) < 512:
+            part["events"].append([round(float(q_st), 2), m, vel, round(float(dur), 2), ln])
             part["preset_idx"] = int(self.preset_idx)
             self._save_ideas()
 
@@ -2823,6 +2911,7 @@ class StarfishApp:
         self.ideas_play_start_t = time.monotonic()
         self.ideas_last_step = -1.0
         self.ideas_rec_knobs = 0
+        self.ideas_rec_armed = False
         self._ideas_sync_mutes()
         self.show_hud("IDEAS MODE (F:EXIT | REC:ARM)", 1.3)
 
@@ -2831,14 +2920,19 @@ class StarfishApp:
         self._ideas_flush_active_notes(now)
         self._ideas_stop_playing_notes()
         self.recording = False
+        self.ideas_rec_armed = False
         self.ideas_mode = False
         if self.ideas_saved_mute_mask is not None:
             self.mute_mask = int(self.ideas_saved_mute_mask)
             self.ideas_saved_mute_mask = None
             if hasattr(self.lib, "mp_set_track_mute"):
                 self.lib.mp_set_track_mute(self.mute_mask)
-        self.page = to_page if to_page else (self.ideas_prev_page or "HOME")
-        self.show_hud(msg, 1.0)
+        if to_page is not None:
+            self.page = to_page
+        else:
+            self.page = self.ideas_prev_page or "HOME"
+        if msg:
+            self.show_hud(msg, 1.0)
 
     def _ideas_total_chain_bars(self):
         if not self.ideas_chain:
@@ -3487,6 +3581,7 @@ class StarfishApp:
         if self.ideas_mode:
             self._ideas_flush_active_notes(time.monotonic())
             self._ideas_stop_playing_notes()
+            self.ideas_rec_armed = False
             self.ideas_play_start_t = time.monotonic()
             self.ideas_last_step = -1.0
         if self.autojam_mode:
@@ -4981,6 +5076,8 @@ class StarfishApp:
                         self.settings_hold_since = now_ev
                         self.settings_hold_fired = False
                     elif ev == "CHORD_BTN":
+                        if self.ideas_mode:
+                            self.exit_ideas(to_page="HOME", msg="CHORD MODE")
                         self.chord_mode = not self.chord_mode
                         if self.chord_mode:
                             self.autojam_mode = False
@@ -4997,6 +5094,8 @@ class StarfishApp:
                         self._release_pad_synth_notes()
                         self.show_hud("CHORD ON (K5-8: CHORD)" if self.chord_mode else "CHORD MODE OFF", 1.1)
                     elif ev == "PERFORM_BTN":
+                        if self.ideas_mode:
+                            self.exit_ideas(to_page="HOME", msg="PERFORM FX")
                         self.perform_mode = not self.perform_mode
                         if self.perform_mode:
                             self.autojam_mode = False
@@ -5013,6 +5112,8 @@ class StarfishApp:
                         self._release_pad_synth_notes()
                         self.show_hud("PERFORM FX ON (HOLD PADS)" if self.perform_mode else "PERFORM FX OFF", 1.1)
                     elif ev == "NOTES_BTN":
+                        if self.ideas_mode:
+                            self.exit_ideas(to_page="HOME", msg="NOTES MODE")
                         self.notes_mode = not self.notes_mode
                         if self.notes_mode:
                             self.autojam_mode = False
@@ -5063,6 +5164,8 @@ class StarfishApp:
                         self.arp_hold_fired = False
                     elif ev == "MIXER":
                         # v24: MIXER button itself owns all 3 pages: OFF -> 1/3 -> 2/3 -> 3/3 -> OFF (SHIFT+MIXER closes)
+                        if self.ideas_mode:
+                            self.exit_ideas(to_page=self.page, msg="")
                         if self.shift_down and self.mixer_open:
                             self.mixer_open = False
                             self.show_hud("MIXER OFF", 0.9)
@@ -5084,6 +5187,8 @@ class StarfishApp:
                         self.show_hud("FIXED VEL ON" if self.fixed_vel else "FIXED VEL OFF", 1.0)
                     elif ev == "LOCK":
                         self.mixer_open = False
+                        if self.ideas_mode:
+                            self.exit_ideas(to_page="HOME", msg="")
                         if self.autojam_mode:
                             self.freeze_autojam()
                         elif self.page != "LOCK":
@@ -5180,8 +5285,11 @@ class StarfishApp:
                         # v18: Main mode buttons cleanly override ALL overlapping overlays so player is never trapped!
                         was_mix = self.mixer_open
                         was_aj = self.autojam_mode
+                        was_ideas = self.ideas_mode
                         self.mixer_open = False
                         self.save_bank_x_only = False
+                        if self.ideas_mode:
+                            self.exit_ideas(to_page=ev, msg="")
                         if self.autojam_mode:
                             self.exit_autojam(to_page=ev, msg=ev)
                         if self.page == "LOCK":
@@ -5195,7 +5303,7 @@ class StarfishApp:
                             self.perform_held_pads.clear()
                             self.set_param(P_PERF_FX, 0.0)
                             self._release_pad_synth_notes()
-                        if not was_mix and not was_aj and self.page == ev and not self.browser_open:
+                        if not was_mix and not was_aj and not was_ideas and self.page == ev and not self.browser_open:
                             subs = self.subs_for(ev)
                             if ev == "SEQ":
                                 # v21: Screen 2 stays fixed on View Bar (sub 2); Screen 1 cycles (0, 1, 3)
@@ -5205,6 +5313,7 @@ class StarfishApp:
                                 self.sub_idx[ev] = seq_cycle[(ci + 1) % len(seq_cycle)]
                             else:
                                 self.sub_idx[ev] = (self.cur_sub(ev) + 1) % max(1, len(subs))
+                            self.save_global_state()
                             disp_ev = "INSTRUMENT" if ev == "HOME" else ev
                             if len(subs) > 1:
                                 self.show_hud(f"{disp_ev} {self.sub_idx[ev] + 1}/{len(subs)} {subs[self.sub_idx[ev]]}", 1.1)
@@ -5221,13 +5330,22 @@ class StarfishApp:
                             else:
                                 self.show_hud(f"{disp_ev}", 0.9)
                     elif ev == "PAD_MODE":
-                        # v17: PAD_MODE toggles AUTO-JAM / EVOLVE dual-screen generative mode
-                        if self.autojam_mode:
+                        # v17: PAD_MODE exits IDEAS / KB / CHORD / SEQ and toggles AUTO-JAM / EVOLVE
+                        if self.ideas_mode:
+                            self.exit_ideas(to_page="HOME", msg="PAD MODE")
+                            self.enter_autojam()
+                        elif self.autojam_mode:
                             self.exit_autojam()
                         else:
+                            self.kb_mode = False
+                            self.chord_mode = False
+                            self.notes_mode = False
+                            self.perform_mode = False
                             self.enter_autojam()
                     elif ev == "KEYBOARD":
                         # v19: KEYBOARD coexists with PITCH/MOD wheels (real hardware feel!)
+                        if self.ideas_mode:
+                            self.exit_ideas(to_page="HOME", msg="KEYBOARD MODE")
                         self.kb_mode = not self.kb_mode
                         if self.kb_mode:
                             self.autojam_mode = False
@@ -5246,20 +5364,36 @@ class StarfishApp:
                     elif ev == "PLAY":
                         if self.playing:
                             self.playing = False
+                            if self.ideas_mode and self.recording:
+                                self._ideas_flush_active_notes(now_ev)
+                                self.recording = False
                             self.lib.mp_set_playing(0)
                             self.show_hud("PAD MODE PAUSE" if self.autojam_mode else "PAUSED", 0.8)
                         else:
                             self.playing = True
                             self.rec_loop_start = now_ev
+                            self.ideas_play_start_t = now_ev
+                            self.ideas_last_step = -1.0
                             self._lfo_gate_origin = now_ev
                             self._lfo_gate_last_bucket = -1
                             self.prog_start_t = now_ev
                             self.prog_last_bar = -1
                             self.rec_last_beat_idx = -1
                             self.chain_last_bar = -1
+                            if self.ideas_mode and self.ideas_rec_armed:
+                                self.ideas_rec_armed = False
+                                self.recording = True
+                                self.ideas_rec_knobs = 0
+                                self.ideas_play_part = self.ideas_sel_part
+                                self.ideas_play_mode = 0
+                                self._ideas_sync_mutes()
                             self.lib.mp_set_playing(1)
                             if self.autojam_mode:
                                 self.show_hud("PAD MODE PLAY", 0.8)
+                            elif self.ideas_mode and self.recording:
+                                pt = IDEAS_PART_TYPES[int(self.ideas_parts[self.ideas_sel_part]["type"]) & 7]
+                                ln = IDEAS_LANE_NAMES[int(self.ideas_active_lane) & 3]
+                                self.show_hud(f"REC P{self.ideas_sel_part + 1:02d} {ln} ({pt})", 1.1)
                             else:
                                 self.show_hud("PLAYING" if not self.recording else "REC + PLAYING", 0.8)
                     elif ev == "STOP":
@@ -5302,19 +5436,26 @@ class StarfishApp:
                             if self.recording:
                                 self._ideas_flush_active_notes(now_ev)
                                 self.recording = False
-                                self.show_hud(f"PART {self.ideas_sel_part + 1:02d} SAVED", 0.95)
+                                self.ideas_rec_armed = False
+                                self.show_hud(f"P{self.ideas_sel_part + 1:02d} {IDEAS_LANE_NAMES[self.ideas_active_lane]} SAVED", 0.95)
+                            elif not self.playing:
+                                # Arm-first REC: pressing REC while stopped arms without auto-starting playback!
+                                self.ideas_rec_armed = not self.ideas_rec_armed
+                                ln = IDEAS_LANE_NAMES[int(self.ideas_active_lane) & 3]
+                                if self.ideas_rec_armed:
+                                    self.show_hud(f"ARMED P{self.ideas_sel_part + 1:02d} {ln} (PLAY)", 1.1)
+                                else:
+                                    self.show_hud("REC DISARMED", 0.85)
                             else:
+                                # Already playing: toggle live overdub recording on the active lane
+                                self.ideas_rec_armed = False
                                 self.recording = True
                                 self.ideas_rec_knobs = 0
                                 self.ideas_play_part = self.ideas_sel_part
                                 self.ideas_play_mode = 0
-                                self.ideas_play_start_t = now_ev
-                                self.ideas_last_step = -1.0
-                                self.playing = True
-                                self.lib.mp_set_playing(1)
                                 self._ideas_sync_mutes()
-                                pt = IDEAS_PART_TYPES[int(self.ideas_parts[self.ideas_sel_part]["type"]) & 7]
-                                self.show_hud(f"REC P{self.ideas_sel_part + 1:02d} {pt}", 1.1)
+                                ln = IDEAS_LANE_NAMES[int(self.ideas_active_lane) & 3]
+                                self.show_hud(f"OVERDUB P{self.ideas_sel_part + 1:02d} {ln}", 1.1)
                             continue
                         if self.page == "SEQ":
                             # Stay on SEQ during hold; short release opens REC menu
@@ -5383,7 +5524,10 @@ class StarfishApp:
                 if self.arp_hold_since is not None and not self.arp_hold_fired:
                     was_mix = self.mixer_open
                     was_aj = self.autojam_mode
+                    was_ideas = self.ideas_mode
                     self.mixer_open = False
+                    if self.ideas_mode:
+                        self.exit_ideas(to_page="ARP", msg="")
                     if self.autojam_mode:
                         self.exit_autojam(to_page="ARP", msg="ARP")
                     if self.kb_mode or self.chord_mode or self.notes_mode or self.perform_mode:
@@ -5395,9 +5539,10 @@ class StarfishApp:
                         self.perform_held_pads.clear()
                         self.set_param(P_PERF_FX, 0.0)
                         self._release_pad_synth_notes()
-                    if not was_mix and not was_aj and self.page == "ARP" and not self.browser_open:
+                    if not was_mix and not was_aj and not was_ideas and self.page == "ARP" and not self.browser_open:
                         subs = self.subs_for("ARP")
                         self.sub_idx["ARP"] = (self.cur_sub("ARP") + 1) % max(1, len(subs))
+                        self.save_global_state()
                         self.show_hud(f"ARP {self.sub_idx['ARP'] + 1}/{len(subs)} {subs[self.sub_idx['ARP']]}", 1.0)
                     else:
                         self.arp_prev_page = self.page if self.page != "ARP" else (self.arp_prev_page or "HOME")
@@ -5514,8 +5659,8 @@ class StarfishApp:
                             self.ui["save_slot"] = ns
                             self.show_hud(f"BANK X{ns:03d} {'[USED]' if str(ns) in self.bank_x else '[EMPTY]'}", 0.85)
                     elif self.ideas_mode:
-                        # 4D Rotate edits active row on Screen 2 (PART, TYPE, BARS, DRUMS, MODE, CHAIN, QUANT, CLEAR)
-                        row = int(self.ideas_cfg_row) % 8
+                        # 4D Rotate edits active row on Screen 2 (0=PART,1=TYPE,2=BARS,3=LANE,4=DRUMS,5=MODE,6=CHAIN,7=QUANT,8=CLEAR)
+                        row = int(self.ideas_cfg_row) % 9
                         part = self.ideas_parts[self.ideas_sel_part % IDEAS_MAX_PARTS]
                         if row == 0:
                             self.ideas_sel_part = (self.ideas_sel_part + step) % IDEAS_MAX_PARTS
@@ -5530,15 +5675,18 @@ class StarfishApp:
                             part["bars"] = IDEAS_BAR_OPTS[(bi + step) % len(IDEAS_BAR_OPTS)]
                             self._save_ideas()
                         elif row == 3:
+                            self.ideas_active_lane = (int(self.ideas_active_lane) + step) & 3
+                            self.show_hud(f"LANE: {IDEAS_LANE_NAMES[self.ideas_active_lane]}", 0.75)
+                        elif row == 4:
                             part["drums"] = 0 if part.get("drums", 1) else 1
                             self._ideas_sync_mutes()
                             self._save_ideas()
-                        elif row == 4:
+                        elif row == 5:
                             self.ideas_play_mode = 1 - self.ideas_play_mode
                             self.ideas_chain_pos = 0
                             self.ideas_play_start_t = now_enc
                             self.ideas_last_step = -1.0
-                        elif row == 5:
+                        elif row == 6:
                             if step > 0 and len(self.ideas_chain) < IDEAS_MAX_CHAIN:
                                 self.ideas_chain.append(self.ideas_sel_part)
                                 self._save_ideas()
@@ -5546,7 +5694,7 @@ class StarfishApp:
                                 self.ideas_chain.pop()
                                 self.ideas_chain_pos = min(self.ideas_chain_pos, max(0, len(self.ideas_chain) - 1))
                                 self._save_ideas()
-                        elif row == 6:
+                        elif row == 7:
                             self.ideas_quant = (int(self.ideas_quant) + step) % len(IDEAS_QUANT_NAMES)
                             self._save_ideas()
                     elif self.page == "SEQ":
@@ -5592,9 +5740,12 @@ class StarfishApp:
                                 self.save_bank_x_only = False
                                 self.page = self.save_prev_page if self.save_prev_page and self.save_prev_page != "SAVE" else "HOME"
                         elif self.ideas_mode:
-                            row = int(self.ideas_cfg_row) % 8
+                            row = int(self.ideas_cfg_row) % 9
                             part = self.ideas_parts[self.ideas_sel_part % IDEAS_MAX_PARTS]
-                            if row == 5:
+                            if row == 3:
+                                self.ideas_active_lane = (int(self.ideas_active_lane) + 1) & 3
+                                self.show_hud(f"LANE: {IDEAS_LANE_NAMES[self.ideas_active_lane]}", 0.8)
+                            elif row == 6:
                                 if self.shift_down and self.ideas_chain:
                                     self.ideas_chain.pop()
                                     self._save_ideas()
@@ -5603,29 +5754,39 @@ class StarfishApp:
                                     self.ideas_chain.append(self.ideas_sel_part)
                                     self._save_ideas()
                                     self.show_hud(f"CHAIN +P{self.ideas_sel_part + 1:02d}", 0.85)
-                            elif row == 3:
+                            elif row == 4:
                                 part["drums"] = 0 if part.get("drums", 1) else 1
                                 self._ideas_sync_mutes()
                                 self._save_ideas()
-                            elif row == 4:
+                            elif row == 5:
                                 self.ideas_play_mode = 1 - self.ideas_play_mode
                                 self.ideas_chain_pos = 0
                                 self.ideas_play_start_t = now_nav
                                 self.ideas_last_step = -1.0
                                 self.show_hud("SONG CHAIN" if self.ideas_play_mode else "PART LOOP", 0.9)
-                            elif row == 7:
-                                part["events"].clear()
-                                self._save_ideas()
-                                self.show_hud(f"PART {self.ideas_sel_part + 1:02d} CLEARED", 1.0)
+                            elif row == 8:
+                                if self.shift_down:
+                                    part["events"].clear()
+                                    self._save_ideas()
+                                    self.show_hud(f"PART {self.ideas_sel_part + 1:02d} ALL CLEARED", 1.0)
+                                else:
+                                    self.ideas_clear_lane()
                             else:
-                                # Toggle PLAY/PAUSE directly from 4D push in IDEAS mode
+                                # Toggle PLAY/PAUSE directly from 4D push in IDEAS mode (honors REC ARM!)
                                 self.playing = not self.playing
                                 if self.playing:
                                     self.ideas_play_start_t = now_nav
                                     self.ideas_last_step = -1.0
+                                    if self.ideas_rec_armed:
+                                        self.ideas_rec_armed = False
+                                        self.recording = True
+                                        self.ideas_rec_knobs = 0
                                     self._ideas_sync_mutes()
+                                elif self.recording:
+                                    self._ideas_flush_active_notes(now_nav)
+                                    self.recording = False
                                 self.lib.mp_set_playing(1 if self.playing else 0)
-                                self.show_hud("IDEAS PLAY" if self.playing else "IDEAS PAUSE", 0.8)
+                                self.show_hud("IDEAS REC" if (self.playing and self.recording) else ("IDEAS PLAY" if self.playing else "IDEAS PAUSE"), 0.8)
                         elif self.page == "LOCK" and not self.browser_open and not self.mixer_open:
                             act = int(self.ui["lock_action"]) & 3
                             sl = int(self.ui["lock_slot"]) % LOCK_SLOTS
@@ -5673,7 +5834,7 @@ class StarfishApp:
                                 self.ui["save_slot"] = ns
                                 self.show_hud(f"BANK X{ns:03d} {'[USED]' if str(ns) in self.bank_x else '[EMPTY]'}", 0.8)
                         elif self.ideas_mode:
-                            self.ideas_cfg_row = (int(self.ideas_cfg_row) + (-1 if ev == "up" else 1)) % 8
+                            self.ideas_cfg_row = (int(self.ideas_cfg_row) + (-1 if ev == "up" else 1)) % 9
                         elif self.page == "SEQ":
                             # v12: 4D UP/DOWN cycles Drum Pattern (0..39)
                             self.load_drum_pattern(self.drum_pat + (1 if ev == "up" else -1))
@@ -5727,12 +5888,14 @@ class StarfishApp:
                     if not self.pad_down[pad]:
                         self.pad_down[pad] = True
                         if self.shift_down and self.ideas_mode:
-                            # SHIFT + PAD 1..16 jumps directly to Song Part 1..16 in IDEAS mode!
-                            self.ideas_sel_part = pnum
-                            self.ideas_play_part = pnum
+                            # SHIFT + PAD 1..16 jumps directly to Song Part within active Bank (A:1-16 / B:17-32)
+                            bank = 1 if self.ideas_sel_part >= 16 else 0
+                            target_p = (bank * 16 + pnum) % IDEAS_MAX_PARTS
+                            self.ideas_sel_part = target_p
+                            self.ideas_play_part = target_p
                             self._ideas_sync_mutes()
-                            pt = IDEAS_PART_TYPES[int(self.ideas_parts[pnum]["type"]) & 7]
-                            self.show_hud(f"PART {pnum + 1:02d}: {pt}", 0.85)
+                            pt = IDEAS_PART_TYPES[int(self.ideas_parts[target_p]["type"]) & 7]
+                            self.show_hud(f"PART {target_p + 1:02d}: {pt}", 0.85)
                         elif self.shift_down and not self.autojam_mode and self.page not in ("SEQ", "LOCK") and pnum in (0, 1):
                             if pnum == 0:
                                 self.undo_action()
@@ -5954,6 +6117,17 @@ class StarfishApp:
                         press = max(0, min(127, value * 127 // n.ANALOG_MAX))
                         self.lib.mp_aftertouch(press)
 
+    def _active_play_mode(self):
+        if self.autojam_mode:
+            return "PAD"
+        if self.kb_mode:
+            return "KB"
+        if self.chord_mode:
+            return "CHORD"
+        if self.page == "SEQ":
+            return "STEP"
+        return "PAD"
+
     def update_leds(self, leds):
         n = self.n
         cw = ni_led_color(n, "LED_WHITE", 17)
@@ -5992,10 +6166,15 @@ class StarfishApp:
                     if led is not None:
                         leds[led] = n.led_byte(col, n.BRIGHT if lit else n.DIM)
         else:
+            pm = self._active_play_mode()
             for btn, pg in self.button_map.items():
-                led = n.LEDS.get(n.BUTTONS[btn])
+                bname = n.BUTTONS.get(btn)
+                led = n.LEDS.get(bname) if bname else None
                 if led is not None:
-                    leds[led] = n.led_byte(cw, n.BRIGHT if self.page == pg else n.DIM)
+                    if bname and bname.upper() == "STEP":
+                        leds[led] = n.led_byte(cs, n.BRIGHT) if pm == "STEP" else n.led_byte(cw, n.DIM)
+                    else:
+                        leds[led] = n.led_byte(cw, n.BRIGHT if self.page == pg else n.DIM)
         for btn, d_idx in self.vert_map.items():
             bname = n.BUTTONS.get(btn)
             led = n.LEDS.get(bname) if bname else None
@@ -6080,12 +6259,13 @@ class StarfishApp:
             led = n.LEDS[bname] if (bname and bname in n.LEDS) else None
             if led is not None:
                 leds[led] = n.led_byte(cp, n.BRIGHT) if now_led < self.save_flash_until else n.led_byte(cw, n.DIM)
-        # v15: CHORD, PERFORM, NOTES, PITCH, MOD strictly mutually exclusive; inactive = 0 (OFF)
+        # Play-mode LEDs strictly mutually exclusive: PAD_MODE, KEYBOARD, CHORD, STEP -> 1 BRIGHT, 3 DIM!
+        pm_active = self._active_play_mode()
         for b in self.chord_bits:
             bname = n.BUTTONS.get(b)
             led = n.LEDS[bname] if (bname and bname in n.LEDS) else None
             if led is not None:
-                leds[led] = n.led_byte(cv, n.BRIGHT) if self.chord_mode else 0
+                leds[led] = n.led_byte(cv, n.BRIGHT) if pm_active == "CHORD" else n.led_byte(cw, n.DIM)
         for b in self.perform_bits:
             bname = n.BUTTONS.get(b)
             led = n.LEDS[bname] if (bname and bname in n.LEDS) else None
@@ -6131,7 +6311,12 @@ class StarfishApp:
         # Safe `in` lookup (avoids falsy LED index 0!) + completely OFF (0) when not recording / off REC page
         rec_led = n.LEDS["REC"] if "REC" in n.LEDS else (n.LEDS["RECORD"] if "RECORD" in n.LEDS else None)
         if rec_led is not None:
-            leds[rec_led] = n.led_byte(cr, n.BRIGHT) if (self.recording or self.page == "REC") else 0
+            if self.recording or self.page == "REC":
+                leds[rec_led] = n.led_byte(cr, n.BRIGHT)
+            elif self.ideas_mode and self.ideas_rec_armed:
+                leds[rec_led] = n.led_byte(cr, n.BRIGHT if (int(now_led * 5.0) & 1) == 0 else n.DIM)
+            else:
+                leds[rec_led] = 0
         stop_led = n.LEDS["STOP"] if "STOP" in n.LEDS else None
         if stop_led is not None:
             leds[stop_led] = n.led_byte(cw, n.DIM if self.playing else n.BRIGHT)
@@ -6152,13 +6337,18 @@ class StarfishApp:
             led = n.LEDS[bname] if (bname and bname in n.LEDS) else None
             if led is not None:
                 leds[led] = n.led_byte(cs, n.BRIGHT) if self.fixed_vel else 0
-        # v17: PAD_MODE owns AUTO-JAM / EVOLVE (vibrant cyan/amber when active)
+        # 4 play-mode LEDs strictly mutually exclusive: exactly 1 BRIGHT, 3 DIM!
         pm_led = n.LEDS["PAD_MODE"] if "PAD_MODE" in n.LEDS else None
         if pm_led is not None:
-            leds[pm_led] = n.led_byte(cc if (self.autojam_phase & 1) == 0 else ca, n.BRIGHT) if self.autojam_mode else n.led_byte(cw, n.DIM)
+            if self.autojam_mode:
+                leds[pm_led] = n.led_byte(cc if (self.autojam_phase & 1) == 0 else ca, n.BRIGHT)
+            elif pm_active == "PAD":
+                leds[pm_led] = n.led_byte(cw, n.BRIGHT)
+            else:
+                leds[pm_led] = n.led_byte(cw, n.DIM)
         kb_led = n.LEDS["KEYBOARD"] if "KEYBOARD" in n.LEDS else None
         if kb_led is not None:
-            leds[kb_led] = n.led_byte(cc, n.BRIGHT) if self.kb_mode else n.led_byte(cw, n.DIM)
+            leds[kb_led] = n.led_byte(cc, n.BRIGHT) if pm_active == "KB" else n.led_byte(cw, n.DIM)
         for b in self.mixer_bits:
             bname = n.BUTTONS.get(b)
             led = n.LEDS[bname] if (bname and bname in n.LEDS) else None
@@ -6168,6 +6358,28 @@ class StarfishApp:
         play_bar = (cur_step // 16) & 3
         view_bar = int(self.ui.get("view_bar", 0)) & 3
         aj_nonpurple = (cc, cb, cp, ca, cs, cr)
+        # Lock-free active sounding MIDI note set so pads reflect playback notes live!
+        active_midis = set()
+        if hasattr(self.lib, "mp_get_active_notes"):
+            abuf = getattr(self, "_active_notes_buf", None)
+            if abuf is None:
+                abuf = (ctypes.c_uint32 * 4)()
+                self._active_notes_buf = abuf
+            try:
+                self.lib.mp_get_active_notes(abuf)
+                for w in range(4):
+                    bits = int(abuf[w])
+                    if bits:
+                        base_m = w << 5
+                        while bits:
+                            lsb = bits & -bits
+                            active_midis.add(base_m + (lsb.bit_length() - 1))
+                            bits ^= lsb
+            except Exception:
+                pass
+        pad_midis = [self._quantize_to_scale((4 + self.octave + 1) * 12 + WHITE_OFFSETS[i]) for i in range(16)]
+        visible_set = set(pad_midis)
+        unmatched_pcs = {m % 12 for m in active_midis if m not in visible_set}
         for pad in range(n.NUM_PADS):
             pnum = n.PAD_NUMBER[pad] - 1
             if self.autojam_mode:
@@ -6198,11 +6410,21 @@ class StarfishApp:
                     leds[n.LED_PAD + pad] = n.led_byte(cr if act == 2 else slot_col, n.BRIGHT)
             elif self.ideas_mode:
                 if self.shift_down:
-                    used = len(self.ideas_parts[pnum]["events"]) > 0
-                    is_sel = (pnum == self.ideas_sel_part)
+                    bank_base = 16 if self.ideas_sel_part >= 16 else 0
+                    pi_pad = bank_base + pnum
+                    used = len(self.ideas_parts[pi_pad]["events"]) > 0
+                    is_sel = (pi_pad == self.ideas_sel_part)
                     leds[n.LED_PAD + pad] = n.led_byte(cw if is_sel else (cp if used else cb), n.BRIGHT if (is_sel or used) else n.DIM)
                 else:
-                    leds[n.LED_PAD + pad] = n.led_byte(cr if (self.recording and self.pad_down[pad]) else cc, n.BRIGHT if self.pad_down[pad] else n.DIM)
+                    pm = pad_midis[pnum & 15]
+                    if self.pad_down[pad]:
+                        leds[n.LED_PAD + pad] = n.led_byte(cr if self.recording else cc, n.BRIGHT)
+                    elif pm in active_midis:
+                        leds[n.LED_PAD + pad] = n.led_byte(cp, n.BRIGHT)
+                    elif (pm % 12) in unmatched_pcs:
+                        leds[n.LED_PAD + pad] = n.led_byte(cp, n.DIM)
+                    else:
+                        leds[n.LED_PAD + pad] = n.led_byte(cc, n.DIM)
             elif self.perform_mode:
                 act = (self.perform_fx == pnum + 1) or (self.strip_scrub_idx == pnum)
                 leds[n.LED_PAD + pad] = n.led_byte(cw if act else cs, n.BRIGHT if act else n.DIM)
@@ -6210,11 +6432,32 @@ class StarfishApp:
                 is_bass = (pnum % 4) == 0
                 bc = ca if is_bass else cc
                 act = self.pad_down[pad] or (self.strip_scrub_idx == pnum)
-                leds[n.LED_PAD + pad] = n.led_byte(cw if act else bc, n.BRIGHT if act else n.DIM)
+                np_m = self.notes_pad_map.get(pnum)
+                if act:
+                    leds[n.LED_PAD + pad] = n.led_byte(cw, n.BRIGHT)
+                elif np_m is not None and np_m in active_midis:
+                    leds[n.LED_PAD + pad] = n.led_byte(cp, n.BRIGHT)
+                else:
+                    leds[n.LED_PAD + pad] = n.led_byte(bc, n.DIM)
             elif self.chord_mode:
-                leds[n.LED_PAD + pad] = n.led_byte(cw if self.pad_down[pad] else cv, n.BRIGHT if self.pad_down[pad] else n.DIM)
+                c_notes = self.chord_pad_notes.get(pnum)
+                c_sounding = bool(c_notes and any(cm in active_midis for cm in c_notes))
+                if self.pad_down[pad]:
+                    leds[n.LED_PAD + pad] = n.led_byte(cw, n.BRIGHT)
+                elif c_sounding or (pad_midis[pnum & 15] in active_midis):
+                    leds[n.LED_PAD + pad] = n.led_byte(cp, n.BRIGHT)
+                else:
+                    leds[n.LED_PAD + pad] = n.led_byte(cv, n.DIM)
             else:
-                leds[n.LED_PAD + pad] = n.led_byte(cr if (self.recording and self.pad_down[pad]) else cc, n.BRIGHT if self.pad_down[pad] else n.DIM)
+                pm = pad_midis[pnum & 15]
+                if self.pad_down[pad]:
+                    leds[n.LED_PAD + pad] = n.led_byte(cr if self.recording else cc, n.BRIGHT)
+                elif pm in active_midis:
+                    leds[n.LED_PAD + pad] = n.led_byte(cp, n.BRIGHT)
+                elif (pm % 12) in unmatched_pcs:
+                    leds[n.LED_PAD + pad] = n.led_byte(cp, n.DIM)
+                else:
+                    leds[n.LED_PAD + pad] = n.led_byte(cc, n.DIM)
 
     def fill_gfx_state(self, now, scope_buf):
         st = self.gfx_state
@@ -6608,28 +6851,30 @@ class StarfishApp:
             st.autojam_key_info = _cstr(info_s, 32)
         for si in range(4):
             st.autojam_stems[si] = float(max(0.0, min(1.0, self.autojam_stems[si])))
-        # v16: Save overwrite prompt + standalone IDEAS songwriting mode state
+        # v16/v17: Save overwrite prompt + standalone IDEAS songwriting mode (32 parts, 4 lanes, arm-REC) + MIDI LEDs
         st.save_confirm = 1 if self.save_confirm_open else 0
         st.ideas_mode = 1 if self.ideas_mode else 0
-        st.ideas_sel_part = int(self.ideas_sel_part) & 15
-        st.ideas_play_part = int(self.ideas_play_part) & 15
+        sp_idx = int(self.ideas_sel_part) % IDEAS_MAX_PARTS
+        pp_idx = int(self.ideas_play_part) % IDEAS_MAX_PARTS
+        st.ideas_sel_part = sp_idx
+        st.ideas_play_part = pp_idx
         st.ideas_play_mode = 1 if self.ideas_play_mode else 0
-        st.ideas_cfg_row = int(self.ideas_cfg_row) & 7
-        cur_ip = self.ideas_parts[self.ideas_sel_part % IDEAS_MAX_PARTS]
+        st.ideas_cfg_row = int(self.ideas_cfg_row) % 9
+        cur_ip = self.ideas_parts[sp_idx]
         st.ideas_drums_on = 1 if cur_ip.get("drums", 1) else 0
         tot_cb = self._ideas_total_chain_bars()
         st.ideas_total_bars = int(tot_cb)
         st.ideas_chain_len = min(IDEAS_MAX_CHAIN, len(self.ideas_chain))
         st.ideas_chain_pos = min(max(0, len(self.ideas_chain) - 1), int(self.ideas_chain_pos)) if self.ideas_chain else 0
-        for pi in range(16):
+        for pi in range(IDEAS_MAX_PARTS):
             pp = self.ideas_parts[pi]
             st.ideas_part_bars[pi] = int(pp["bars"])
             st.ideas_part_used[pi] = 1 if pp["events"] else 0
             st.ideas_part_type[pi] = int(pp["type"]) & 7
             st.ideas_part_events[pi] = len(pp["events"])
         for ci in range(32):
-            st.ideas_chain[ci] = int(self.ideas_chain[ci]) & 15 if ci < len(self.ideas_chain) else 0
-        play_ip = self.ideas_parts[self.ideas_play_part % IDEAS_MAX_PARTS]
+            st.ideas_chain[ci] = int(self.ideas_chain[ci]) % IDEAS_MAX_PARTS if ci < len(self.ideas_chain) else 0
+        play_ip = self.ideas_parts[pp_idx]
         p_bars = max(1, int(play_ip["bars"]))
         p_steps = p_bars * 16
         if self.playing and self.ideas_mode:
@@ -6649,6 +6894,11 @@ class StarfishApp:
             st.ideas_cur_beat = 1
         evts = cur_ip["events"]
         st.ideas_evt_count = len(evts)
+        lcounts = [0, 0, 0, 0]
+        for ev in evts:
+            lcounts[self._ideas_event_lane(ev)] += 1
+        for li in range(4):
+            st.ideas_lane_counts[li] = lcounts[li]
         sel_steps = max(16, int(cur_ip["bars"]) * 16)
         rcnt = min(48, len(evts))
         st.ideas_roll_cnt = rcnt
@@ -6656,8 +6906,14 @@ class StarfishApp:
             ev = evts[len(evts) - rcnt + ri]
             st.ideas_roll_x[ri] = max(0, min(100, int(round((float(ev[0]) / float(sel_steps)) * 100.0))))
             st.ideas_roll_y[ri] = max(0, min(100, int(round(((float(ev[1]) - 36.0) / 48.0) * 100.0))))
+            st.ideas_roll_lane[ri] = self._ideas_event_lane(ev)
         st.ideas_quant = int(self.ideas_quant) % 3
         st.ideas_rec_knobs = int(self.ideas_rec_knobs)
+        st.midi_in_pulse = max(0.0, min(1.0, 1.0 - (now - self.midi_in_t) / 0.22)) if self.midi_in_t > 0.0 else 0.0
+        st.midi_out_pulse = max(0.0, min(1.0, 1.0 - (now - self.midi_out_t) / 0.22)) if self.midi_out_t > 0.0 else 0.0
+        st.ideas_rec_armed = 1 if self.ideas_rec_armed else 0
+        st.ideas_part_bank = 1 if sp_idx >= 16 else 0
+        st.ideas_active_lane = int(self.ideas_active_lane) & 3
         return st
 
 
@@ -6768,8 +7024,8 @@ def main():
 
     nimh = load_demo()
     lib = ctypes.CDLL(so_path)
-    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 16:
-        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v16). Re-upload & rebuild via GitHub Actions.")
+    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 17:
+        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v17). Re-upload & rebuild via GitHub Actions.")
         sys.exit(1)
 
     lib.mp_set_gain.argtypes = (ctypes.c_float,)
@@ -6810,6 +7066,8 @@ def main():
     lib.mp_get_scope.argtypes = (ctypes.POINTER(ctypes.c_float),)
     if hasattr(lib, "mp_get_reactive"):
         lib.mp_get_reactive.argtypes = (ctypes.POINTER(ctypes.c_float),)
+    if hasattr(lib, "mp_get_active_notes"):
+        lib.mp_get_active_notes.argtypes = (ctypes.POINTER(ctypes.c_uint32),)
     if hasattr(lib, "mp_get_drum_levels"):
         lib.mp_get_drum_levels.argtypes = (ctypes.POINTER(ctypes.c_float),)
     lib.mp_stats.argtypes = (ctypes.POINTER(ctypes.c_uint32),)
@@ -6893,6 +7151,7 @@ def main():
         if err:
             say(f"AUDIO ERROR {err} (check STARFISH_ALSA_DEV, default plughw:0,0)")
 
+        zero_leds = bytes(nimh.NUM_LEDS)
         leds = bytearray(nimh.NUM_LEDS)
         sent = [None, None]
         sent_strip = None
@@ -6910,15 +7169,24 @@ def main():
         app.boot_until = app.boot_start + BOOT_SPLASH_SECS
         next_stats = app.boot_start + (args.stats or 1e9)
         frame_dt = 1.0 / TARGET_FPS
-        say(f"STARFISH native 45-FPS running. Hold FILE 1.5s or Ctrl-C to quit.")
+        next_frame = app.boot_start
+        say(f"STARFISH native {int(TARGET_FPS)}-FPS (2ms MIDI/tick loop) running. Hold FILE 1.5s or Ctrl-C to quit.")
 
         while not stop.is_set():
-            deadline = time.monotonic() + frame_dt
+            # Low-jitter 2ms wake slice so MIDI, ARP, PROG & IDEAS stay tight (<2ms) while screens render at TARGET_FPS!
+            tick_end = min(next_frame, time.monotonic() + 0.002)
             while True:
-                try:
-                    rep = reports.get(timeout=max(0.0, deadline - time.monotonic()))
-                except queue.Empty:
-                    break
+                rem = tick_end - time.monotonic()
+                if rem <= 0.0:
+                    try:
+                        rep = reports.get_nowait()
+                    except queue.Empty:
+                        break
+                else:
+                    try:
+                        rep = reports.get(timeout=rem)
+                    except queue.Empty:
+                        break
                 if isinstance(rep, OSError):
                     raise rep
                 app.on_report(rep)
@@ -6931,8 +7199,9 @@ def main():
                     app.on_midi_event(mev)
                 except Exception:
                     say("MIDI ERROR:\n" + traceback.format_exc())
-            if app.file_since is not None and not app.file_menu_open and time.monotonic() - app.file_since >= FILE_HOLD_SECS:
-                # v27: Open SYSTEM MENU cleanly without blocking ioctl on live fbdevs
+            now = time.monotonic()
+            app.tick_tracks(now)
+            if app.file_since is not None and not app.file_menu_open and now - app.file_since >= FILE_HOLD_SECS:
                 unblank_fb("/dev/fb0")
                 unblank_fb("/dev/fb1")
                 app.file_menu_open = True
@@ -6948,16 +7217,18 @@ def main():
             if app.shutdown_requested:
                 say("SHUTDOWN requested from SYSTEM MENU")
                 break
-            now = time.monotonic()
             if app.rec_hold_since is not None and not app.rec_hold_cleared and (now - app.rec_hold_since) >= 1.0:
                 app.rec_hold_cleared = True
                 app.recording = False
                 if app.rec_press_page == "IDEAS" or app.ideas_mode:
-                    part = app.ideas_parts[app.ideas_sel_part % IDEAS_MAX_PARTS]
-                    part["events"].clear()
-                    app.ideas_active_notes.clear()
-                    app._save_ideas()
-                    app.show_hud(f"PART {app.ideas_sel_part + 1:02d} CLEARED", 1.3)
+                    if app.shift_down:
+                        part = app.ideas_parts[app.ideas_sel_part % IDEAS_MAX_PARTS]
+                        part["events"].clear()
+                        app.ideas_active_notes.clear()
+                        app._save_ideas()
+                        app.show_hud(f"PART {app.ideas_sel_part + 1:02d} ALL CLEARED", 1.3)
+                    else:
+                        app.ideas_clear_lane()
                 elif app.rec_press_page == "SEQ" or app.page == "SEQ":
                     for v_i in range(8):
                         for s_i in range(64):
@@ -6969,7 +7240,9 @@ def main():
                     app.rec_events.clear()
                     app.rec_active_notes.clear()
                     app.show_hud("LOOP CLEARED", 1.4)
-            app.tick_tracks(now)
+            if now < next_frame:
+                continue
+            next_frame = max(next_frame + frame_dt, now + 0.002)
             lib.mp_get_scope(scope_buf)
             st = app.fill_gfx_state(now, scope_buf)
             lib.mp_gfx_render_left(lp, ls, lx, ly, lm, ctypes.byref(st))
@@ -6977,9 +7250,8 @@ def main():
             if fb_r:
                 lib.mp_gfx_render_right(rp, rs, rx, ry, rm, ctypes.byref(st))
                 fb_r.flush()
-            leds[:] = bytes(nimh.NUM_LEDS)
+            leds[:] = zero_leds
             app.update_leds(leds)
-            # Smart Strip 25-LED bar (uses real NUM_TOUCHSTRIP_LEDS attr!)
             sbytes_out = None
             try:
                 n_sled = int(getattr(nimh, "NUM_TOUCHSTRIP_LEDS", getattr(nimh, "NUM_STRIP_LEDS", 25)))
@@ -7014,6 +7286,7 @@ def main():
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         stop.set()
         lib.mp_audio_stop()
+        _flush_json_saves()
         if fb_l:
             clear_hw_fb(fb_l, lib)
         if fb_r:
