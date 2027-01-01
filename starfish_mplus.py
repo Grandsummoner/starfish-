@@ -1432,8 +1432,11 @@ class StarfishApp:
         self.chain_slots = []
         self.chain_pos = 0
         self.chain_last_bar = -1
+        self.chain_last_slot = -1
         self.chain_pressed_any = False
         self.last_chain_btn_t = 0.0
+        self.arp_latch_oct_shift = 0
+        self.arp_held_oct_shift = 0
         self.pitch_down = False
         self.mod_down = False
         self.strip_mode = 0   # 0=OFF, 1=PITCH, 2=MOD
@@ -1814,12 +1817,22 @@ class StarfishApp:
             "name": self.presets[self.preset_idx].get("name", "PATCH")[:22] if self.presets else "STARFISH",
         }
 
+    def _arp_latch_add_note(self, midi):
+        if self.latch_clear_next:
+            self.latch_notes = []
+            self.latch_clear_next = False
+            self.arp_latch_oct_shift = 0
+        ref_m = max(0, min(127, int(midi) - int(self.arp_latch_oct_shift) * 12))
+        if ref_m not in self.latch_notes:
+            self.latch_notes.append(ref_m)
+
     def restore_snapshot(self, snap, keep_latch=True):
         if not snap:
             return
         self._release_pad_synth_notes()
         old_latch = self.ui.get("arp_latch", 0)
         old_arp_on = self.ui.get("arp_on", 0)
+        old_oct_shift = int(self.arp_latch_oct_shift)
         for ks, val in snap.get("params", {}).items():
             try:
                 self.set_param(int(ks), float(val))
@@ -1829,9 +1842,10 @@ class StarfishApp:
         for k, v in snap.get("ui", {}).items():
             if k in self.ui and k not in skip_keys:
                 self.ui[k] = v
-        if keep_latch and old_arp_on and old_latch and "latch_notes" not in snap:
+        if keep_latch and old_arp_on and old_latch and not snap.get("latch_notes"):
             self.ui["arp_latch"] = 1
             self.ui["arp_on"] = 1
+            self.arp_latch_oct_shift = old_oct_shift
         self.bpm = float(snap.get("bpm", self.bpm))
         self.set_param(P_BPM, float(self.bpm))
         raw_oct = int(snap.get("octave", self.octave))
@@ -2215,11 +2229,7 @@ class StarfishApp:
                     self.ui["arp_on"] = 1
                     self.arp_next_t = now
                     self.show_hud("ARP + LATCH ACTIVE", 0.9)
-                if self.latch_clear_next:
-                    self.latch_notes = []
-                    self.latch_clear_next = False
-                if midi not in self.latch_notes:
-                    self.latch_notes.append(midi)
+                self._arp_latch_add_note(midi)
             if self.ideas_mode:
                 self._ideas_live_note_on(midi, vel)
             elif not self.ui["arp_on"]:
@@ -2646,6 +2656,7 @@ class StarfishApp:
         elif t_idx == 1:
             self.latch_notes.clear()
             self.latch_clear_next = False
+            self.arp_latch_oct_shift = 0
             self.ui["arp_on"] = 0
             self.ui["arp_latch"] = 0
             self._stop_arp_note()
@@ -2762,7 +2773,7 @@ class StarfishApp:
                 self.committed_snap = None
                 self.preset_idx = int(self.committed_preset_idx)
                 try:
-                    self.restore_snapshot(snap, keep_latch=False)
+                    self.restore_snapshot(snap, keep_latch=True)
                 except Exception as e:
                     self.log(f"browser revert err: {e}")
                 self.show_hud("PREVIEW CANCELLED", 0.9)
@@ -4262,6 +4273,7 @@ class StarfishApp:
         self.chain_holding = False
         self.chain_active = False
         self.chain_last_bar = -1
+        self.chain_last_slot = -1
         self.chain_pressed_any = False
         if had:
             self.show_hud(msg, 1.1)
@@ -4284,6 +4296,7 @@ class StarfishApp:
         self.chain_holding = False
         self.chain_active = False
         self.chain_last_bar = -1
+        self.chain_last_slot = -1
         self.lock_save_arm = -1
         dest = self.lock_prev_page if self.lock_prev_page and self.lock_prev_page != "LOCK" else "HOME"
         self.page = dest
@@ -4333,6 +4346,8 @@ class StarfishApp:
             self._stop_prog_notes()
             self.latch_notes.clear()
             self.latch_clear_next = False
+            self.arp_latch_oct_shift = 0
+            self.arp_held_oct_shift = 0
             self.held_notes.clear()
             self.arp_has_input = False
             self.pitch_bend = 0.0
@@ -4551,10 +4566,13 @@ class StarfishApp:
                 self.chain_last_bar = c_bar
                 self.chain_pos = c_bar % len(self.chain_slots)
                 sl = self.chain_slots[self.chain_pos]
-                snap = self.lock_mem.get(str(sl))
-                if snap:
-                    self.restore_snapshot(snap, keep_latch=True)
-                    self.ui["lock_slot"] = sl
+                # Skip redundant reload when the same slot repeats consecutively so live knob tweaks hold smoothly
+                if sl != self.chain_last_slot:
+                    self.chain_last_slot = sl
+                    snap = self.lock_mem.get(str(sl))
+                    if snap:
+                        self.restore_snapshot(snap, keep_latch=True)
+                        self.ui["lock_slot"] = sl
 
         # Release finished recorded loop notes
         if self.rec_playing_offs:
@@ -4616,10 +4634,14 @@ class StarfishApp:
         if self.arp_playing_note is not None and now >= self.arp_off_t:
             self._stop_arp_note()
 
+        if not self.held_notes:
+            self.arp_held_oct_shift = 0
+        src_is_prog = False
         src_notes = self.latch_notes if self.ui["arp_latch"] else self.held_notes
         if not src_notes and pstyle > 0 and prog_info["notes"] and pmode in (1, 2) and self.playing:
             p_oct_a = int(self.octave) * 12
             src_notes = [max(24, min(108, int(m) + p_oct_a)) for m in prog_info["notes"]]
+            src_is_prog = True
         self.arp_has_input = bool(src_notes)
 
         if not self.ui["arp_on"] or not src_notes:
@@ -4685,7 +4707,8 @@ class StarfishApp:
             rot = int(now / rp) % n
             idx = (self.arp_step_idx + rot) % n
 
-        note = max(24, min(108, pool[idx] + int(self.ui.get("arp_oct_off", 0)) * 12))
+        live_oct_off = 0 if src_is_prog else (int(self.arp_latch_oct_shift) if self.ui["arp_latch"] else int(self.arp_held_oct_shift))
+        note = max(24, min(108, pool[idx] + (int(self.ui.get("arp_oct_off", 0)) + live_oct_off) * 12))
         # Optional harmony snap to scale when in AUTO LEAD mode
         if pstyle > 0 and pmode == 2:
             note = self._quantize_to_scale(note)
@@ -4722,8 +4745,15 @@ class StarfishApp:
         idx = idx % len(self.presets)
         self.preset_idx = idx
         p = self.presets[idx]
-        # v19: Clean FULL reset of all per-preset overrides so previous patch never bleeds into the next!
-        self._stop_arp_note()
+        # v22: Preserve running/latched ARP seamlessly when switching presets or banks via 4D encoder
+        keep_live_arp = (not self.autojam_mode) and bool(self.ui.get("arp_on")) and (bool(self.ui.get("arp_latch")) or bool(self.held_notes))
+        was_arp_latch = 1 if self.ui.get("arp_latch") else 0
+        was_latch_notes = list(self.latch_notes) if keep_live_arp else []
+        was_latch_clear = bool(self.latch_clear_next) if keep_live_arp else False
+        was_arp_oct_shift = int(self.arp_latch_oct_shift) if keep_live_arp else 0
+        was_arp_next_t = float(self.arp_next_t)
+        if not keep_live_arp:
+            self._stop_arp_note()
         self.ui["lfo3_depth"] = 0.0
         self.ui["lfo3_rate"] = 1.0
         self.ui["lfo4_depth"] = 0.0
@@ -4757,8 +4787,10 @@ class StarfishApp:
         self.ui["punch"] = 20.0
         self.ui["glide"] = 0.0
         self.ui["swarm_depth"] = 0.0
-        self.latch_notes.clear()
-        self.latch_clear_next = False
+        if not keep_live_arp:
+            self.latch_notes.clear()
+            self.latch_clear_next = False
+            self.arp_latch_oct_shift = 0
         self.set_param(P_DRIVE, 0.0)
         self.set_param(P_PITCH_BEND, 0.0)
         self.pitch_bend = 0.0
@@ -4810,8 +4842,16 @@ class StarfishApp:
             self.ui["arp_on"] = 0
             self.ui["arp_latch"] = 0
             self.ui["gate_shape"] = 0
+            self.arp_latch_oct_shift = 0
             self.set_param(P_GATE_SHAPE, 0.0)
             self._aj_last_pushed = {}
+        elif keep_live_arp:
+            self.ui["arp_on"] = 1
+            self.ui["arp_latch"] = was_arp_latch
+            self.latch_notes = was_latch_notes
+            self.latch_clear_next = was_latch_clear
+            self.arp_latch_oct_shift = was_arp_oct_shift
+            self.arp_next_t = was_arp_next_t
         if not silent:
             tag = " [ARP]" if self.ui.get("arp_on") else ""
             self.show_hud(f"{p.get('name', f'PRESET {idx + 1}')}{tag}")
@@ -5748,7 +5788,7 @@ class StarfishApp:
                             self.show_hud("CANCELLED", 0.8)
                         continue
                     # v20: Any action/mode/page button cancels an uncommitted preset browser preview!
-                    if self.browser_open and ev not in ("VOLUME", "TEMPO", "SWING_BTN", "UNDO_BTN", "REDO_BTN", "PLAY", "STOP"):
+                    if self.browser_open and ev not in ("VOLUME", "TEMPO", "SWING_BTN", "UNDO_BTN", "REDO_BTN", "PLAY", "STOP", "LEFT", "RIGHT"):
                         self._cancel_browser_preview()
                     # On SAVE overwrite confirm prompt: 1=OVERWRITE, 2/STOP/SAVE=CANCEL
                     if self.page == "SAVE" and self.save_bank_x_only and self.save_confirm_open:
@@ -5792,6 +5832,7 @@ class StarfishApp:
                                     self.chain_slots = []
                                     self.chain_pos = 0
                                     self.chain_last_bar = -1
+                                    self.chain_last_slot = -1
                                 self.show_hud("CHAIN: TAP FILLED PADS", 1.3)
                         continue
                     # Ignore page-jump duplicates generated by BUTTON_1..4 while in LOCK mode
@@ -6153,6 +6194,7 @@ class StarfishApp:
                             self.prog_last_bar = -1
                             self.rec_last_beat_idx = -1
                             self.chain_last_bar = -1
+                            self.chain_last_slot = -1
                             if self.ideas_mode and self.ideas_rec_armed:
                                 self.ideas_rec_armed = False
                                 self.recording = True
@@ -6196,6 +6238,7 @@ class StarfishApp:
                         self.rec_last_beat_idx = -1
                         self.rec_cur_bar = 0
                         self.chain_last_bar = -1
+                        self.chain_last_slot = -1
                         self.chain_pos = 0
                         self.arp_step_idx = 0
                         self.rec_last_step = -1.0
@@ -6304,13 +6347,27 @@ class StarfishApp:
                             self.erase_down = True
                             self.erase_used_combo = False
                     elif ev == "LEFT":
-                        # Shift octave DOWN cleanly even while preset browser is open (never snap out!)
-                        self.octave = max(-3, self.octave - 1)
+                        # Shift octave DOWN cleanly even while preset browser or ARP is active
+                        new_oct = max(-3, self.octave - 1)
+                        d_oct = new_oct - self.octave
+                        self.octave = new_oct
+                        if d_oct != 0:
+                            if self.ui.get("arp_latch") and self.latch_notes:
+                                self.arp_latch_oct_shift = max(-4, min(4, int(self.arp_latch_oct_shift) + d_oct))
+                            elif self.held_notes:
+                                self.arp_held_oct_shift = max(-4, min(4, int(self.arp_held_oct_shift) + d_oct))
                         self.oct_flash_dir = -1
                         self.oct_flash_until = now_ev + 0.35
                         self.show_hud(f"OCT {self.octave:+d}", 0.8)
                     elif ev == "RIGHT":
-                        self.octave = min(3, self.octave + 1)
+                        new_oct = min(3, self.octave + 1)
+                        d_oct = new_oct - self.octave
+                        self.octave = new_oct
+                        if d_oct != 0:
+                            if self.ui.get("arp_latch") and self.latch_notes:
+                                self.arp_latch_oct_shift = max(-4, min(4, int(self.arp_latch_oct_shift) + d_oct))
+                            elif self.held_notes:
+                                self.arp_held_oct_shift = max(-4, min(4, int(self.arp_held_oct_shift) + d_oct))
                         self.oct_flash_dir = 1
                         self.oct_flash_until = now_ev + 0.35
                         self.show_hud(f"OCT {self.octave:+d}", 0.8)
@@ -6381,6 +6438,7 @@ class StarfishApp:
                     self.chain_active = True
                     self.chain_pos = 0
                     self.chain_last_bar = -1
+                    self.chain_last_slot = -1
                     self.show_hud(f"CHAIN RUN ({len(self.chain_slots)} SLOTS)", 1.2)
             # v13: Short-release REC when started from SEQ opens REC menu; long-hold cleared drums in place
             if ("REC" in self.btn_down) and ("REC" not in pressed):
@@ -6690,6 +6748,7 @@ class StarfishApp:
                                     if len(self.chain_slots) == 1:
                                         self.chain_pos = 0
                                         self.chain_last_bar = -1
+                                        self.chain_last_slot = -1
                                     self.show_hud(f"CHAIN +{pnum + 1} ({len(self.chain_slots)})", 0.9)
                                 else:
                                     self.show_hud(f"L{pnum + 1:02d} EMPTY", 0.8)
@@ -6734,14 +6793,15 @@ class StarfishApp:
                                 if self.latch_clear_next:
                                     self.latch_notes = []
                                     self.latch_clear_next = False
+                                    self.arp_latch_oct_shift = 0
                             now_ch = time.monotonic()
                             if self.ideas_mode and self.ideas_rec_armed and not self.playing:
                                 self._ideas_arm_trigger(now_ch)
                             for cm in notes:
                                 if cm not in self.held_notes:
                                     self.held_notes.append(cm)
-                                if self.ui["arp_latch"] and cm not in self.latch_notes:
-                                    self.latch_notes.append(cm)
+                                if self.ui["arp_latch"]:
+                                    self._arp_latch_add_note(cm)
                                 if self.ideas_mode and self.recording and self.playing:
                                     self._ideas_note_on(cm, vel, now_ch)
                                 elif self.recording and self.playing:
@@ -6786,11 +6846,7 @@ class StarfishApp:
                                         if not self.ui["arp_on"]:
                                             self.ui["arp_on"] = 1
                                             self.arp_next_t = now_n
-                                        if self.latch_clear_next:
-                                            self.latch_notes = []
-                                            self.latch_clear_next = False
-                                        if nm not in self.latch_notes:
-                                            self.latch_notes.append(nm)
+                                        self._arp_latch_add_note(nm)
                                     if self.ideas_mode:
                                         if off_s <= 0.001:
                                             self._ideas_live_note_on(nm, nv)
@@ -6822,11 +6878,7 @@ class StarfishApp:
                                         self.ui["arp_on"] = 1
                                         self.arp_next_t = time.monotonic()
                                         self.show_hud("ARP + LATCH ACTIVE", 0.9)
-                                    if self.latch_clear_next:
-                                        self.latch_notes = []
-                                        self.latch_clear_next = False
-                                    if midi not in self.latch_notes:
-                                        self.latch_notes.append(midi)
+                                    self._arp_latch_add_note(midi)
                                 if self.ideas_mode:
                                     self._ideas_live_note_on(midi, vel)
                                 elif not self.ui["arp_on"]:
@@ -6933,6 +6985,7 @@ class StarfishApp:
         cr = ni_led_color(n, "LED_RED", 1)
         cv = ni_led_color(n, "LED_PURPLE", 14)
         ca = ni_led_color(n, "LED_YELLOW", 5)
+        now_led = time.monotonic()
         if self.file_menu_open:
             btn_cols = (
                 ("BUTTON_1", cc, True),
@@ -7010,7 +7063,6 @@ class StarfishApp:
                 else:
                     # v21: Completely OFF outside SEQ & NOTES modes!
                     leds[led] = 0
-        now_led = time.monotonic()
         # v19: GROUP A-D green/red mutes, AND on FX page glow/pulse active FX target (A=CYAN, B=ORANGE, C=GREEN)!
         fx_tgt_cols = (cc, cs, cp)
         fx_pulse = n.BRIGHT if (int(now_led * 4.5) & 1) == 0 else n.DIM
