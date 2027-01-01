@@ -269,7 +269,19 @@ typedef struct {
     /* v22: Standalone SAMPLE mode (SAMPLING / GROUP G) */
     uint8_t sample_mode;           /* 1=SAMPLE mode active */
     uint8_t sample_drums_on;       /* 1=optional GROUP D drums active */
-    uint8_t sample_pad[2];         /* explicit 4-byte tail alignment */
+    uint8_t sample_sub;            /* 0=PLUGIN, 1=GRANULAR, 2=RESAMPLE, 3=SAMPLE */
+    uint8_t ideas_browser_open;    /* 1=4D PUSH bank/preset browser open in IDEAS mode */
+    /* v23: IDEAS Shift multi-select, visual note lengths, K7 SC duck, SAMPLE plugin 16-pad browser */
+    uint8_t ideas_edit_sel_a;      /* range select start index (when ideas_edit_note == -2) */
+    uint8_t ideas_edit_sel_b;      /* range select end index */
+    uint8_t ideas_track_sc;        /* 0..100 sidechain duck depth for Edit K7 */
+    uint8_t sample_plugin_cnt;     /* 0..16 real SD plugins mapped across pads 1..16 */
+    uint8_t sample_plugin_sel;     /* 0..15 active pad/plugin index */
+    uint8_t v23_pad[3];            /* explicit 4-byte alignment */
+    uint8_t ideas_roll_len10[48];  /* duration * 10 (1..255) for real-time gate bar widths */
+    uint8_t ideas_roll_sel[48];    /* 1=selected in Edit Mode (single, Shift-range, or ALL) */
+    char    sample_plugin_names[16][16];
+    char    sample_scan_path[48];
 } StarfishGfxState;
 
 /* Pitch-black OLED-grade high-contrast palette for Maschine+ IPS LCD */
@@ -5717,30 +5729,34 @@ static void draw_ideas_left(uint32_t *fb, const StarfishGfxState *st) {
                 float ny = (float)st->ideas_roll_y[i] / 100.0f;
                 int px = rx + 6 + (int)(nx * (rw - 18));
                 int py = ry + rh - 10 - (int)(ny * (rh - 20));
-                int nw = (pbars <= 2) ? 10 : (pbars <= 4 ? 7 : 5);
+                float len_steps = (float)(st->ideas_roll_len10[i] > 0 ? st->ideas_roll_len10[i] : 10) / 10.0f;
+                float tot_steps = (float)(pbars * 16);
+                int nw = (int)roundf((len_steps / fmaxf(16.0f, tot_steps)) * (float)(rw - 18));
+                if (nw < 5) nw = 5;
+                if (px + nw > rx + rw - 4) nw = (rx + rw - 4) - px;
+                if (nw < 3) nw = 3;
+                int is_sel = (edit_on && st->ideas_roll_sel[i] != 0);
                 uint32_t nc = IDEAS_LANE_COL[ln];
                 if (ln == alane) {
-                    fb_rrect(fb, px, py, nw, 6, 1.5f, is_mut ? dim_c(nc, 0.35f) : nc, 0.96f);
-                    if (!is_mut) fb_rect(fb, px + 1, py + 1, nw - 2, 2, 0xFFFFFFu);
+                    if (is_sel) {
+                        fb_glow(fb, (float)(px + nw / 2), (float)(py + 3), 9.0f, C_AMBER, 0.36f);
+                        fb_rrect(fb, px, py, nw, 7, 1.5f, 0xF59E0Bu, 1.0f);
+                        fb_rrect_border(fb, px - 1, py - 1, nw + 2, 9, 2.0f, 1.3f, 0xFEF08Au, 1.0f);
+                        if (nw > 4) fb_rect(fb, px + 1, py + 1, nw - 2, 2, 0xFFFFFFu);
+                    } else {
+                        fb_rrect(fb, px, py, nw, 6, 1.5f, is_mut ? dim_c(nc, 0.35f) : nc, 0.96f);
+                        if (!is_mut && nw > 3) fb_rect(fb, px + 1, py + 1, nw - 2, 2, 0xFFFFFFu);
+                    }
                 } else {
                     fb_rrect(fb, px, py, nw, 5, 1.5f, is_mut ? 0x1E293Bu : dim_c(nc, 0.32f), is_mut ? 0.38f : 0.62f);
                 }
             }
         }
     }
-    /* Highlight single selected note (or all indicator) + 4D hint in EDIT mode */
+    /* Highlight hint banner in EDIT mode (Shift+4D multi-select + ALL supported) */
     if (edit_on) {
-        fb_rrect(fb, rx + 6, ry + 3, rw - 12, 13, 2.0f, 0x261604u, 0.88f);
-        fb_text_center(fb, rx + rw / 2, ry + 6, "4D TURN:SEL  L/R:MOVE  U/D:XPOSE  PUSH:ALL/1", 0xFDE68Au, 1);
-        if (st->ideas_edit_note >= 0) {
-            float snx = (float)st->ideas_edit_sel_x / 100.0f;
-            float sny = (float)st->ideas_edit_sel_y / 100.0f;
-            int sx = rx + 6 + (int)(snx * (rw - 18));
-            int sy = ry + rh - 10 - (int)(sny * (rh - 20));
-            int nw = (pbars <= 2) ? 10 : (pbars <= 4 ? 7 : 5);
-            fb_glow(fb, (float)(sx + nw / 2), (float)(sy + 3), 10.0f, C_AMBER, 0.55f);
-            fb_rrect_border(fb, sx - 2, sy - 2, nw + 4, 10, 2.0f, 1.5f, 0xFDE68Au, 1.0f);
-        }
+        fb_rrect(fb, rx + 6, ry + 3, rw - 12, 13, 2.0f, 0x261604u, 0.90f);
+        fb_text_center(fb, rx + rw / 2, ry + 6, "4D TURN:SEL  SHFT+TURN:MULTI  L/R:MOVE  U/D:XPOSE", 0xFDE68Au, 1);
     }
     if (play_on && pp == sp) {
         int plx = rx + 6 + (int)(prog * (rw - 12));
@@ -5803,7 +5819,8 @@ static void draw_ideas_left(uint32_t *fb, const StarfishGfxState *st) {
     if (edit_on) {
         k14_lbl[0] = "K1 TRACK"; snprintf(k14_val[0], 20, "%d:%s", alane + 1, IDEAS_LANE_NM[alane]); k14_col[0] = lac;
         k14_lbl[1] = "K2 SELECT";
-        if (st->ideas_edit_note < 0) snprintf(k14_val[1], 20, "ALL (%d)", slot_cnt);
+        if (st->ideas_edit_note == -1) snprintf(k14_val[1], 20, "ALL (%d)", slot_cnt);
+        else if (st->ideas_edit_note == -2) snprintf(k14_val[1], 20, "#%d-%d/%d", (int)st->ideas_edit_sel_a + 1, (int)st->ideas_edit_sel_b + 1, slot_cnt > 0 ? slot_cnt : 1);
         else snprintf(k14_val[1], 20, "#%d/%d", (int)st->ideas_edit_note + 1, slot_cnt > 0 ? slot_cnt : 1);
         k14_col[1] = C_AMBER;
         k14_lbl[2] = "K3 LEN"; snprintf(k14_val[2], 20, "%.1f STP", (float)st->ideas_edit_len10 / 10.0f); k14_col[2] = C_GREEN;
@@ -5880,6 +5897,22 @@ static void draw_ideas_left(uint32_t *fb, const StarfishGfxState *st) {
         }
 
         fb_text_center(fb, SF_W / 2, my + mh - 15, "4D L/R:PICK  PUSH/ERASE:OK  STOP:CANCEL", C_SEC, 1);
+    }
+
+    if (st->ideas_browser_open) {
+        int mx = 48, my = 66, mw = SF_W - 96, mh = 122;
+        fb_glow(fb, SF_W * 0.5f, my + mh * 0.5f, 105.0f, lac, 0.24f);
+        fb_rrect(fb, mx, my, mw, mh, 6.0f, 0x050B16u, 0.98f);
+        fb_rrect_border(fb, mx, my, mw, mh, 6.0f, 2.0f, lac, 1.0f);
+        char bhdr[48];
+        snprintf(bhdr, sizeof(bhdr), "T%d:%s  PRESET BROWSER", alane + 1, IDEAS_LANE_NM[alane]);
+        fb_text_center(fb, SF_W / 2, my + 12, bhdr, lac, 1);
+        fb_rrect(fb, mx + 20, my + 32, mw - 40, 44, 4.0f, 0x0B1528u, 1.0f);
+        fb_rrect_border(fb, mx + 20, my + 32, mw - 40, 44, 4.0f, 1.4f, C_WHITE, 0.95f);
+        const char *pnm = st->ideas_part_preset[0] ? st->ideas_part_preset : (st->ideas_inst_names[alane][0] ? st->ideas_inst_names[alane] : "SYNTH");
+        fb_text_center(fb, SF_W / 2, my + 46, pnm, C_WHITE, 2);
+        fb_text_center(fb, SF_W / 2, my + 88, "4D TURN: PRESET   L/R/U/D: BANK", C_CYAN, 1);
+        fb_text_center(fb, SF_W / 2, my + 104, "4D PUSH: SELECT & CLOSE   STOP: DONE", C_SEC, 1);
     }
 }
 
@@ -5967,10 +6000,15 @@ static void draw_ideas_right(uint32_t *fb, const StarfishGfxState *st) {
         else snprintf(cnt_s, sizeof(cnt_s), "--");
         fb_text_right(fb, lx + lw - 42, sy + 8, cnt_s, ncnt > 0 ? (is_mut ? 0x64748Bu : C_WHITE) : 0x334155u, 1);
 
-        /* Mute / Live indicator button */
+        /* Mute / Live / OFF indicator button (erased empty muted tracks show OFF clearly) */
         int mx = lx + lw - 36, my = sy + 4, mw = 26, mh = 16;
-        fb_rrect(fb, mx, my, mw, mh, 2.5f, is_mut ? 0x7F1D1Du : (ncnt > 0 ? 0x064E3Bu : 0x1E293Bu), 1.0f);
-        fb_text_center(fb, mx + mw / 2, my + 4, is_mut ? "M" : "ON", is_mut ? 0xFCA5A5u : (ncnt > 0 ? 0x6EE7B7u : 0x94A3B8u), 1);
+        if (is_mut && ncnt == 0) {
+            fb_rrect(fb, mx, my, mw, mh, 2.5f, 0x1E293Bu, 1.0f);
+            fb_text_center(fb, mx + mw / 2, my + 4, "OFF", 0x94A3B8u, 1);
+        } else {
+            fb_rrect(fb, mx, my, mw, mh, 2.5f, is_mut ? 0x7F1D1Du : (ncnt > 0 ? 0x064E3Bu : 0x1E293Bu), 1.0f);
+            fb_text_center(fb, mx + mw / 2, my + 4, is_mut ? "M" : "ON", is_mut ? 0xFCA5A5u : (ncnt > 0 ? 0x6EE7B7u : 0x94A3B8u), 1);
+        }
     }
 
     /* RIGHT TOP: Compact 6-row Part / Overdub / Song Controls (rows 8..13) */
@@ -6049,7 +6087,7 @@ static void draw_ideas_right(uint32_t *fb, const StarfishGfxState *st) {
         else snprintf(k58_val[0], 20, "%d Hz", fc);
         k58_col[0] = C_CYAN;
         k58_lbl[1] = "K6 RES"; snprintf(k58_val[1], 20, "%d%%", (int)st->ideas_track_res); k58_col[1] = C_PURPLE;
-        k58_lbl[2] = "K7 VOL"; snprintf(k58_val[2], 20, "%d%%", (int)st->ideas_track_vol); k58_col[2] = C_GREEN;
+        k58_lbl[2] = "K7 SC DUCK"; snprintf(k58_val[2], 20, "%d%%", (int)st->ideas_track_sc); k58_col[2] = C_PURPLE;
         int pv = (int)st->ideas_track_pan - 50;
         k58_lbl[3] = "K8 PAN";
         if (pv == 0) snprintf(k58_val[3], 20, "CENTER");
@@ -6058,7 +6096,7 @@ static void draw_ideas_right(uint32_t *fb, const StarfishGfxState *st) {
     } else {
         k58_lbl[0] = "K5 LOOP"; snprintf(k58_val[0], 20, "%s", st->ideas_loop_on ? "ON" : "OFF"); k58_col[0] = st->ideas_loop_on ? C_GREEN : C_SEC;
         k58_lbl[1] = "K6 METRO"; snprintf(k58_val[1], 20, "%s", st->ideas_metro_on ? "ON" : "OFF"); k58_col[1] = st->ideas_metro_on ? C_AMBER : C_SEC;
-        k58_lbl[2] = "K7 LEN"; snprintf(k58_val[2], 20, "%.1f STP", (float)st->ideas_edit_len10 / 10.0f); k58_col[2] = C_CYAN;
+        k58_lbl[2] = "K7 VOL"; snprintf(k58_val[2], 20, "%d%%", (int)st->ideas_track_vol); k58_col[2] = C_GREEN;
         int xp = (int)st->ideas_xpose;
         k58_lbl[3] = "K8 XPOSE"; snprintf(k58_val[3], 20, "%+d ST", xp); k58_col[3] = xp == 0 ? C_WHITE : C_PURPLE;
     }
@@ -6075,111 +6113,172 @@ static void draw_ideas_right(uint32_t *fb, const StarfishGfxState *st) {
 
 static void draw_sample_left(uint32_t *fb, const StarfishGfxState *st) {
     float t = st->t;
+    int sub = st->sample_sub & 3;
     int drm_on = (st->sample_drums_on != 0);
+    static const char *const SUB_TABS[4] = { "1:PLUGIN", "2:GRANUL", "3:RESAMP", "4:SAMPLE" };
+    const uint32_t SUB_COL[4] = { C_AMBER, C_PURPLE, C_CYAN, C_MINT };
+    uint32_t ac = SUB_COL[sub];
     fb_clear(fb, 0x020509u);
 
-    /* Header bar */
-    fb_rrect(fb, 6, 4, SF_W - 12, 26, 3.5f, 0x07121Bu, 0.96f);
-    fb_rrect_border(fb, 6, 4, SF_W - 12, 26, 3.5f, 1.0f, C_MINT, 0.92f);
-    fb_text(fb, 14, 12, "SAMPLE MODE  |  GRP G", C_MINT, 1);
-    fb_rrect(fb, 198, 9, 76, 16, 2.5f, 0x064E3Bu, 1.0f);
-    fb_text_center(fb, 236, 13, "STANDBY", 0xA7F3D0u, 1);
-    fb_rrect(fb, 282, 9, 98, 16, 2.5f, drm_on ? 0x064E3Bu : 0x260E14u, 1.0f);
-    fb_rrect_border(fb, 282, 9, 98, 16, 2.5f, 1.0f, drm_on ? C_GREEN : 0x7F1D1Du, 0.9f);
-    fb_text_center(fb, 331, 13, drm_on ? "GRP D: ON" : "GRP D: OFF", drm_on ? 0xA7F3D0u : 0xFCA5A5u, 1);
-    fb_text_right(fb, SF_W - 14, 12, "V1 SHELL", 0x64748Bu, 1);
-
-    /* Capture oscilloscope / waveform bay */
-    int wx = 10, wy = 38, ww = SF_W - 20, wh = 122;
-    fb_rrect(fb, wx, wy, ww, wh, 5.0f, 0x040912u, 0.98f);
-    fb_rrect_border(fb, wx, wy, ww, wh, 5.0f, 1.2f, dim_c(C_MINT, 0.55f), 0.95f);
-    for (int g = 1; g < 4; g++) {
-        fb_rect(fb, wx + 4, wy + (wh * g) / 4, ww - 8, 1, 0x0F1C2Eu);
-    }
-    for (int g = 1; g < 8; g++) {
-        fb_rect(fb, wx + (ww * g) / 8, wy + 4, 1, wh - 8, 0x0F1C2Eu);
-    }
-    /* Gentle standby input line */
-    int mid_y = wy + wh / 2;
-    float amp = 4.0f + clamp01(st->peak) * 34.0f;
-    for (int x = 0; x < ww - 16; x += 2) {
-        float u = (float)x / (float)(ww - 16);
-        float wv = sinf(u * 18.0f + t * 2.4f) * sinf(u * 3.14159f) * amp;
-        int py = mid_y + (int)wv;
-        fb_rect(fb, wx + 8 + x, py, 2, 2, st->peak > 0.04f ? C_MINT : 0x1E3A4Au);
-    }
-    fb_text_center(fb, wx + ww / 2, wy + 12, "AUDIO CAPTURE BUFFER  -  READY", 0x94A3B8u, 1);
-    fb_text_center(fb, wx + ww / 2, wy + wh - 18, "EXT / USB AUDIO  |  INTERNAL RESAMPLE  |  48 KHZ", 0x475569u, 1);
-
-    /* 4 quick source / module cards */
-    static const char *const S_NM[4] = { "LINE / USB IN", "RESAMPLE", "SD PLUGINS", "GRANULAR" };
-    static const char *const S_SUB[4] = { "EXT RECORD", "INTERNAL", "NATIVE M+", "TEXTURE ENG" };
-    const uint32_t S_COL[4] = { C_MINT, C_CYAN, C_AMBER, C_PURPLE };
-    int cw = (SF_W - 32) / 4, cy = 170, ch = 58;
+    /* Top 4 exclusive sub-mode tabs matching top physical buttons 1..4 */
+    int tw = (SF_W - 24) / 4;
     for (int i = 0; i < 4; i++) {
-        int cx = 10 + i * (cw + 4);
-        fb_rrect(fb, cx, cy, cw, ch, 4.0f, 0x07101Cu, 0.96f);
-        fb_rrect_border(fb, cx, cy, cw, ch, 4.0f, 1.0f, dim_c(S_COL[i], 0.65f), 0.92f);
-        fb_rect(fb, cx + 6, cy + 5, cw - 12, 2, S_COL[i]);
-        fb_text_center(fb, cx + cw / 2, cy + 16, S_NM[i], C_WHITE, 1);
-        fb_text_center(fb, cx + cw / 2, cy + 31, S_SUB[i], S_COL[i], 1);
-        fb_text_center(fb, cx + cw / 2, cy + 44, "PLANNED", 0x475569u, 1);
+        int tx = 6 + i * (tw + 4);
+        int is_on = (i == sub);
+        fb_rrect(fb, tx, 4, tw, 22, 3.0f, is_on ? dim_c(SUB_COL[i], 0.34f) : 0x080F1Au, 1.0f);
+        fb_rrect_border(fb, tx, 4, tw, 22, 3.0f, is_on ? 1.4f : 0.8f, is_on ? SUB_COL[i] : 0x263348u, 0.95f);
+        fb_text_center(fb, tx + tw / 2, 11, SUB_TABS[i], is_on ? C_WHITE : 0x64748Bu, 1);
     }
 
-    /* Footer */
-    fb_rrect(fb, 10, SF_H - 30, SF_W - 20, 22, 3.0f, 0x060D18u, 0.95f);
-    fb_rrect_border(fb, 10, SF_H - 30, SF_W - 20, 22, 3.0f, 0.9f, 0x1E293Bu, 0.95f);
-    fb_text_center(fb, SF_W / 2, SF_H - 22, "SAMPLING / GRP G: EXIT   |   GRP D: OPTIONAL DRUMS", C_SEC, 1);
+    if (sub == 0) {
+        /* 1. NI Native Plugin SD Scanner mapped across 16 pads */
+        int pcnt = st->sample_plugin_cnt;
+        if (pcnt > 16) pcnt = 16;
+        int psel = st->sample_plugin_sel & 15;
+        fb_rrect(fb, 10, 32, SF_W - 20, 22, 3.5f, 0x07121Bu, 0.96f);
+        fb_rrect_border(fb, 10, 32, SF_W - 20, 22, 3.5f, 1.0f, dim_c(C_AMBER, 0.65f), 0.92f);
+        char hdr[48];
+        snprintf(hdr, sizeof(hdr), "NI NATIVE PLUGINS (SD)  |  %d/16 FOUND", pcnt);
+        fb_text(fb, 18, 39, hdr, C_AMBER, 1);
+        fb_text_right(fb, SF_W - 18, 39, drm_on ? "DRM ON" : "DRM OFF", drm_on ? C_GREEN : 0x64748Bu, 1);
+
+        int gx = 10, gy = 60, gw = SF_W - 20, gh = 176;
+        int pw = (gw - 18) / 4, ph = (gh - 18) / 4;
+        for (int row = 0; row < 4; row++) {
+            for (int col = 0; col < 4; col++) {
+                int pnum = (3 - row) * 4 + col; /* Pad 1 bottom-left .. Pad 16 top-right */
+                int px = gx + 3 + col * (pw + 4);
+                int py = gy + 3 + row * (ph + 4);
+                int has_p = (pnum < pcnt);
+                int is_s = (pnum == psel && has_p);
+                uint32_t bg = is_s ? 0x452A08u : (has_p ? 0x161E2Eu : 0x070B12u);
+                uint32_t bd = is_s ? C_AMBER : (has_p ? dim_c(C_AMBER, 0.55f) : 0x182234u);
+                fb_rrect(fb, px, py, pw, ph, 3.5f, bg, 1.0f);
+                fb_rrect_border(fb, px, py, pw, ph, 3.5f, is_s ? 1.5f : 0.9f, bd, 0.96f);
+                char pbadge[8];
+                snprintf(pbadge, sizeof(pbadge), "P%d", pnum + 1);
+                fb_text(fb, px + 5, py + 4, pbadge, is_s ? C_AMBER : (has_p ? 0x94A3B8u : 0x334155u), 1);
+                if (has_p) {
+                    char nm[16];
+                    snprintf(nm, sizeof(nm), "%.12s", st->sample_plugin_names[pnum]);
+                    fb_text_center(fb, px + pw / 2, py + ph / 2 + 4, nm, C_WHITE, 1);
+                } else {
+                    fb_text_center(fb, px + pw / 2, py + ph / 2 + 4, "--", 0x263348u, 1);
+                }
+            }
+        }
+        if (pcnt == 0) {
+            fb_rrect(fb, 56, 114, SF_W - 112, 62, 5.0f, 0x050A14u, 0.96f);
+            fb_rrect_border(fb, 56, 114, SF_W - 112, 62, 5.0f, 1.4f, C_AMBER, 0.95f);
+            fb_text_center(fb, SF_W / 2, 128, "NO NI PLUGINS DETECTED ON SD", C_AMBER, 1);
+            fb_text_center(fb, SF_W / 2, 146, st->sample_scan_path[0] ? st->sample_scan_path : "/sdcard/Native Instruments", C_SEC, 1);
+            fb_text_center(fb, SF_W / 2, 160, "PRESS 4D PUSH TO RESCAN", 0x64748Bu, 1);
+        }
+    } else {
+        /* Sub-modes 2..4 clean standby shells */
+        static const char *const S_TIT[4] = { "PLUGIN", "GRANULAR CLOUD", "INTERNAL RESAMPLE", "EXTERNAL / USB SAMPLE" };
+        static const char *const S_DSC[4] = {
+            "",
+            "Freeze buffer, grain size, density & pitch scatter",
+            "Capture live Starfish A/B/C/D mix internally (48 kHz)",
+            "Record line-in, mic, or USB audio interface to pad"
+        };
+        int wx = 10, wy = 34, ww = SF_W - 20, wh = 198;
+        fb_rrect(fb, wx, wy, ww, wh, 5.0f, 0x040912u, 0.98f);
+        fb_rrect_border(fb, wx, wy, ww, wh, 5.0f, 1.2f, dim_c(ac, 0.65f), 0.95f);
+        for (int g = 1; g < 4; g++) fb_rect(fb, wx + 4, wy + (wh * g) / 4, ww - 8, 1, 0x0F1C2Eu);
+        int mid_y = wy + wh / 2;
+        float amp = 5.0f + clamp01(st->peak) * 38.0f;
+        for (int x = 0; x < ww - 16; x += 2) {
+            float u = (float)x / (float)(ww - 16);
+            float wv = sinf(u * 18.0f + t * 2.4f) * sinf(u * 3.14159f) * amp;
+            fb_rect(fb, wx + 8 + x, mid_y + (int)wv, 2, 2, st->peak > 0.04f ? ac : dim_c(ac, 0.35f));
+        }
+        fb_text_center(fb, wx + ww / 2, wy + 20, S_TIT[sub], ac, 2);
+        fb_text_center(fb, wx + ww / 2, wy + wh - 42, S_DSC[sub], C_WHITE, 1);
+        fb_text_center(fb, wx + ww / 2, wy + wh - 22, "STANDBY SHELL  -  READY FOR NEXT BUILD", 0x64748Bu, 1);
+    }
+
+    fb_rrect(fb, 10, SF_H - 28, SF_W - 20, 22, 3.0f, 0x060D18u, 0.95f);
+    fb_rrect_border(fb, 10, SF_H - 28, SF_W - 20, 22, 3.0f, 0.9f, 0x1E293Bu, 0.95f);
+    fb_text_center(fb, SF_W / 2, SF_H - 20, "TOP 1-4: SUBMODE (LOCKED)  |  GRP G/SAMPLING: EXIT", C_SEC, 1);
 }
 
 static void draw_sample_right(uint32_t *fb, const StarfishGfxState *st) {
+    int sub = st->sample_sub & 3;
+    const uint32_t SUB_COL[4] = { C_AMBER, C_PURPLE, C_CYAN, C_MINT };
+    uint32_t ac = SUB_COL[sub];
     fb_clear(fb, 0x020509u);
-    fb_rrect(fb, 6, 4, SF_W - 12, 26, 3.5f, 0x07121Bu, 0.96f);
-    fb_rrect_border(fb, 6, 4, SF_W - 12, 26, 3.5f, 1.0f, C_MINT, 0.92f);
-    fb_text(fb, 14, 12, "SAMPLE RACK  |  STANDALONE HOST", C_MINT, 1);
-    fb_text_right(fb, SF_W - 14, 12, st->playing ? "DRUMS LIVE" : "IDLE", st->playing ? C_GREEN : C_SEC, 1);
+    fb_rrect(fb, 6, 4, SF_W - 12, 24, 3.5f, 0x07121Bu, 0.96f);
+    fb_rrect_border(fb, 6, 4, SF_W - 12, 24, 3.5f, 1.0f, ac, 0.92f);
+    fb_text(fb, 14, 11, "SAMPLE RACK  |  STANDALONE HOST", ac, 1);
+    fb_text_right(fb, SF_W - 14, 11, st->playing ? "DRUMS LIVE" : "IDLE", st->playing ? C_GREEN : C_SEC, 1);
 
     /* Live L/R monitor bar */
-    fb_rrect(fb, 10, 38, SF_W - 20, 26, 4.0f, 0x060D18u, 0.96f);
-    fb_rrect_border(fb, 10, 38, SF_W - 20, 26, 4.0f, 1.0f, C_BORDER, 0.9f);
-    fb_text(fb, 18, 47, "MON L/R", C_SEC, 1);
-    draw_vu_meter(fb, 78, 45, SF_W - 150, 12, st->peak_l, st->peak_r, st->lim_gr);
-    fb_text_right(fb, SF_W - 18, 47, st->sample_drums_on ? "DRM ON" : "DRM OFF", st->sample_drums_on ? C_GREEN : 0x64748Bu, 1);
+    fb_rrect(fb, 10, 34, SF_W - 20, 26, 4.0f, 0x060D18u, 0.96f);
+    fb_rrect_border(fb, 10, 34, SF_W - 20, 26, 4.0f, 1.0f, C_BORDER, 0.9f);
+    fb_text(fb, 18, 43, "MON L/R", C_SEC, 1);
+    draw_vu_meter(fb, 78, 41, SF_W - 150, 12, st->peak_l, st->peak_r, st->lim_gr);
+    fb_text_right(fb, SF_W - 18, 43, st->sample_drums_on ? "DRM ON" : "DRM OFF", st->sample_drums_on ? C_GREEN : 0x64748Bu, 1);
 
-    /* 4 roadmap module slots */
-    static const char *const MOD_T[4] = {
-        "1. NATIVE M+ PLUGINS (SD CARD)",
-        "2. EXTERNAL / USB AUDIO RECORDING",
-        "3. GRANULAR CLOUD / FREEZE ENGINE",
-        "4. AUTO-SLICE & PAD KEYGROUP MAP"
-    };
-    static const char *const MOD_D[4] = {
-        "Scan & host native Maschine+ FX / synth plugins on SD",
-        "Capture line-in, mic, USB audio or resample Starfish",
-        "Stretch, grain size, pitch scatter & ambient cloud",
-        "Slice takes across 16 pads with velocity & start/end"
-    };
-    const uint32_t MOD_C[4] = { C_AMBER, C_MINT, C_PURPLE, C_CYAN };
-    for (int i = 0; i < 4; i++) {
-        int my = 72 + i * 42;
-        fb_rrect(fb, 10, my, SF_W - 20, 36, 4.0f, 0x060C16u, 0.96f);
-        fb_rrect_border(fb, 10, my, SF_W - 20, 36, 4.0f, 1.0f, dim_c(MOD_C[i], 0.65f), 0.92f);
-        fb_rect(fb, 14, my + 6, 4, 24, MOD_C[i]);
-        fb_text(fb, 26, my + 8, MOD_T[i], C_WHITE, 1);
-        fb_text(fb, 26, my + 21, MOD_D[i], C_SEC, 1);
-        fb_rrect(fb, SF_W - 76, my + 10, 58, 16, 2.5f, 0x0F172Au, 1.0f);
-        fb_text_center(fb, SF_W - 47, my + 14, "READY", MOD_C[i], 1);
+    if (sub == 0) {
+        int pcnt = st->sample_plugin_cnt;
+        if (pcnt > 16) pcnt = 16;
+        int psel = st->sample_plugin_sel & 15;
+        fb_rrect(fb, 10, 68, SF_W - 20, 92, 4.0f, 0x060C16u, 0.96f);
+        fb_rrect_border(fb, 10, 68, SF_W - 20, 92, 4.0f, 1.2f, dim_c(C_AMBER, 0.65f), 0.95f);
+        if (pcnt > 0 && psel < pcnt) {
+            char ptitle[40];
+            snprintf(ptitle, sizeof(ptitle), "PAD %d: %.15s", psel + 1, st->sample_plugin_names[psel]);
+            fb_text(fb, 20, 80, ptitle, C_AMBER, 2);
+            fb_text(fb, 20, 110, "DISCOVERED ON SD CARD (NATIVE M+ BROWSER)", C_WHITE, 1);
+            fb_text(fb, 20, 128, "NOTE: HOSTING NI BINARIES REQUIRES MASCHINE OS", 0x94A3B8u, 1);
+            fb_text(fb, 20, 142, "4D PUSH: RESCAN SD   PADS 1-16: INSPECT", 0x64748Bu, 1);
+        } else {
+            fb_text(fb, 20, 82, "NI PLUGIN SCANNER READY", C_AMBER, 2);
+            fb_text(fb, 20, 112, "SCANNED: /sdcard/Native Instruments, /mnt/sdcard,", C_SEC, 1);
+            fb_text(fb, 20, 126, "/media/sdcard, /data/ni", C_SEC, 1);
+            fb_text(fb, 20, 142, "NO .NKSF / .VST3 / .SO / .ENS FILES FOUND", 0x94A3B8u, 1);
+        }
+        fb_rrect(fb, 10, 168, SF_W - 20, 66, 4.0f, 0x060C16u, 0.96f);
+        fb_rrect_border(fb, 10, 168, SF_W - 20, 66, 4.0f, 1.0f, C_BORDER, 0.9f);
+        fb_text(fb, 20, 178, "SCAN STATUS", C_WHITE, 1);
+        fb_text(fb, 20, 196, st->sample_scan_path[0] ? st->sample_scan_path : "WAIT FOR SD SCAN", C_MINT, 1);
+        fb_text(fb, 20, 212, "GRP D + PLAY: SYNC DRUMS   TOP 1-4: SWITCH TAB", 0x64748Bu, 1);
+    } else {
+        static const char *const MOD_T[4] = {
+            "1. NATIVE M+ PLUGINS (SD CARD)",
+            "2. GRANULAR CLOUD / FREEZE ENGINE",
+            "3. INTERNAL RESAMPLE (48 KHZ)",
+            "4. EXTERNAL / USB AUDIO RECORDING"
+        };
+        static const char *const MOD_D[4] = {
+            "Scan SD for NI plugins & map across pads 1-16",
+            "Stretch, grain size, pitch scatter & ambient cloud",
+            "Capture live Starfish mix to stereo pad buffer",
+            "Record line-in, mic, or USB audio interface"
+        };
+        for (int i = 0; i < 4; i++) {
+            int my = 68 + i * 42;
+            int is_on = (i == sub);
+            fb_rrect(fb, 10, my, SF_W - 20, 36, 4.0f, is_on ? dim_c(SUB_COL[i], 0.22f) : 0x060C16u, 0.96f);
+            fb_rrect_border(fb, 10, my, SF_W - 20, 36, 4.0f, is_on ? 1.4f : 0.9f, is_on ? SUB_COL[i] : dim_c(SUB_COL[i], 0.45f), 0.92f);
+            fb_rect(fb, 14, my + 6, 4, 24, SUB_COL[i]);
+            fb_text(fb, 26, my + 8, MOD_T[i], C_WHITE, 1);
+            fb_text(fb, 26, my + 21, MOD_D[i], C_SEC, 1);
+            fb_rrect(fb, SF_W - 76, my + 10, 58, 16, 2.5f, 0x0F172Au, 1.0f);
+            fb_text_center(fb, SF_W - 47, my + 14, is_on ? "ACTIVE" : "READY", SUB_COL[i], 1);
+        }
     }
 
-    /* Footer */
-    fb_rrect(fb, 10, SF_H - 30, SF_W - 20, 22, 3.0f, 0x060D18u, 0.95f);
-    fb_rrect_border(fb, 10, SF_H - 30, SF_W - 20, 22, 3.0f, 0.9f, 0x1E293Bu, 0.95f);
-    fb_text_center(fb, SF_W / 2, SF_H - 22, "STANDALONE MODE: A/B/C MUTED  |  PLAY STOPPED ON SWITCH", 0x64748Bu, 1);
+    fb_rrect(fb, 10, SF_H - 28, SF_W - 20, 22, 3.0f, 0x060D18u, 0.95f);
+    fb_rrect_border(fb, 10, SF_H - 28, SF_W - 20, 22, 3.0f, 0.9f, 0x1E293Bu, 0.95f);
+    fb_text_center(fb, SF_W / 2, SF_H - 20, "EXCLUSIVE MODE: A/B/C MUTED  |  GRP D+PLAY: DRUMS", 0x64748Bu, 1);
 }
 
 /* ==================== PUBLIC C ABI ==================== */
 
-int mp_gfx_version(void) { return 22; }
+int mp_gfx_version(void) { return 23; }
 
 void mp_gfx_clear(uint8_t *dst, uint32_t stride, int dst_x, int dst_y, int buf_len) {
     fb_clear(g_fb_a, 0x000000u);

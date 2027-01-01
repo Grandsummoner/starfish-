@@ -41,7 +41,7 @@ MAGIC = b"SFST"
 TYPE_S1, TYPE_S2, TYPE_AUDIO, TYPE_HELLO, TYPE_CTRL = 1, 2, 3, 4, 5
 
 # Full hardware deck canvas dimensions (even width/height for H.264 yuv420p)
-DECK_W, DECK_H = 1000, 632
+DECK_W, DECK_H = 1040, 668
 
 # Verified NI Maschine+ RGB palette (matches NI_LED_FALLBACK indices 0..19)
 NI_PALETTE = {
@@ -124,16 +124,16 @@ def fmt_size(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
-def _led_rgb(packed_btn: int, off_rgb=(32, 37, 46)):
+def _led_rgb(packed_btn: int, off_rgb=(30, 35, 44)):
     """Decode packed (col<<2)|br into (fill_rgb, border_rgb, bright_level)."""
     br = packed_btn & 3
     col = packed_btn >> 2
     if br == 0 or col == 0:
-        return off_rgb, (50, 58, 72), 0
+        return off_rgb, (52, 60, 74), 0
     r, g, b = NI_PALETTE.get(col, (200, 220, 240))
     if br == 1:  # DIM
-        return (r * 38 // 100, g * 38 // 100, b * 38 // 100), (r * 58 // 100, g * 58 // 100, b * 58 // 100), 1
-    return (r, g, b), (min(255, r + 42), min(255, g + 42), min(255, b + 42)), 2
+        return (r * 38 // 100, g * 38 // 100, b * 38 // 100), (r * 62 // 100, g * 62 // 100, b * 62 // 100), 1
+    return (r, g, b), (min(255, r + 48), min(255, g + 48), min(255, b + 48)), 2
 
 
 def _pad_rgb(packed_pad: int):
@@ -143,14 +143,14 @@ def _pad_rgb(packed_pad: int):
     col = packed_pad >> 3
     if br == 0 or col == 0:
         if held:
-            return (140, 210, 255), (255, 255, 255), 2, 1
-        return (36, 41, 50), (58, 66, 80), 0, 0
+            return (150, 218, 255), (255, 255, 255), 2, 1
+        return (44, 49, 58), (64, 72, 86), 0, 0
     r, g, b = NI_PALETTE.get(col, (46, 220, 255))
     if held:
-        return (min(255, r + 35), min(255, g + 35), min(255, b + 35)), (255, 255, 255), 2, 1
+        return (min(255, r + 42), min(255, g + 42), min(255, b + 42)), (255, 255, 255), 2, 1
     if br == 1:  # DIM
-        return (r * 30 // 100, g * 30 // 100, b * 30 // 100), (r * 52 // 100, g * 52 // 100, b * 52 // 100), 1, 0
-    return (r, g, b), (min(255, r + 55), min(255, g + 55), min(255, b + 55)), 2, 0
+        return (r * 32 // 100, g * 32 // 100, b * 32 // 100), (r * 58 // 100, g * 58 // 100, b * 58 // 100), 1, 0
+    return (r, g, b), (min(255, r + 60), min(255, g + 60), min(255, b + 60)), 2, 0
 
 
 def _mix_rgb(a, b, t: float):
@@ -163,7 +163,7 @@ def _mix_rgb(a, b, t: float):
 
 
 class DeckRenderer:
-    """Fast pure-Python RGB24 software renderer for the full Maschine+ hardware surface."""
+    """High-craft pure-Python RGB24 software renderer for a Maschine+ inspired hardware deck."""
 
     def __init__(self):
         self.w = DECK_W
@@ -178,21 +178,33 @@ class DeckRenderer:
         self._render_lock = threading.Lock()
 
     def _fill_rect(self, buf, x, y, w, h, rgb):
-        bw = self.w
-        bh = self.h
-        x0 = max(0, x)
-        y0 = max(0, y)
-        x1 = min(bw, x + w)
-        y1 = min(bh, y + h)
+        bw, bh = self.w, self.h
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(bw, x + w), min(bh, y + h)
         if x1 <= x0 or y1 <= y0:
             return
         span = bytes(rgb) * (x1 - x0)
         row_stride = bw * 3
-        start_x = x0 * 3
-        end_x = x1 * 3
+        sx, ex = x0 * 3, x1 * 3
         for ry in range(y0, y1):
             off = ry * row_stride
-            buf[off + start_x:off + end_x] = span
+            buf[off + sx:off + ex] = span
+
+    def _fill_rrect(self, buf, x, y, w, h, r, rgb):
+        r = max(0, min(r, w // 2, h // 2))
+        if r == 0:
+            self._fill_rect(buf, x, y, w, h, rgb)
+            return
+        self._fill_rect(buf, x + r, y, w - 2 * r, h, rgb)
+        self._fill_rect(buf, x, y + r, r, h - 2 * r, rgb)
+        self._fill_rect(buf, x + w - r, y + r, r, h - 2 * r, rgb)
+        r2 = r * r
+        for dy in range(r):
+            span = int(math.isqrt(max(0, r2 - (r - 1 - dy) * (r - 1 - dy))))
+            self._fill_rect(buf, x + r - span, y + dy, span, 1, rgb)
+            self._fill_rect(buf, x + w - r, y + dy, span, 1, rgb)
+            self._fill_rect(buf, x + r - span, y + h - 1 - dy, span, 1, rgb)
+            self._fill_rect(buf, x + w - r, y + h - 1 - dy, span, 1, rgb)
 
     def _stroke_rect(self, buf, x, y, w, h, rgb, t=1):
         self._fill_rect(buf, x, y, w, t, rgb)
@@ -200,12 +212,21 @@ class DeckRenderer:
         self._fill_rect(buf, x, y, t, h, rgb)
         self._fill_rect(buf, x + w - t, y, t, h, rgb)
 
-    def _fill_bevel_rect(self, buf, x, y, w, h, fill, border, inner_hi=None):
-        self._fill_rect(buf, x, y, w, h, border)
+    def _fill_bevel_rect(self, buf, x, y, w, h, fill, border, inner_hi=None, shadow=None, radius=2):
+        if shadow is not None:
+            self._fill_rrect(buf, x + 1, y + 2, w, h, radius, shadow)
+        self._fill_rrect(buf, x, y, w, h, radius, border)
         if w > 2 and h > 2:
-            self._fill_rect(buf, x + 1, y + 1, w - 2, h - 2, fill)
-        if inner_hi and w > 6 and h > 6:
-            self._fill_rect(buf, x + 2, y + 2, w - 4, 2, inner_hi)
+            self._fill_rrect(buf, x + 1, y + 1, w - 2, h - 2, max(0, radius - 1), fill)
+        if inner_hi and w > 8 and h > 6:
+            self._fill_rect(buf, x + 3, y + 2, w - 6, 1, inner_hi)
+
+    def _draw_glow_rect(self, buf, x, y, w, h, rgb, spread=2):
+        halo = _mix_rgb((14, 17, 23), rgb, 0.28)
+        self._stroke_rect(buf, x - spread, y - spread, w + spread * 2, h + spread * 2, halo, t=1)
+        if spread >= 2:
+            halo2 = _mix_rgb((14, 17, 23), rgb, 0.52)
+            self._stroke_rect(buf, x - 1, y - 1, w + 2, h + 2, halo2, t=1)
 
     def _draw_text(self, buf, cx, cy, text, rgb, scale=1, align="center"):
         s = text.upper()
@@ -221,8 +242,7 @@ class DeckRenderer:
         else:
             x0 = cx
         y0 = cy - ch // 2
-        bw = self.w
-        bh = self.h
+        bw, bh = self.w, self.h
         stride = bw * 3
         col_b = bytes(rgb) * scale
         for idx, ch_c in enumerate(s):
@@ -264,7 +284,7 @@ class DeckRenderer:
         bw, bh = self.w, self.h
         stride = bw * 3
         col = bytes(rgb)
-        steps = max(8, int(abs(end_deg - start_deg) * 1.1))
+        steps = max(8, int(abs(end_deg - start_deg) * 1.15))
         for i in range(steps + 1):
             ang = math.radians(start_deg + (end_deg - start_deg) * (i / steps))
             ca, sa = math.cos(ang), math.sin(ang)
@@ -286,65 +306,100 @@ class DeckRenderer:
 
     def _build_static_chassis(self):
         b = self._base
-        # Brushed dark aluminum chassis
-        self._fill_rect(b, 0, 0, DECK_W, DECK_H, (18, 22, 29))
-        # Subtle vertical brushed gradient strips at top/bottom edge
-        self._fill_rect(b, 0, 0, DECK_W, 2, (46, 54, 68))
-        self._fill_rect(b, 0, DECK_H - 2, DECK_W, 2, (9, 11, 16))
-        self._fill_rect(b, 0, 0, 2, DECK_H, (36, 43, 55))
-        self._fill_rect(b, DECK_W - 2, 0, 2, DECK_H, (11, 14, 20))
+        # Outer desk vignette backdrop + chamfered brushed dark aluminum Maschine+ body
+        self._fill_rect(b, 0, 0, DECK_W, DECK_H, (8, 10, 14))
+        self._fill_rrect(b, 6, 6, DECK_W - 12, DECK_H - 12, 10, (12, 14, 19))
+        self._fill_rrect(b, 8, 8, DECK_W - 16, DECK_H - 16, 9, (22, 26, 33))
+        # Subtle brushed-aluminum horizontal sheen lines across chassis
+        for ry in range(12, DECK_H - 12, 3):
+            shade = 24 if (ry % 6 == 0) else 20
+            self._fill_rect(b, 12, ry, DECK_W - 24, 1, (shade, shade + 4, shade + 10))
+        # Top/bottom chamfer highlights (realistic anodized aluminum rim)
+        self._fill_rect(b, 18, 8, DECK_W - 36, 2, (58, 66, 82))
+        self._fill_rect(b, 18, 10, DECK_W - 36, 1, (38, 44, 56))
+        self._fill_rect(b, 18, DECK_H - 10, DECK_W - 36, 2, (9, 11, 16))
+        self._fill_rect(b, 8, 18, 2, DECK_H - 36, (42, 49, 62))
+        self._fill_rect(b, DECK_W - 10, 18, 2, DECK_H - 36, (10, 12, 18))
 
-        # Recessed dual screen bezel bay
-        self._fill_bevel_rect(b, 8, 36, 984, 280, (6, 8, 12), (38, 46, 60))
-        # Center mullion divider between Screen 1 and Screen 2
-        self._fill_rect(b, 492, 40, 16, 272, (12, 16, 23))
-        self._fill_rect(b, 499, 44, 2, 264, (28, 34, 46))
+        # 4 tiny recessed hex screws in outer chassis corners
+        for sx, sy in ((19, 19), (DECK_W - 20, 19), (19, DECK_H - 20), (DECK_W - 20, DECK_H - 20)):
+            self._fill_circle(b, sx, sy, 4, (14, 17, 22))
+            self._fill_circle(b, sx, sy, 2, (48, 56, 68))
 
-        # Lower control deck panel recess
-        self._fill_rect(b, 10, 322, 980, 48, (14, 18, 24))
-        self._stroke_rect(b, 10, 322, 980, 48, (30, 36, 48))
+        # Glossy black recessed dual OLED display bezel bay
+        self._fill_rrect(b, 20, 48, 1000, 290, 6, (4, 5, 8))
+        self._stroke_rect(b, 20, 48, 1000, 290, (44, 52, 66), t=1)
+        # Subtle top glass edge highlight across the dual display bezel
+        self._fill_rect(b, 26, 49, 988, 1, (68, 78, 96))
+        # Screen 1 & Screen 2 inner frames & dark mullion divider
+        self._stroke_rect(b, 31, 56, 482, 274, (28, 34, 46), t=1)
+        self._stroke_rect(b, 527, 56, 482, 274, (28, 34, 46), t=1)
+        self._fill_rect(b, 514, 54, 12, 278, (10, 12, 16))
+        self._fill_rect(b, 519, 60, 2, 266, (28, 34, 44))
+        # Tiny "M+" mark in center gap between top buttons, and "MASCHINE+" between K4 & K5 encoders
+        self._draw_text(b, DECK_W // 2, 32, "M+", (112, 124, 142), scale=1)
 
-        # Lower deck divider lines between Left (utility/groups/strip/transport), Vert, Modes, Pads
-        self._fill_rect(b, 10, 376, 980, 246, (15, 19, 26))
-        self._stroke_rect(b, 10, 376, 980, 246, (30, 37, 49))
-        for vx in (354, 466, 576):
-            self._fill_rect(b, vx, 384, 2, 230, (28, 34, 46))
+        # Lower brushed encoder deck recess
+        self._fill_rrect(b, 22, 344, 996, 56, 5, (14, 17, 23))
+        self._stroke_rect(b, 22, 344, 996, 56, (34, 40, 52), t=1)
+        # Subtle radial tick dot guide marks around each of the 8 encoders
+        for i in range(8):
+            kx = (92 + i * 120) if i < 4 else (588 + (i - 4) * 120)
+            ky = 372
+            for step in range(11):
+                ang = math.radians(135 + 270 * (step / 10.0))
+                tx = int(round(kx + math.cos(ang) * 23))
+                ty = int(round(ky + math.sin(ang) * 23))
+                self._fill_rect(b, tx, ty, 2, 2, (58, 68, 84))
+        self._draw_text(b, DECK_W // 2, 372, "MASCHINE+", (98, 112, 134), scale=1)
 
-        # Smart Strip recessed groove
-        self._fill_bevel_rect(b, 18, 539, 326, 26, (6, 8, 12), (42, 50, 64))
-        # Tiny "STARFISH M+" branding badge above 4D encoder
-        self._draw_text(b, 72, 426, "STARFISH", (88, 106, 134), scale=1)
-        self._draw_text(b, 72, 436, "MASCHINE+", (62, 76, 98), scale=1)
-        self._draw_text(b, 184, 382, "UTILITY", (68, 80, 100), scale=1)
-        self._draw_text(b, 410, 382, "VARIATION / DRUMS", (68, 80, 100), scale=1)
-        self._draw_text(b, 521, 382, "MODES", (68, 80, 100), scale=1)
-        self._draw_text(b, 782, 382, "PERFORMANCE PADS", (68, 80, 100), scale=1)
+        # Main lower control surface bay
+        self._fill_rrect(b, 22, 406, 996, 246, 6, (15, 18, 24))
+        self._stroke_rect(b, 22, 406, 996, 246, (34, 41, 54), t=1)
+        # Crisp anodized section dividers
+        for vx in (372, 480, 588):
+            self._fill_rect(b, vx, 416, 2, 226, (26, 32, 42))
+            self._fill_rect(b, vx + 2, 416, 1, 226, (10, 12, 17))
 
-        # Static 4D encoder base ring
-        self._fill_circle(b, 162, 434, 20, (54, 62, 76))
-        self._fill_circle(b, 162, 434, 17, (22, 26, 34))
-        self._fill_circle(b, 162, 434, 12, (36, 42, 54))
-        self._draw_text(b, 162, 434, "4D", (148, 163, 184), scale=1)
-        # Subtle directional ticks around 4D encoder
-        self._fill_rect(b, 161, 410, 2, 3, (94, 110, 132))
-        self._fill_rect(b, 161, 455, 2, 3, (94, 110, 132))
-        self._fill_rect(b, 138, 433, 3, 2, (94, 110, 132))
-        self._fill_rect(b, 183, 433, 3, 2, (94, 110, 132))
+        # Section headers etched into chassis
+        self._draw_text(b, 198, 414, "UTILITY / GROUPS / TRANSPORT", (78, 90, 110), scale=1)
+        self._draw_text(b, 426, 414, "TRACK / DRUMS", (78, 90, 110), scale=1)
+        self._draw_text(b, 534, 414, "MODE", (78, 90, 110), scale=1)
+        self._draw_text(b, 800, 414, "RGB PERFORMANCE PADS", (78, 90, 110), scale=1)
 
-    def _draw_button(self, buf, x, y, w, h, label, packed_val, scale=1, force_lbl_rgb=None):
+        # Smart Strip recessed matte channel
+        self._fill_bevel_rect(b, 32, 566, 328, 26, (5, 7, 10), (48, 56, 70), radius=4)
+        self._fill_rect(b, 38, 571, 316, 16, (10, 13, 18))
+
+        # Sculpted metallic 4D directional push encoder base
+        self._fill_circle(b, 176, 464, 24, (10, 12, 17))
+        self._fill_circle(b, 176, 463, 22, (62, 70, 84))
+        self._fill_circle(b, 176, 463, 19, (22, 26, 33))
+        self._fill_circle(b, 176, 463, 14, (40, 47, 58))
+        self._fill_circle(b, 176, 463, 11, (26, 30, 38))
+        self._draw_text(b, 176, 463, "4D", (166, 182, 204), scale=1)
+        for dx, dy in ((0, -25), (0, 24), (-25, 0), (24, 0)):
+            self._fill_rect(b, 175 + dx, 462 + dy, 3, 3, (94, 110, 134))
+
+        # Tiny Starfish M+ emblem etching beside 4D encoder
+        self._draw_text(b, 86, 456, "STARFISH", (102, 120, 148), scale=1)
+        self._draw_text(b, 86, 466, "HARDWARE MIRROR", (62, 74, 92), scale=1)
+
+    def _draw_button(self, buf, x, y, w, h, label, packed_val, scale=1, force_lbl_rgb=None, radius=2):
         fill, border, br = _led_rgb(packed_val)
-        inner_hi = _mix_rgb(fill, (255, 255, 255), 0.25) if br == 2 else None
-        self._fill_bevel_rect(buf, x, y, w, h, fill, border, inner_hi)
+        if br >= 2:
+            self._draw_glow_rect(buf, x, y, w, h, fill, spread=2)
+        inner_hi = _mix_rgb(fill, (255, 255, 255), 0.30) if br == 2 else (44, 52, 66) if br == 0 else None
+        self._fill_bevel_rect(buf, x, y, w, h, fill, border, inner_hi, shadow=(8, 10, 14), radius=radius)
         if force_lbl_rgb is not None:
             lcol = force_lbl_rgb
         elif br == 2:
-            # Dark text on very bright buttons for sharp legibility
             lum = fill[0] * 0.299 + fill[1] * 0.587 + fill[2] * 0.114
-            lcol = (12, 16, 22) if lum > 150 else (245, 249, 255)
+            lcol = (12, 16, 22) if lum > 152 else (248, 250, 255)
         elif br == 1:
-            lcol = (205, 218, 236)
+            lcol = (212, 224, 242)
         else:
-            lcol = (115, 128, 150)
+            lcol = (122, 136, 158)
         self._draw_text(buf, x + w // 2, y + h // 2, label, lcol, scale=scale)
 
     def render(self, s1_565: bytes, s2_565: bytes, ctrl: dict, connected: bool = False) -> bytes:
@@ -362,16 +417,24 @@ class DeckRenderer:
         flags = int(ctrl.get("e", 0)) if isinstance(ctrl, dict) else 0
         autojam = bool(flags & 16)
         ideas = bool(flags & 32)
+        sample = bool(flags & 2048)
         armed = bool(flags & 4)
         recording = bool(flags & 2)
 
-        # 1. Top 8 buttons aligned directly above Screen 1 & Screen 2
-        top_labels = ("HOME", "SEL", "ENV", "FX", "LFO", "EDIT", "GLO", "RND" if autojam else "SEQ")
+        # 1. Top 8 tactile display buttons aligned precisely over Screen 1 & Screen 2
+        if sample:
+            top_labels = ("PLUGIN", "GRANUL", "RESMP", "SAMPLE", "-", "-", "-", "-")
+        elif ideas:
+            top_labels = ("T1 BAS", "T2 SUB", "T3 CHD", "T4 PAD", "T5 ARP", "T6 MEL", "T7 LD", "T8 FX")
+        elif autojam:
+            top_labels = ("-", "-", "-", "-", "-", "-", "-", "RND")
+        else:
+            top_labels = ("HOME", "SEL", "ENV", "FX", "LFO", "EDIT", "GLO", "SEQ")
         for i in range(8):
-            bx = (12 + i * 120) if i < 4 else (508 + (i - 4) * 120)
-            self._draw_button(buf, bx + 4, 10, 112, 22, top_labels[i], btns.get(f"B{i+1}", 0))
+            bx = (32 + i * 120) if i < 4 else (528 + (i - 4) * 120)
+            self._draw_button(buf, bx + 4, 21, 112, 22, top_labels[i], btns.get(f"B{i+1}", 0), radius=3)
 
-        # 2. Blit dual 480x272 RGB565 screens row-by-row (cache RGB24 per screen for fast LED-only updates)
+        # 2. Blit dual 480x272 RGB565 screens with RGB24 caching
         if s1_565 is not self._cache_s1:
             self._cache_s1 = s1_565
             self._cache_r1 = rgb565_to_rgb24(s1_565)
@@ -382,33 +445,32 @@ class DeckRenderer:
         r2 = self._cache_r2
         row_b = W * 3
         stride = DECK_W * 3
-        s1_off_x = 12 * 3
-        s2_off_x = 508 * 3
+        s1_off_x = 32 * 3
+        s2_off_x = 528 * 3
         for y in range(H):
             so = y * row_b
-            do = (40 + y) * stride
+            do = (57 + y) * stride
             buf[do + s1_off_x:do + s1_off_x + row_b] = r1[so:so + row_b]
             buf[do + s2_off_x:do + s2_off_x + row_b] = r2[so:so + row_b]
 
-        # 3. 8 Rotary Encoder Knobs with position arcs
+        # 3. 8 Machined Aluminum Rotary Encoders with LED collar arcs
         for i in range(8):
-            kx = (72 + i * 120) if i < 4 else (568 + (i - 4) * 120)
-            ky = 345
+            kx = (92 + i * 120) if i < 4 else (588 + (i - 4) * 120)
+            ky = 372
             pct = max(0, min(100, int(knobs[i] if i < len(knobs) else 50)))
-            # Track arc (135 deg -> 405 deg = 270 deg sweep)
-            self._draw_arc(buf, kx, ky, 19, 135, 405, (42, 50, 64), thickness=3)
+            self._draw_arc(buf, kx, ky, 19, 135, 405, (38, 46, 58), thickness=3)
             arc_col = (46, 220, 255) if i < 4 else (255, 168, 52)
             if pct > 0:
                 self._draw_arc(buf, kx, ky, 19, 135, 135 + 270 * (pct / 100.0), arc_col, thickness=3)
-            # Knob metallic cap
-            self._fill_circle(buf, kx, ky, 14, (56, 65, 80))
+            self._fill_circle(buf, kx, ky + 1, 15, (8, 10, 14))
+            self._fill_circle(buf, kx, ky, 14, (64, 72, 86))
             self._fill_circle(buf, kx, ky, 12, (24, 28, 36))
-            # Indicator needle
+            self._fill_circle(buf, kx, ky, 9, (34, 40, 50))
             ang = math.radians(135 + 270 * (pct / 100.0))
-            ix = kx + math.cos(ang) * 10
-            iy = ky + math.sin(ang) * 10
+            ix = kx + math.cos(ang) * 11
+            iy = ky + math.sin(ang) * 11
             self._draw_line(buf, kx + math.cos(ang) * 4, ky + math.sin(ang) * 4, ix, iy, arc_col, thick=2)
-            self._draw_text(buf, kx + 30, ky + 1, f"{pct}", (124, 140, 164), scale=1, align="left")
+            self._draw_text(buf, kx + 29, ky + 1, f"{pct}", (142, 158, 182), scale=1, align="left")
 
         # 4. Left Zone — Utility row
         util_btns = (
@@ -416,73 +478,72 @@ class DeckRenderer:
             ("TM", "BPM"), ("SW", "SWING"), ("LK", "LOCK"),
         )
         for i, (k, lbl) in enumerate(util_btns):
-            self._draw_button(buf, 18 + i * 55, 390, 50, 22, lbl, btns.get(k, 0))
+            self._draw_button(buf, 32 + i * 55, 422, 50, 20, lbl, btns.get(k, 0))
 
-        # Left Zone — Octave arrows & play modifiers beside 4D encoder
-        self._draw_button(buf, 194, 422, 30, 24, "<", btns.get("LT", 0))
-        self._draw_button(buf, 228, 422, 30, 24, ">", btns.get("RT", 0))
-        self._draw_button(buf, 266, 422, 42, 24, "FIX", btns.get("FV", 0))
-        self._draw_button(buf, 312, 422, 34, 24, "MIX", btns.get("MX", 0))
-        self._draw_button(buf, 18, 444, 52, 20, "ARP", btns.get("NR", 0))
-        # Connection LED dot in left panel corner
+        # Left Zone — Octave arrows, Fix, Mix, ARP & link status LED
+        self._draw_button(buf, 210, 452, 30, 22, "<", btns.get("LT", 0))
+        self._draw_button(buf, 244, 452, 30, 22, ">", btns.get("RT", 0))
+        self._draw_button(buf, 282, 452, 38, 22, "FIX", btns.get("FV", 0))
+        self._draw_button(buf, 324, 452, 36, 22, "MIX", btns.get("MX", 0))
+        self._draw_button(buf, 32, 474, 54, 18, "ARP", btns.get("NR", 0))
         dot_col = (48, 228, 110) if connected else (100, 116, 139)
-        self._fill_circle(buf, 86, 454, 4, dot_col)
-        self._draw_text(buf, 95, 454, "LINK" if connected else "WAIT", dot_col, scale=1, align="left")
+        self._fill_circle(buf, 100, 483, 4, dot_col)
+        self._draw_text(buf, 109, 483, "LINK" if connected else "WAIT", dot_col, scale=1, align="left")
 
-        # Left Zone — Group A..F buttons
-        grp_labels = ("A", "B", "C", "D", "E PAD", "F IDEA" if not ideas else "F ON")
-        for i in range(6):
-            gk = f"G{chr(65 + i)}"
-            gw = 46 if i < 4 else 62
-            gx = (18 + i * 51) if i < 4 else (222 + (i - 4) * 66)
-            self._draw_button(buf, gx, 472, gw, 26, grp_labels[i], btns.get(gk, 0))
+        # Left Zone — Group A..G buttons (includes Sample / Group G!)
+        grp_labels = ("A", "B", "C", "D", "E", "F", "G")
+        for i, gl in enumerate(grp_labels):
+            gk = f"G{gl}"
+            gw = 43
+            gx = 32 + i * 47
+            self._draw_button(buf, gx, 498, gw, 26, gl if i < 4 else ("PAD" if i == 4 else ("IDEA" if i == 5 else "SMP")), btns.get(gk, 0))
 
         # Left Zone — Smart Strip mode buttons
         sm_btns = (("PI", "PITCH"), ("MO", "MOD"), ("PF", "PERFORM"), ("NT", "NOTES"))
         for i, (k, lbl) in enumerate(sm_btns):
-            self._draw_button(buf, 18 + i * 82, 506, 78, 24, lbl, btns.get(k, 0))
+            self._draw_button(buf, 32 + i * 82, 532, 78, 24, lbl, btns.get(k, 0))
 
         # Left Zone — 25-LED Smart Strip bar
         n_led = 25
         seg_w = 12
-        sx0 = 22
+        sx0 = 38
         for i in range(n_led):
             sv = strip[i] if i < len(strip) else 0
-            sfill, _sb, sbr = _led_rgb(sv, off_rgb=(18, 22, 30))
-            lx = sx0 + i * 12.7
-            self._fill_rect(buf, int(lx), 544, seg_w - 2, 16, sfill)
+            sfill, _sb, sbr = _led_rgb(sv, off_rgb=(16, 20, 26))
+            lx = sx0 + i * 12.6
+            self._fill_rect(buf, int(lx), 572, seg_w - 2, 14, sfill)
             if sbr == 2:
-                self._fill_rect(buf, int(lx) + 2, 548, seg_w - 6, 8, _mix_rgb(sfill, (255, 255, 255), 0.35))
+                self._fill_rect(buf, int(lx) + 2, 576, seg_w - 6, 6, _mix_rgb(sfill, (255, 255, 255), 0.42))
 
-        # Left Zone — Transport row
+        # Left Zone — Tactile Transport row
         tr_btns = (
             ("PL", "PLAY", 68),
             ("RC", "ARM" if (armed and not recording) else "REC", 62),
-            ("SP", "STOP", 60),
+            ("SP", "STOP", 62),
             ("ER", "ERASE", 62),
-            ("SH", "SHIFT", 60),
+            ("SH", "SHIFT", 62),
         )
-        tx = 18
+        tx = 32
         for k, lbl, tw in tr_btns:
-            self._draw_button(buf, tx, 576, tw, 36, lbl, btns.get(k, 0))
-            tx += tw + 4
+            self._draw_button(buf, tx, 602, tw, 38, lbl, btns.get(k, 0), radius=3)
+            tx += tw + 3
 
         # 5. Vertical 8-button column (SCENE..MUTE)
         v_labels = ("SCENE", "PAT", "EVENTS", "VAR", "DUP", "SELECT", "SOLO", "MUTE")
         for i in range(8):
-            vy = 390 + i * 28
-            self._draw_button(buf, 366, vy, 88, 24, v_labels[i], btns.get(f"V{i}", 0))
+            vy = 422 + i * 28
+            self._draw_button(buf, 382, vy, 88, 24, v_labels[i], btns.get(f"V{i}", 0))
 
         # 6. Play-Mode Column (PAD / KEYS / CHORD / STEP)
         mode_btns = (("PM", "PAD"), ("KB", "KEYS"), ("CH", "CHORD"), ("ST", "STEP"))
         for i, (k, lbl) in enumerate(mode_btns):
-            my = 396 + i * 54
-            self._draw_button(buf, 476, my, 90, 44, lbl, btns.get(k, 0), scale=2)
+            my = 426 + i * 54
+            self._draw_button(buf, 490, my, 88, 44, lbl, btns.get(k, 0), scale=2, radius=3)
 
-        # 7. Authentic 4x4 RGB Velocity Pad Grid (row 0 top = pads 13..16, row 3 bottom = pads 1..4)
-        pw, ph = 94, 51
+        # 7. Authentic 4x4 RGB Velocity Pad Grid with drop shadows, bevels, and LED glow
+        pw, ph = 98, 51
         pgap = 6
-        px0, py0 = 588, 392
+        px0, py0 = 600, 422
         for row in range(4):
             for col in range(4):
                 pnum = (3 - row) * 4 + col  # 0=bottom-left Pad 1, 15=top-right Pad 16
@@ -490,19 +551,19 @@ class DeckRenderer:
                 fill, border, br, held = _pad_rgb(pv)
                 px = px0 + col * (pw + pgap)
                 py = py0 + row * (ph + pgap)
-                # Slight press offset when held
+                if br >= 2:
+                    self._draw_glow_rect(buf, px, py, pw, ph, fill, spread=2)
                 if held:
-                    self._fill_rect(buf, px, py, pw, ph, (10, 14, 20))
-                    self._fill_bevel_rect(buf, px + 1, py + 2, pw - 2, ph - 2, fill, border, (255, 255, 255))
+                    self._fill_rrect(buf, px, py, pw, ph, 4, (8, 10, 14))
+                    self._fill_bevel_rect(buf, px + 1, py + 2, pw - 2, ph - 2, fill, border, (255, 255, 255), radius=3)
                 else:
-                    hi = _mix_rgb(fill, (255, 255, 255), 0.30) if br == 2 else None
-                    self._fill_bevel_rect(buf, px, py, pw, ph, fill, border, hi)
+                    hi = _mix_rgb(fill, (255, 255, 255), 0.34) if br == 2 else (60, 68, 82)
+                    self._fill_bevel_rect(buf, px, py, pw, ph, fill, border, hi, shadow=(8, 10, 14), radius=4)
                     if br == 2:
-                        # Subtle inner LED frame glow
-                        self._stroke_rect(buf, px + 2, py + 2, pw - 4, ph - 4, _mix_rgb(fill, (255, 255, 255), 0.28))
+                        self._stroke_rect(buf, px + 2, py + 2, pw - 4, ph - 4, _mix_rgb(fill, (255, 255, 255), 0.32))
                 lum = fill[0] * 0.299 + fill[1] * 0.587 + fill[2] * 0.114
-                num_col = (18, 22, 28) if lum > 155 else (180, 198, 220) if br >= 1 else (78, 90, 110)
-                self._draw_text(buf, px + 10, py + 10, str(pnum + 1), num_col, scale=1, align="left")
+                num_col = (18, 22, 28) if lum > 155 else (196, 212, 232) if br >= 1 else (92, 104, 124)
+                self._draw_text(buf, px + 9, py + 10, str(pnum + 1), num_col, scale=1, align="left")
 
         return bytes(buf)
 

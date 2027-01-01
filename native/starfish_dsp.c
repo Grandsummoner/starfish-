@@ -312,6 +312,7 @@ static float g_mt_params[MT_TRACKS][P_COUNT];
 static int   g_mt_inited[MT_TRACKS];
 static float g_mt_vol[MT_TRACKS] = { 0.85f, 0.85f, 0.85f, 0.85f, 0.85f, 0.85f, 0.85f, 0.85f };
 static float g_mt_pan[MT_TRACKS] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+static float g_mt_sc[MT_TRACKS] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
 static float g_mt_mute_sm[MT_TRACKS] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
 
 /* Independent full preset parameter banks for Track 1 (ARP) & Track 2 (PROG) */
@@ -1488,7 +1489,8 @@ static void render_block(float *out_lr, int frames) {
                     sig = o1 * (1.0f - t_fbal) + o2 * t_fbal;
                 }
                 float vel_m = (1.0f - t_vsens) + t_vsens * v->vel;
-                float amp = v->env * vel_m * 0.24f * t_lvl * g_mt_vol[t] * g_mt_mute_sm[t];
+                float sc_mul = (g_duck_env > 0.001f && g_mt_sc[t] > 0.001f) ? (1.0f - g_mt_sc[t] * 0.85f * g_duck_env) : 1.0f;
+                float amp = v->env * vel_m * 0.24f * t_lvl * g_mt_vol[t] * g_mt_mute_sm[t] * sc_mul;
                 float pn = clampf(0.5f + g_mt_pan[t] * 0.5f, 0.0f, 1.0f);
                 float vl = sig * amp * cosf(pn * 1.5707963f) * 1.38f;
                 float vr = sig * amp * sinf(pn * 1.5707963f) * 1.38f;
@@ -3519,6 +3521,13 @@ void mp_mt_set_track_mix(int track, float vol, float pan) {
     pthread_mutex_lock(&g_lock);
     g_mt_vol[track] = clampf(vol, 0.0f, 1.5f);
     g_mt_pan[track] = clampf(pan, -1.0f, 1.0f);
+    pthread_mutex_unlock(&g_lock);
+}
+
+void mp_mt_set_track_sc(int track, float sc_amt) {
+    if (track < 0 || track >= MT_TRACKS) return;
+    pthread_mutex_lock(&g_lock);
+    g_mt_sc[track] = clampf(sc_amt, 0.0f, 1.0f);
     pthread_mutex_unlock(&g_lock);
 }
 
