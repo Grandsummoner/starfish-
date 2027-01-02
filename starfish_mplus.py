@@ -149,7 +149,7 @@ DEFAULT_PAGE_SUBS = {
     "ENV":  ["AMP ENV", "FILTER ENV"],
     "LFO":  ["LFO 1 MATRIX", "LFO 2 MATRIX", "LFO 3 MATRIX", "LFO 4 MATRIX"],
     "EDIT": ["OSC & UNI", "SUB & NOI", "SYNC & DRV"],
-    "GLO":  ["KEY & TUNE", "UI & VOICE", "RANDOM", "MIDI & BUS"],
+    "GLO":  ["KEY & TUNE", "UI & VOICE", "RANDOM", "MIDI CH", "SCREENSAVER"],
     "ARP":  ["ARP SETUP", "ARP GROOVE", "PROGRESSIONS"],
     "SEQ":  ["DRUM VOX", "EUCLID & HUM", "DRUM LOOP", "TRIG & TIMING"],
     "LOCK": ["LIVE MEMORY"],
@@ -157,6 +157,14 @@ DEFAULT_PAGE_SUBS = {
     "SAVE": ["BANK X SAVE"],
     "IDEAS": ["SONGWRITER"],
 }
+SS_TIMEOUT_LABELS = ("OFF", "30S", "1M", "2M", "5M", "10M", "15M")
+SS_TIMEOUT_SECS = (0, 30, 60, 120, 300, 600, 900)
+IDEAS_KB_CHARS = (
+    "1","2","3","4","5","6","7","8","9","0",
+    "Q","W","E","R","T","Y","U","I","O","P",
+    "A","S","D","F","G","H","J","K","L","-",
+    "Z","X","C","V","B","N","M","_","SP","DL",
+)
 IDEAS_PATH = os.path.join(HERE, "starfish_song_ideas.json")
 IDEAS_PART_TYPES = ("INTRO", "VERSE", "PRE", "CHORUS", "BRIDGE", "DROP", "BREAK", "OUTRO")
 IDEAS_LANE_NAMES = ("BASS", "SUB", "CHORD", "PAD", "ARP", "MEL", "LEAD", "FX")
@@ -888,6 +896,25 @@ class StarfishGfxState(ctypes.Structure):
         ("ideas_roll_sel", ctypes.c_uint8 * 48),
         ("sample_plugin_names", (ctypes.c_char * 16) * 16),
         ("sample_scan_path", ctypes.c_char * 48),
+        # v24: IDEAS mini-lanes, Part Summary + OG keyboard, SAMPLE Elektron seq & nested Samples/, Galaxy screensaver
+        ("ideas_inst_lane_dots", (ctypes.c_uint8 * 16) * 8),
+        ("ideas_part_names", (ctypes.c_char * 12) * 32),
+        ("ideas_part_edit_open", ctypes.c_uint8),
+        ("ideas_part_edit_field", ctypes.c_uint8),
+        ("ideas_kb_open", ctypes.c_uint8),
+        ("ideas_kb_idx", ctypes.c_uint8),
+        ("ideas_kb_buf", ctypes.c_char * 16),
+        ("screensaver_on", ctypes.c_uint8),
+        ("screensaver_idx", ctypes.c_uint8),
+        ("sample_step_lane", ctypes.c_uint8),
+        ("sample_step_cur", ctypes.c_uint8),
+        ("sample_step_bits", ctypes.c_uint16 * 16),
+        ("sample_folder_depth", ctypes.c_uint8),
+        ("sample_is_dir", ctypes.c_uint8 * 16),
+        ("v24_pad", ctypes.c_uint8 * 3),
+        ("screensaver_t", ctypes.c_float),
+        ("sample_cur_dir", ctypes.c_char * 32),
+        ("sample_dir_entries", (ctypes.c_char * 16) * 16),
     ]
 
 
@@ -1378,7 +1405,12 @@ class StarfishApp:
             self.osc_order = list(range(len(self.engines)))
         self.banks = data.get("banks", [{"id": "A"}])
         self.presets = data.get("presets", [])
-        self.page_names = data.get("pageNames", DEFAULT_PAGE_SUBS)
+        raw_pn = dict(data.get("pageNames", {}) or {})
+        self.page_names = dict(DEFAULT_PAGE_SUBS)
+        for pk, pv in raw_pn.items():
+            if isinstance(pv, list) and len(pv) >= len(DEFAULT_PAGE_SUBS.get(pk, [])):
+                self.page_names[pk] = list(pv)
+        self.page_names["GLO"] = list(DEFAULT_PAGE_SUBS["GLO"])
         self.drum_names = data.get("drumVoiceNames", ["BD", "SD", "CH", "OH", "LT", "HT", "CP", "RS"])
         self.drum_kits = data.get("drumKits", ["DEFAULT"])
         self.drum_patterns = data.get("drumPatterns", [])
@@ -1618,6 +1650,16 @@ class StarfishApp:
         self.ideas_take_backup = None
         self.ideas_take_track = 0
         self.ideas_live_tracks = {}     # midi -> [track_idx, ...] for accurate MT note-off
+        self.ideas_audition_until = {}  # track_idx -> monotonic end time for muted preset preview
+        # v24: IDEAS Part Summary editor + OG M+ keyboard overlay
+        self.ideas_part_edit_open = False
+        self.ideas_part_edit_field = 0  # 0=TYPE, 1=NAME, 2=BARS
+        self.ideas_kb_open = False
+        self.ideas_kb_idx = 10
+        self.ideas_kb_buf = ""
+        # v24: Celestial galaxy screensaver state
+        self.last_activity_t = time.monotonic()
+        self.screensaver_on = False
         # Standalone SAMPLE mode (SAMPLING / GROUP G)
         self.sample_mode = False
         self.sample_prev_page = "HOME"
@@ -1627,6 +1669,14 @@ class StarfishApp:
         self.sample_plugins = []        # list of (short_name, full_path) discovered on SD
         self.sample_plugin_sel = 0
         self.sample_scan_path = "NOT SCANNED"
+        # v24: Standalone nested Samples/ folder + Elektron 16-step pad sequencer
+        self.sample_root_dir = os.path.join(HERE, "Samples")
+        self.sample_cur_path = self.sample_root_dir
+        self.sample_dir_entries = []    # list of (short_name, full_path, is_dir) up to 16
+        self.sample_step_lane = 0
+        self.sample_step_cur = 0
+        self.sample_step_bits = [0] * 16
+        self.sample_last_step_t = 0.0
         self.group_d_used_combo = False
         self.lock_save_arm = -1         # -1=none, 0..15 awaiting 2nd click to overwrite
         self.lock_save_arm_t = 0.0
@@ -1759,7 +1809,10 @@ class StarfishApp:
             "pan_mode": 0, "lim_mode": 0,
             "theme": 1, "voice_mode": 0, "poly": 8, "at_dest": 0,
             "rand_style": 0, "rand_count": 0, "rand_chaos": 60.0, "save_slot": 0,
-            "midi_synth_ch": 0, "midi_drum_ch": 10, "bt_mode": 0, "out_mode": 0,
+            "midi_synth_ch": 0, "midi_arp_ch": 0, "midi_prog_ch": 0, "midi_drum_ch": 10,
+            "bt_mode": 0, "out_mode": 0,
+            "ss_timeout": max(0, min(len(SS_TIMEOUT_LABELS) - 1, int(self.global_state.get("ss_timeout", 2)))),
+            "ss_spare": 0,
             "bank_idx": 0,
             "lock_slot": 0, "lock_action": 0, "lock_quant": 0,
             "rec_bars": 1, "rec_sync": 2, "rec_countin": 1, "metro_on": 0,
@@ -1975,8 +2028,18 @@ class StarfishApp:
 
     def save_global_state(self):
         self.global_state["master_gain_db"] = round(float(self.master_gain_db), 2)
+        self.global_state["ss_timeout"] = max(0, min(len(SS_TIMEOUT_LABELS) - 1, int(self.ui.get("ss_timeout", 2))))
         self.global_state["page_sub_idx"] = {k: int(v) for k, v in self.sub_idx.items() if k != "MIXER"}
         self._save_json_dict(GLOBAL_STATE_PATH, self.global_state)
+
+    def _wake_screensaver(self, now=None):
+        if now is None:
+            now = time.monotonic()
+        self.last_activity_t = now
+        if self.screensaver_on:
+            self.screensaver_on = False
+            return True
+        return False
 
     def mark_midi_out(self, now=None):
         self.midi_out_t = time.monotonic() if now is None else now
@@ -2216,19 +2279,25 @@ class StarfishApp:
             self.lib.mp_aftertouch(0)
 
     def on_midi_event(self, ev, now=None):
-        """Route external Bluetooth / USB MIDI keyboard input (respects Octave & REC)."""
+        """Route external Bluetooth / USB MIDI keyboard input (4 independent channels: SYNTH, ARP, PROG, DRUM)."""
         if now is None:
             now = time.monotonic()
+        self._wake_screensaver(now)
         self.midi_in_t = now
         kind, ch, a, b = ev
         synth_ch = int(self.ui.get("midi_synth_ch", 0))
+        arp_ch = int(self.ui.get("midi_arp_ch", 0))
+        prog_ch = int(self.ui.get("midi_prog_ch", 0))
         drum_ch = int(self.ui.get("midi_drum_ch", 10))
         if kind == "note_on" and drum_ch > 0 and ch == drum_ch:
             voice = _GM_DRUM_MAP.get(int(a), int(a) % 8)
             vel = max(1, min(127, int(b)))
             self.lib.mp_trigger_drum(voice, 112 if self.fixed_vel else vel)
             return
-        if synth_ch > 0 and ch != synth_ch:
+        synth_ok = (synth_ch == 0 or ch == synth_ch)
+        arp_ok = (arp_ch == 0 or ch == arp_ch)
+        prog_ok = (prog_ch == 0 or ch == prog_ch)
+        if kind in ("note_on", "note_off") and not (synth_ok or arp_ok or prog_ok):
             return
         if kind == "note_on":
             raw_note = int(a) & 0x7F
@@ -2242,7 +2311,7 @@ class StarfishApp:
             self.ext_midi_map[raw_note] = midi
             self.ext_sustain_held.discard(midi)
             # Auto-arm recording on first MIDI keyboard note while on REC page
-            if self.page == "REC" and int(self.ui.get("rec_auto_arm", 0)) and not self.recording:
+            if synth_ok and self.page == "REC" and int(self.ui.get("rec_auto_arm", 0)) and not self.recording:
                 self.recording = True
                 if not self.playing:
                     self.playing = True
@@ -2251,27 +2320,28 @@ class StarfishApp:
                     self.rec_last_beat_idx = -1
                     self.lib.mp_set_playing(1)
                 self.show_hud("AUTO-ARM REC ON!", 0.9)
-            if self.ui["prog_style"] > 0 and int(self.ui["prog_mode"]) == 0:
+            if prog_ok and self.ui["prog_style"] > 0 and int(self.ui["prog_mode"]) == 0:
                 self.prog_key_trig_bar = (self.prog_key_trig_bar + 1) % max(4, int(self.ui["prog_bars"]))
             if midi not in self.held_notes:
                 self.held_notes.append(midi)
-            if self.ideas_mode and self.ideas_rec_armed and not self.playing:
+            if synth_ok and self.ideas_mode and self.ideas_rec_armed and not self.playing:
                 self._ideas_arm_trigger(now)
-            if self.ideas_mode and self.recording and self.playing:
+            if synth_ok and self.ideas_mode and self.recording and self.playing:
                 self._ideas_note_on(midi, vel, now)
-            elif self.recording and self.playing:
+            elif synth_ok and self.recording and self.playing:
                 self.rec_active_notes[midi] = (self._rec_step_now(now), vel)
-            if self.ui["arp_latch"]:
+            if arp_ok and self.ui["arp_latch"]:
                 if not self.ui["arp_on"]:
                     self.ui["arp_on"] = 1
                     self.arp_next_t = now
                     self.show_hud("ARP + LATCH ACTIVE", 0.9)
                 self._arp_latch_add_note(midi)
-            if self.ideas_mode:
-                self._ideas_live_note_on(midi, vel)
-            elif not self.ui["arp_on"]:
-                self.lib.mp_note_track(int(midi), vel, 0)
-            self.lib.mp_aftertouch(vel)
+            if synth_ok:
+                if self.ideas_mode:
+                    self._ideas_live_note_on(midi, vel)
+                elif not self.ui["arp_on"]:
+                    self.lib.mp_note_track(int(midi), vel, 0)
+                self.lib.mp_aftertouch(vel)
             if self._last_midi_ch != ch:
                 self._last_midi_ch = ch
                 self.last_midi_in_hud = now
@@ -2996,6 +3066,7 @@ class StarfishApp:
         self.notes_mode = False
         self.perform_mode = False
         self._scan_ni_sd_plugins(quiet=True)
+        self._scan_samples_dir(quiet=True)
         self.show_hud("SAMPLE MODE (TOP 1-4: TAB)", 1.2)
 
     def _scan_ni_sd_plugins(self, quiet=False):
@@ -3059,6 +3130,53 @@ class StarfishApp:
         if not quiet:
             self.show_hud(f"SD SCAN: {len(self.sample_plugins)} FOUND", 1.0)
 
+    def _scan_samples_dir(self, target_dir=None, quiet=False):
+        """Scan fixed ./Samples/ folder (nested subfolders supported, up to 16 active pad entries)."""
+        root = os.path.abspath(self.sample_root_dir)
+        cur = os.path.abspath(target_dir if target_dir else self.sample_cur_path)
+        if not cur.startswith(root):
+            cur = root
+        self.sample_cur_path = cur
+        entries = []
+        if cur != root:
+            entries.append(("..", os.path.dirname(cur), True))
+        if os.path.isdir(cur):
+            try:
+                names = sorted(os.listdir(cur), key=lambda s: s.lower())
+                dirs = [nm for nm in names if not nm.startswith(".") and os.path.isdir(os.path.join(cur, nm))]
+                wavs = [nm for nm in names if not nm.startswith(".") and nm.lower().endswith(".wav") and os.path.isfile(os.path.join(cur, nm))]
+                for dn in dirs:
+                    if len(entries) >= 16:
+                        break
+                    entries.append((dn[:15], os.path.join(cur, dn), True))
+                for wn in wavs:
+                    if len(entries) >= 16:
+                        break
+                    stem = os.path.splitext(wn)[0]
+                    entries.append((stem[:15], os.path.join(cur, wn), False))
+            except Exception:
+                pass
+        self.sample_dir_entries = entries[:16]
+        if self.sample_step_lane >= max(1, len(self.sample_dir_entries)):
+            self.sample_step_lane = 0
+        if not quiet:
+            rel = os.path.relpath(cur, root)
+            lbl = "Samples/" if rel == "." else f"Samples/{rel}"
+            self.show_hud(f"{lbl[:16]} ({len(self.sample_dir_entries)})", 0.9)
+
+    def _tick_sample_seq(self, now):
+        if not (self.sample_mode and (self.sample_sub & 3) == 3 and self.playing):
+            return
+        step_dur = 15.0 / max(40.0, float(self.bpm))
+        if self.sample_last_step_t <= 0.0:
+            self.sample_last_step_t = now
+            return
+        if (now - self.sample_last_step_t) >= step_dur:
+            self.sample_last_step_t += step_dur
+            if (now - self.sample_last_step_t) > step_dur * 2.0:
+                self.sample_last_step_t = now
+            self.sample_step_cur = (self.sample_step_cur + 1) & 15
+
     def _toggle_drums_sync(self):
         """GROUP D + PLAY: Toggle drums in sync without stopping the main playhead."""
         if self.sample_mode:
@@ -3114,13 +3232,14 @@ class StarfishApp:
                 "events": [],
                 "preset_idx": -1,
                 "inst_presets": [-1] * IDEAS_MAX_INST,
-                "inst_mute": 0,
+                "inst_mute": 0xFF,  # v24: all 8 instruments start OFF until user enables/records them
                 "inst_xpose": [0] * IDEAS_MAX_INST,
                 "inst_cut": [None] * IDEAS_MAX_INST,
                 "inst_res": [None] * IDEAS_MAX_INST,
                 "inst_vol": [85] * IDEAS_MAX_INST,
                 "inst_pan": [50] * IDEAS_MAX_INST,
                 "inst_sc": [0] * IDEAS_MAX_INST,
+                "name": "",
             })
         return parts
 
@@ -3131,9 +3250,11 @@ class StarfishApp:
             ip = [base_p] + [-1] * (IDEAS_MAX_INST - 1)
             part["inst_presets"] = ip
         if "inst_mute" not in part:
-            part["inst_mute"] = 0
+            part["inst_mute"] = 0xFF
         if "drums" not in part:
             part["drums"] = 0
+        if "name" not in part or not isinstance(part.get("name"), str):
+            part["name"] = ""
         xp = part.get("inst_xpose")
         if not isinstance(xp, list) or len(xp) != IDEAS_MAX_INST:
             part["inst_xpose"] = [0] * IDEAS_MAX_INST
@@ -3195,13 +3316,14 @@ class StarfishApp:
                                 "events": norm_evts,
                                 "preset_idx": base_p,
                                 "inst_presets": ip,
-                                "inst_mute": int(p.get("inst_mute", 0)) & 0xFF,
+                                "inst_mute": int(p.get("inst_mute", 0xFF)) & 0xFF,
                                 "inst_xpose": xp,
                                 "inst_cut": ic,
                                 "inst_res": ir,
                                 "inst_vol": iv,
                                 "inst_pan": ipn,
                                 "inst_sc": isc,
+                                "name": str(p.get("name", ""))[:11],
                             }
                         self.ideas_parts = clean
                     ch = raw.get("chain")
@@ -3496,10 +3618,27 @@ class StarfishApp:
         part["inst_cut"][ti] = None
         part["inst_res"][ti] = None
         self._ideas_push_track_preset(sp, ti, target)
+        self._ideas_audition_track(ti, part)
         self._save_ideas()
         bk = str(self.presets[target].get("bank", "?"))
         pname = str(self.presets[target].get("name", "SYNTH"))[:13]
         self.show_hud(f"T{ti + 1} BNK {bk}: {pname}", 0.95)
+
+    def _ideas_audition_track(self, track_idx, part=None, midi=60, vel=98, dur=0.34):
+        """Play an audible preview note when browsing bank/preset even if track is OFF/muted."""
+        ti = int(track_idx) & 7
+        now = time.monotonic()
+        self.ideas_audition_until[ti] = now + dur + 0.08
+        self._ideas_sync_mt_mutes()
+        if part is None:
+            part = self._ideas_ensure_part_fields(self.ideas_parts[self.ideas_sel_part % IDEAS_MAX_PARTS])
+        xp = int(part["inst_xpose"][ti]) if "inst_xpose" in part else 0
+        aud_m = max(24, min(108, int(midi) + xp))
+        if hasattr(self.lib, "mp_mt_note"):
+            self.lib.mp_mt_note(ti, aud_m, max(40, min(127, int(vel))))
+        else:
+            self.lib.mp_note_track(aud_m, max(40, min(127, int(vel))), 0)
+        self.ideas_playing_offs.append((now + dur, ti, aud_m))
 
     def _ideas_arm_trigger(self, now):
         """Auto-start IDEAS recording on the very first incoming note when REC is armed."""
@@ -3568,9 +3707,16 @@ class StarfishApp:
 
     def _ideas_sync_mt_mutes(self):
         part = self._ideas_ensure_part_fields(self.ideas_parts[self.ideas_play_part % IDEAS_MAX_PARTS])
-        mask = int(part.get("inst_mute", 0)) & 0xFF
+        mask = int(part.get("inst_mute", 0xFF)) & 0xFF
         if self.ideas_others_mute:
             mask |= (~(1 << (int(self.ideas_active_lane) & 7))) & 0xFF
+        now = time.monotonic()
+        # Temporarily unmute any track currently auditioning a preset preview
+        for ati in list(self.ideas_audition_until.keys()):
+            if now < self.ideas_audition_until[ati]:
+                mask &= ~(1 << (int(ati) & 7))
+            else:
+                self.ideas_audition_until.pop(ati, None)
         if hasattr(self.lib, "mp_mt_set_mute"):
             self.lib.mp_mt_set_mute(mask)
 
@@ -3898,6 +4044,12 @@ class StarfishApp:
                 else:
                     still.append(item)
             self.ideas_playing_offs = still
+        if self.ideas_audition_until:
+            expired = [ati for ati, et in self.ideas_audition_until.items() if now >= et]
+            if expired:
+                for ati in expired:
+                    self.ideas_audition_until.pop(ati, None)
+                self._ideas_sync_mt_mutes()
         if not self.playing:
             return
         bpm = max(40.0, float(self.bpm))
@@ -3935,6 +4087,14 @@ class StarfishApp:
                 self._ideas_sync_mutes()
                 tot_s = self._ideas_part_steps(self.ideas_play_part)
                 elapsed_s = 0.0
+            elif not self.ideas_loop_on:
+                # ONCE mode: stop cleanly at end of part so LOOP/ONCE pill matches playback
+                self.playing = False
+                self.ideas_last_step = -1.0
+                self.ideas_last_beat = -1
+                self._ideas_stop_playing_notes()
+                self.lib.mp_set_playing(0)
+                return
             else:
                 self.ideas_play_start_t = now - (elapsed_s % tot_s) * step_dur
                 elapsed_s = elapsed_s % tot_s
@@ -4765,6 +4925,9 @@ class StarfishApp:
             self.ui["view_bar"] = (int(self.lib.mp_get_cur_step()) // 16) & 3
 
         # v24: Pad Mode is 100% standalone — bypass LFO Gate Sync, Notes, PROG, REC loop, and ARP completely!
+        if self.sample_mode:
+            self._tick_sample_seq(now)
+            return
         if self.autojam_mode:
             return
         if self.ideas_mode:
@@ -5359,11 +5522,17 @@ class StarfishApp:
                         ("CHAOS", "ui", "rand_chaos", 20, 100, "%"),
                         ("BANK X", "ui", "save_slot", 0, BANK_X_SLOTS - 1, "SL")]
             if sub == 3:
-                # v22: PAN MODE & LIM MODE moved to MIXER 2/3 (MASTER BUS); replaced with OUT TRIM & BT MODE
+                # v24: All 4 independent MIDI channels on GLO 4/5
                 return [("SYNTH CH", "ui", "midi_synth_ch", 0, 16, "CH"),
-                        ("DRUM CH", "ui", "midi_drum_ch", 0, 16, "CD"),
+                        ("ARP CH", "ui", "midi_arp_ch", 0, 16, "CH"),
+                        ("PROG CH", "ui", "midi_prog_ch", 0, 16, "CH"),
+                        ("DRUM CH", "ui", "midi_drum_ch", 0, 16, "CD")]
+            if sub == 4:
+                # v24: Screensaver idle time + OUT TRIM, BT MODE, SPARE slot on GLO 5/5
+                return [("IDLE TIME", "ui", "ss_timeout", 0, len(SS_TIMEOUT_LABELS) - 1, "SS"),
                         ("OUT TRIM", "ui", "out_mode", 0, len(OUT_MODES) - 1, "OM"),
-                        ("BT MODE", "ui", "bt_mode", 0, 3, "BT")]
+                        ("BT MODE", "ui", "bt_mode", 0, 3, "BT"),
+                        ("SPARE", "ui", "ss_spare", 0, 0, "SP")]
             return [("ROOT", "ui", "root", 0, 11, "RK"),
                     ("SCALE", "ui", "scale", 0, len(SCALE_NAMES) - 1, "SC"),
                     ("MST TUNE", "ui", "master_tune", -12, 12, "SM"),
@@ -5589,6 +5758,8 @@ class StarfishApp:
         if unit == "RN": return f"GEN #{self.ui['rand_count']}" if self.ui["rand_count"] else "TURN!"
         if unit == "CH": return "OMNI" if iv == 0 else str(iv)
         if unit == "CD": return "OFF" if iv == 0 else str(iv)
+        if unit == "SS": return SS_TIMEOUT_LABELS[iv % len(SS_TIMEOUT_LABELS)]
+        if unit == "SP": return "READY"
         if unit == "BT": return BT_MODES[iv & 3]
         if unit == "OM": return OUT_MODES[iv % len(OUT_MODES)]
         if unit == "OF": return "ON" if iv else "OFF"
@@ -5605,6 +5776,7 @@ class StarfishApp:
     def on_knob(self, knob, delta):
         if not delta:
             return
+        self._wake_screensaver()
         if self.ideas_mode:
             if self.recording and self.playing:
                 self.ideas_rec_knobs = min(99, self.ideas_rec_knobs + 1)
@@ -5869,6 +6041,12 @@ class StarfishApp:
                 self.prog_last_bar = -1
             elif key == "theme":
                 self.show_hud(f"THEME: {THEME_NAMES[int(nv) % 8]}", 0.9)
+            elif key == "ss_timeout":
+                self.save_global_state()
+                self.last_activity_t = time.monotonic()
+                if int(nv) == 0:
+                    self.screensaver_on = False
+                self.show_hud(f"SCREENSAVER: {SS_TIMEOUT_LABELS[int(nv) % len(SS_TIMEOUT_LABELS)]}", 0.9)
             elif key in ("euc_hits", "euc_rot"):
                 dp = self.drum_params[self.sel_drum & 7]
                 hits = int(self.ui["euc_hits"])
@@ -6026,6 +6204,8 @@ class StarfishApp:
                                 if bname not in self.btn_down:
                                     self.unknown_btn_logs += 1
                                     self.log(f"btn pressed: {bname} (bit {bbit})")
+                if new_evs:
+                    self._wake_screensaver()
                 for ev in new_evs:
                     self.boot_until = 0.0
                     now_ev = time.monotonic()
@@ -6299,7 +6479,9 @@ class StarfishApp:
                             self.sample_sub = ns
                             if ns == 0:
                                 self._scan_ni_sd_plugins(quiet=True)
-                            lbls = ("PLUGIN (SD)", "GRANULAR", "RESAMPLE", "SAMPLE (EXT)")
+                            elif ns == 3:
+                                self._scan_samples_dir(quiet=True)
+                            lbls = ("PLUGIN (SD)", "GRANULAR", "RESAMPLE", "SAMPLE SEQ")
                             self.show_hud(f"SAMPLE: {lbls[ns]}", 0.9)
                     elif ev.startswith("IDEAS_TRK_"):
                         if self.ideas_mode:
@@ -6522,7 +6704,13 @@ class StarfishApp:
                             else:
                                 self.show_hud("PLAYING" if not self.recording else "REC + PLAYING", 0.8)
                     elif ev == "STOP":
-                        if self.ideas_mode and self.ideas_browser_open:
+                        if self.ideas_mode and self.ideas_kb_open:
+                            self.ideas_kb_open = False
+                            self.show_hud("NAME CANCELLED", 0.75)
+                        elif self.ideas_mode and self.ideas_part_edit_open:
+                            self.ideas_part_edit_open = False
+                            self.show_hud("SUMMARY CLOSED", 0.75)
+                        elif self.ideas_mode and self.ideas_browser_open:
                             self.ideas_browser_open = False
                             self.show_hud("BROWSER CLOSED", 0.75)
                         elif self.ideas_mode and self.ideas_take_confirm:
@@ -6790,6 +6978,7 @@ class StarfishApp:
                 delta = n.wrapped_delta(pos, self.enc_pos, n.ENCODER_STEPS, 7)
                 if delta:
                     now_enc = time.monotonic()
+                    self._wake_screensaver(now_enc)
                     self.boot_until = 0.0
                     step = 1 if delta > 0 else -1
                     if now_enc < self.vol_overlay_until:
@@ -6876,8 +7065,25 @@ class StarfishApp:
                                     self.show_hud(f"NOTE #{nxt_n + 1}/{len(idxs)} @{float(ev_n[0]):.1f}", 0.85)
                                 else:
                                     self.show_hud(f"SEL: ALL ({len(idxs)}N)", 0.8)
+                        elif self.ideas_kb_open:
+                            self.ideas_kb_idx = (int(self.ideas_kb_idx) + step) % 42
+                        elif self.ideas_part_edit_open:
+                            sp = self.ideas_sel_part % IDEAS_MAX_PARTS
+                            part = self._ideas_ensure_part_fields(self.ideas_parts[sp])
+                            f = int(self.ideas_part_edit_field) % 3
+                            if f == 0:
+                                part["type"] = (int(part["type"]) + step) & 7
+                                self._save_ideas()
+                                self.show_hud(f"TYPE: {IDEAS_PART_TYPES[part['type']]}", 0.8)
+                            elif f == 2:
+                                cur_b = int(part["bars"])
+                                bi = IDEAS_BAR_OPTS.index(cur_b) if cur_b in IDEAS_BAR_OPTS else 2
+                                nb = IDEAS_BAR_OPTS[(bi + step) % len(IDEAS_BAR_OPTS)]
+                                part["bars"] = nb
+                                self._save_ideas()
+                                self.show_hud(f"LENGTH: {nb} BARS", 0.8)
                         elif self.ideas_browser_open and self.presets:
-                            # 4D encoder TURN browses ROM presets for the active track inside browser overlay
+                            # 4D encoder TURN browses ROM presets + audible preview even if muted!
                             sp = self.ideas_sel_part % IDEAS_MAX_PARTS
                             ti = int(self.ideas_active_lane) & 7
                             part = self._ideas_ensure_part_fields(self.ideas_parts[sp])
@@ -6888,12 +7094,13 @@ class StarfishApp:
                             part["inst_cut"][ti] = None
                             part["inst_res"][ti] = None
                             self._ideas_push_track_preset(sp, ti, nxt_pi)
+                            self._ideas_audition_track(ti, part)
                             self._save_ideas()
                             bk = str(self.presets[nxt_pi].get("bank", ""))
                             pname = str(self.presets[nxt_pi].get("name", "SYNTH"))[:14]
                             self.show_hud(f"T{ti + 1} [{bk}] {pname}", 0.9)
                         elif self.presets:
-                            # Quick scroll preset directly in Song Mode too
+                            # Quick scroll preset directly in Song Mode + audible preview
                             sp = self.ideas_sel_part % IDEAS_MAX_PARTS
                             ti = int(self.ideas_active_lane) & 7
                             part = self._ideas_ensure_part_fields(self.ideas_parts[sp])
@@ -6904,10 +7111,16 @@ class StarfishApp:
                             part["inst_cut"][ti] = None
                             part["inst_res"][ti] = None
                             self._ideas_push_track_preset(sp, ti, nxt_pi)
+                            self._ideas_audition_track(ti, part)
                             self._save_ideas()
                             bk = str(self.presets[nxt_pi].get("bank", ""))
                             pname = str(self.presets[nxt_pi].get("name", "SYNTH"))[:14]
                             self.show_hud(f"T{ti + 1} [{bk}] {pname}", 0.9)
+                    elif self.sample_mode and (self.sample_sub & 3) == 3:
+                        n_ent = max(1, len(self.sample_dir_entries))
+                        self.sample_step_lane = (int(self.sample_step_lane) + step) % n_ent
+                        if self.sample_dir_entries:
+                            self.show_hud(f"L{self.sample_step_lane + 1:02d}: {self.sample_dir_entries[self.sample_step_lane][0]}", 0.75)
                     elif self.page == "SEQ":
                         # v23: In SEQ mode, 4D encoder picks Drum Kits (never Synth presets)
                         self._apply_drum_kit(self.drum_kit + step, show_hud=True)
@@ -6928,6 +7141,7 @@ class StarfishApp:
             if not initial:
                 now_nav = time.monotonic()
                 for ev in nav - self.nav_down:
+                    self._wake_screensaver(now_nav)
                     self.boot_until = 0.0
                     if now_nav < self.vol_overlay_until or now_nav < self.tempo_overlay_until or now_nav < self.swing_overlay_until:
                         if ev == "push":
@@ -6936,6 +7150,19 @@ class StarfishApp:
                             self.swing_overlay_until = 0.0
                         continue
                     if ev == "push":
+                        if self.sample_mode:
+                            if (self.sample_sub & 3) == 0:
+                                self._scan_ni_sd_plugins(quiet=False)
+                            elif (self.sample_sub & 3) == 3:
+                                if self.sample_dir_entries and 0 <= self.sample_step_lane < len(self.sample_dir_entries):
+                                    nm, fullp, is_d = self.sample_dir_entries[self.sample_step_lane]
+                                    if is_d:
+                                        self._scan_samples_dir(fullp, quiet=False)
+                                    else:
+                                        self.show_hud(f"WAV: {nm}", 0.85)
+                                else:
+                                    self._scan_samples_dir(quiet=False)
+                            continue
                         if self.page == "SAVE" and self.save_bank_x_only:
                             slot = int(self.ui["save_slot"]) % BANK_X_SLOTS
                             if self.save_confirm_open:
@@ -6951,6 +7178,57 @@ class StarfishApp:
                                 self.save_bank_x_only = False
                                 self.page = self.save_prev_page if self.save_prev_page and self.save_prev_page != "SAVE" else "HOME"
                         elif self.ideas_mode:
+                            if self.ideas_kb_open:
+                                # Handle OG M+ keyboard key activation
+                                ki = int(self.ideas_kb_idx)
+                                sp = self.ideas_sel_part % IDEAS_MAX_PARTS
+                                part = self._ideas_ensure_part_fields(self.ideas_parts[sp])
+                                if ki == 40:
+                                    self.ideas_kb_open = False
+                                    self.show_hud("NAME CANCELLED", 0.75)
+                                elif ki == 41:
+                                    part["name"] = self.ideas_kb_buf.strip()[:11]
+                                    self.ideas_kb_open = False
+                                    self._save_ideas()
+                                    self.show_hud(f"SAVED: {part['name'] or 'DEFAULT'}", 0.9)
+                                elif ki == 39:
+                                    self.ideas_kb_buf = self.ideas_kb_buf[:-1]
+                                elif ki == 38:
+                                    if len(self.ideas_kb_buf) < 11:
+                                        self.ideas_kb_buf += " "
+                                elif 0 <= ki < 38:
+                                    if len(self.ideas_kb_buf) < 11:
+                                        self.ideas_kb_buf += IDEAS_KB_CHARS[ki]
+                                continue
+                            if self.shift_down:
+                                # SHIFT + 4D PUSH toggles Part Summary Editor cleanly!
+                                self.ideas_part_edit_open = not self.ideas_part_edit_open
+                                self.ideas_kb_open = False
+                                self.ideas_browser_open = False
+                                self.ideas_part_edit_field = 0
+                                self.show_hud("PART SUMMARY" if self.ideas_part_edit_open else "SUMMARY CLOSED", 0.85)
+                                continue
+                            if self.ideas_part_edit_open:
+                                f = int(self.ideas_part_edit_field) % 3
+                                sp = self.ideas_sel_part % IDEAS_MAX_PARTS
+                                part = self._ideas_ensure_part_fields(self.ideas_parts[sp])
+                                if f == 1:
+                                    self.ideas_kb_buf = str(part.get("name", ""))[:11]
+                                    self.ideas_kb_idx = 10
+                                    self.ideas_kb_open = True
+                                    self.show_hud("KEYBOARD (ENTER/CANCEL)", 0.9)
+                                elif f == 0:
+                                    part["type"] = (int(part["type"]) + 1) & 7
+                                    self._save_ideas()
+                                    self.show_hud(f"TYPE: {IDEAS_PART_TYPES[part['type']]}", 0.8)
+                                else:
+                                    cur_b = int(part["bars"])
+                                    bi = IDEAS_BAR_OPTS.index(cur_b) if cur_b in IDEAS_BAR_OPTS else 2
+                                    nb = IDEAS_BAR_OPTS[(bi + 1) % len(IDEAS_BAR_OPTS)]
+                                    part["bars"] = nb
+                                    self._save_ideas()
+                                    self.show_hud(f"LENGTH: {nb} BARS", 0.8)
+                                continue
                             if self.ideas_take_confirm:
                                 if int(self.ideas_take_sel) == 0:
                                     self._ideas_keep_take()
@@ -6970,10 +7248,6 @@ class StarfishApp:
                                 continue
                             ti = int(self.ideas_active_lane) & 7
                             part = self._ideas_ensure_part_fields(self.ideas_parts[self.ideas_sel_part % IDEAS_MAX_PARTS])
-                            if self.sample_mode:
-                                if (self.sample_sub & 3) == 0:
-                                    self._scan_ni_sd_plugins(quiet=False)
-                                continue
                             if self.ideas_edit_mode:
                                 # 4D PUSH toggles ALL <-> #1 single note selection and auditions it
                                 idxs = self._ideas_slot_event_indices(part, ti)
@@ -7039,7 +7313,12 @@ class StarfishApp:
                                 pname = self.presets[self.preset_idx].get("name", "PRESET") if self.presets else "PRESET"
                                 self.show_hud(f"LOADED: {pname[:18]}", 1.1)
                     elif ev in ("up", "down"):
-                        if self.page == "SAVE" and self.save_bank_x_only:
+                        if self.sample_mode and (self.sample_sub & 3) == 3:
+                            n_ent = max(1, len(self.sample_dir_entries))
+                            self.sample_step_lane = (int(self.sample_step_lane) + (-1 if ev == "up" else 1)) % n_ent
+                            if self.sample_dir_entries:
+                                self.show_hud(f"L{self.sample_step_lane + 1:02d}: {self.sample_dir_entries[self.sample_step_lane][0]}", 0.75)
+                        elif self.page == "SAVE" and self.save_bank_x_only:
                             if self.save_confirm_open:
                                 self.save_confirm_open = False
                                 self.show_hud("SAVE CANCELLED", 0.8)
@@ -7049,7 +7328,25 @@ class StarfishApp:
                                 self.ui["save_slot"] = ns
                                 self.show_hud(f"BANK X{ns:03d} {'[USED]' if str(ns) in self.bank_x else '[EMPTY]'}", 0.8)
                         elif self.ideas_mode:
-                            if self.ideas_take_confirm:
+                            if self.ideas_kb_open:
+                                ki = int(self.ideas_kb_idx)
+                                if ev == "up":
+                                    if ki >= 40:
+                                        self.ideas_kb_idx = 32 if ki == 40 else 37
+                                    elif ki >= 10:
+                                        self.ideas_kb_idx = ki - 10
+                                    else:
+                                        self.ideas_kb_idx = 40 if ki < 5 else 41
+                                else:
+                                    if ki >= 40:
+                                        self.ideas_kb_idx = 2 if ki == 40 else 7
+                                    elif ki >= 30:
+                                        self.ideas_kb_idx = 40 if (ki - 30) < 5 else 41
+                                    else:
+                                        self.ideas_kb_idx = ki + 10
+                            elif self.ideas_part_edit_open:
+                                self.ideas_part_edit_field = (int(self.ideas_part_edit_field) + (-1 if ev == "up" else 1)) % 3
+                            elif self.ideas_take_confirm:
                                 self._ideas_discard_take()
                             elif self.ideas_erase_confirm:
                                 self.ideas_erase_confirm = False
@@ -7081,8 +7378,8 @@ class StarfishApp:
                                 # Inside preset browser overlay: 4D UP/DOWN jumps preset BANK
                                 self._ideas_jump_bank(-1 if ev == "up" else 1)
                             else:
-                                # IDEAS Song Mode: 4D UP/DOWN scrolls between the 32 parts (±4 rows!)
-                                dlt = -4 if ev == "up" else 4
+                                # v24 FIX: bottom-to-top matrix (P1..P4 bottom, P13..P16 top) => UP=+4, DOWN=-4!
+                                dlt = 4 if ev == "up" else -4
                                 self.ideas_sel_part = (self.ideas_sel_part + dlt) % IDEAS_MAX_PARTS
                                 self.ideas_play_part = self.ideas_sel_part
                                 self.ideas_edit_note = -1
@@ -7105,7 +7402,32 @@ class StarfishApp:
                                 self.ui["save_slot"] = ns
                                 self.show_hud(f"BANK X{ns:03d} {'[USED]' if str(ns) in self.bank_x else '[EMPTY]'}", 0.8)
                         elif self.ideas_mode:
-                            if self.ideas_take_confirm:
+                            if self.ideas_kb_open:
+                                ki = int(self.ideas_kb_idx)
+                                d = 1 if ev == "right" else -1
+                                if ki >= 40:
+                                    self.ideas_kb_idx = 41 if ki == 40 else 40
+                                else:
+                                    r = ki // 10
+                                    c = (ki % 10 + d) % 10
+                                    self.ideas_kb_idx = r * 10 + c
+                            elif self.ideas_part_edit_open:
+                                sp = self.ideas_sel_part % IDEAS_MAX_PARTS
+                                part = self._ideas_ensure_part_fields(self.ideas_parts[sp])
+                                f = int(self.ideas_part_edit_field) % 3
+                                d = 1 if ev == "right" else -1
+                                if f == 0:
+                                    part["type"] = (int(part["type"]) + d) & 7
+                                    self._save_ideas()
+                                    self.show_hud(f"TYPE: {IDEAS_PART_TYPES[part['type']]}", 0.8)
+                                elif f == 2:
+                                    cur_b = int(part["bars"])
+                                    bi = IDEAS_BAR_OPTS.index(cur_b) if cur_b in IDEAS_BAR_OPTS else 2
+                                    nb = IDEAS_BAR_OPTS[(bi + d) % len(IDEAS_BAR_OPTS)]
+                                    part["bars"] = nb
+                                    self._save_ideas()
+                                    self.show_hud(f"LENGTH: {nb} BARS", 0.8)
+                            elif self.ideas_take_confirm:
                                 self.ideas_take_sel = 1 if ev == "right" else 0
                             elif self.ideas_erase_confirm:
                                 self.ideas_erase_sel = max(0, min(2, int(self.ideas_erase_sel) + (1 if ev == "right" else -1)))
@@ -7165,6 +7487,7 @@ class StarfishApp:
                 if pnum < 0 or pnum >= 16:
                     continue
                 if kind in (n.PAD_SWITCH_ON, n.PAD_HIT_ON):
+                    self._wake_screensaver()
                     self.boot_until = 0.0
                     if not self.pad_down[pad]:
                         self.pad_down[pad] = True
@@ -7190,6 +7513,12 @@ class StarfishApp:
                                     self.show_hud(f"PAD {pnum + 1}: {self.sample_plugins[pnum][0]}", 1.0)
                                 else:
                                     self.show_hud(f"PAD {pnum + 1}: EMPTY", 0.75)
+                            elif (self.sample_sub & 3) == 3:
+                                # Elektron-style 16-step pad sequencer toggle!
+                                ln = int(self.sample_step_lane) & 15
+                                self.sample_step_bits[ln] ^= (1 << pnum)
+                                on_now = bool((self.sample_step_bits[ln] >> pnum) & 1)
+                                self.show_hud(f"L{ln + 1:02d} STEP {pnum + 1:02d}: {'ON' if on_now else 'OFF'}", 0.65)
                         elif self.autojam_mode:
                             # v21: Tapping pad 0..15 selects that Lucid Rhythms visual on Track 0 (Synth voice)
                             self._apply_autojam_scene(pnum)
@@ -7730,7 +8059,19 @@ class StarfishApp:
         unmatched_pcs = {m % 12 for m in active_midis if m not in visible_set}
         for pad in range(n.NUM_PADS):
             pnum = n.PAD_NUMBER[pad] - 1
-            if self.autojam_mode:
+            if self.sample_mode and (self.sample_sub & 3) == 3:
+                ln = int(self.sample_step_lane) & 15
+                on = bool((int(self.sample_step_bits[ln]) >> pnum) & 1)
+                is_cur = self.playing and (pnum == (int(self.sample_step_cur) & 15))
+                if is_cur:
+                    leds[n.LED_PAD + pad] = n.led_byte(cw, n.BRIGHT)
+                elif on:
+                    leds[n.LED_PAD + pad] = n.led_byte(cp, n.BRIGHT)
+                elif (pnum & 3) == 0:
+                    leds[n.LED_PAD + pad] = n.led_byte(ca, n.DIM)
+                else:
+                    leds[n.LED_PAD + pad] = n.led_byte(cb, n.DIM)
+            elif self.autojam_mode:
                 act = (pnum == self.autojam_scene)
                 sc_col = cw if act else aj_nonpurple[pnum % len(aj_nonpurple)]
                 leds[n.LED_PAD + pad] = n.led_byte(sc_col, n.BRIGHT if act else n.DIM)
@@ -8374,6 +8715,50 @@ class StarfishApp:
             else:
                 st.sample_plugin_names[pi_s].value = b""
         st.sample_scan_path = _cstr(self.sample_scan_path, 48)
+        # v24: IDEAS 8-track mini-lane density dots & custom part names
+        for _li in range(8):
+            for _si in range(16):
+                st.ideas_inst_lane_dots[_li][_si] = 0
+        for ev in evts:
+            if not isinstance(ev, (list, tuple)) or len(ev) < 1:
+                continue
+            _ln = self._ideas_event_lane(ev)
+            _sl = max(0, min(15, int((float(ev[0]) / float(sel_steps)) * 16.0)))
+            if st.ideas_inst_lane_dots[_ln][_sl] < 3:
+                st.ideas_inst_lane_dots[_ln][_sl] += 1
+        for _pi in range(IDEAS_MAX_PARTS):
+            st.ideas_part_names[_pi].value = _cstr(self.ideas_parts[_pi].get("name", ""), 12)
+        st.ideas_part_edit_open = 1 if (self.ideas_mode and self.ideas_part_edit_open) else 0
+        st.ideas_part_edit_field = int(self.ideas_part_edit_field) % 3
+        st.ideas_kb_open = 1 if (self.ideas_mode and self.ideas_kb_open) else 0
+        st.ideas_kb_idx = max(0, min(41, int(self.ideas_kb_idx)))
+        st.ideas_kb_buf = _cstr(self.ideas_kb_buf, 16)
+        # v24: Celestial galaxy screensaver idle timer
+        _ss_idx = max(0, min(len(SS_TIMEOUT_SECS) - 1, int(self.ui.get("ss_timeout", 2))))
+        _ss_secs = SS_TIMEOUT_SECS[_ss_idx]
+        if _ss_secs > 0 and not self.playing and not self.recording and (now - self.last_activity_t) >= _ss_secs:
+            self.screensaver_on = True
+        elif _ss_secs == 0:
+            self.screensaver_on = False
+        st.screensaver_on = 1 if self.screensaver_on else 0
+        st.screensaver_idx = _ss_idx
+        st.screensaver_t = float(now)
+        # v24: SAMPLE nested Samples/ browser + Elektron 16-step pad sequencer
+        st.sample_step_lane = int(self.sample_step_lane) & 15
+        st.sample_step_cur = int(self.sample_step_cur) & 15
+        for _si in range(16):
+            st.sample_step_bits[_si] = int(self.sample_step_bits[_si]) & 0xFFFF
+            if _si < len(self.sample_dir_entries):
+                st.sample_dir_entries[_si].value = _cstr(self.sample_dir_entries[_si][0], 16)
+                st.sample_is_dir[_si] = 1 if self.sample_dir_entries[_si][2] else 0
+            else:
+                st.sample_dir_entries[_si].value = b""
+                st.sample_is_dir[_si] = 0
+        _root = os.path.abspath(self.sample_root_dir)
+        _cur = os.path.abspath(self.sample_cur_path)
+        _rel = os.path.relpath(_cur, _root) if _cur.startswith(_root) else "."
+        st.sample_folder_depth = 0 if _rel == "." else min(16, _rel.count(os.sep) + 1)
+        st.sample_cur_dir = _cstr("Samples/" if _rel == "." else f"Samples/{_rel}", 32)
         return st
 
 
@@ -8600,8 +8985,8 @@ def main():
 
     nimh = load_demo()
     lib = ctypes.CDLL(so_path)
-    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 23:
-        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v23). Re-upload & rebuild via GitHub Actions.")
+    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 24:
+        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v24). Re-upload & rebuild via GitHub Actions.")
         sys.exit(1)
 
     lib.mp_set_gain.argtypes = (ctypes.c_float,)
