@@ -33,6 +33,7 @@ import struct
 import sys
 import threading
 import time
+import wave
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -157,8 +158,30 @@ DEFAULT_PAGE_SUBS = {
     "SAVE": ["BANK X SAVE"],
     "IDEAS": ["SONGWRITER"],
 }
-SS_TIMEOUT_LABELS = ("OFF", "30S", "1M", "2M", "5M", "10M", "15M")
-SS_TIMEOUT_SECS = (0, 30, 60, 120, 300, 600, 900)
+SS_TIMEOUT_LABELS = ("OFF", "30S", "1M", "2M", "5M", "10M", "15M", "NOW")
+SS_TIMEOUT_SECS = (0, 30, 60, 120, 300, 600, 900, 0)
+SAMPLE_PARAM_DEFS = (
+    # Bank 0: K1..K8
+    ("PITCH",  -24.0, 24.0, 0.0,  1.0),
+    ("LEN",      0.02, 1.0, 0.90, 0.02),
+    ("DRIVE",    0.0,  1.0, 0.0,  0.02),
+    ("FILTER",   0.0,  1.0, 1.0,  0.02),
+    ("RES",      0.0,  1.0, 0.08, 0.02),
+    ("PAN",      0.0,  1.0, 0.50, 0.02),
+    ("VOL",      0.0,  1.0, 0.85, 0.02),
+    ("COND",     0.0,  6.0, 0.0,  1.0),
+    # Bank 1: K9..K16 (SHIFT + LOCK)
+    ("ATTACK",   0.0,  1.0, 0.0,  0.02),
+    ("START",    0.0,  0.92,0.0,  0.02),
+    ("END",      0.08, 1.0, 1.0,  0.02),
+    ("CRUSH",    0.0,  1.0, 0.0,  0.02),
+    ("CHORUS",   0.0,  1.0, 0.0,  0.02),
+    ("REVERB",   0.0,  1.0, 0.12, 0.02),
+    ("DELAY",    0.0,  1.0, 0.0,  0.02),
+    ("RATCHET",  1.0,  4.0, 1.0,  1.0),
+)
+SAMPLE_COND_LABELS = ("100%", "75%", "50%", "25%", "1:2", "2:2", "1:4")
+SAMPLE_FILL_LABELS = ("OFF", "1/4", "1/2", "ALL")
 IDEAS_KB_CHARS = (
     "1","2","3","4","5","6","7","8","9","0",
     "Q","W","E","R","T","Y","U","I","O","P",
@@ -915,6 +938,26 @@ class StarfishGfxState(ctypes.Structure):
         ("screensaver_t", ctypes.c_float),
         ("sample_cur_dir", ctypes.c_char * 32),
         ("sample_dir_entries", (ctypes.c_char * 16) * 16),
+        # v25: exact Pad Mode clock sync, screensaver palette cycling, Elektron 16-slot + 8+8 virtual knobs + p-locks
+        ("autojam_sim_t", ctypes.c_float),
+        ("ss_color_mode", ctypes.c_uint8),
+        ("sample_knob_bank", ctypes.c_uint8),
+        ("sample_lock_step", ctypes.c_int8),
+        ("sample_replace_open", ctypes.c_uint8),
+        ("sample_plock_mask", ctypes.c_uint8 * 16),
+        ("sample_top_sel", ctypes.c_uint8),
+        ("sample_ratchet", ctypes.c_uint8),
+        ("sample_autofill", ctypes.c_uint8),
+        ("sample_len", ctypes.c_uint8),
+        ("sample_swing", ctypes.c_uint8),
+        ("sample_browser_open", ctypes.c_uint8),
+        ("sample_slot_loaded", ctypes.c_uint8 * 16),
+        ("sample_browser_cur", ctypes.c_uint8),
+        ("sample_v25_pad", ctypes.c_uint8 * 2),
+        ("sample_knob_disp", ctypes.c_float * 8),
+        ("sample_knob_lbl", (ctypes.c_char * 10) * 8),
+        ("sample_knob_val", (ctypes.c_char * 12) * 8),
+        ("sample_pending_wav", ctypes.c_char * 16),
     ]
 
 
@@ -1669,14 +1712,43 @@ class StarfishApp:
         self.sample_plugins = []        # list of (short_name, full_path) discovered on SD
         self.sample_plugin_sel = 0
         self.sample_scan_path = "NOT SCANNED"
-        # v24: Standalone nested Samples/ folder + Elektron 16-step pad sequencer
+        # v24/v25: Standalone nested Samples/ folder + Elektron 16-slot RAM WAV sampler & p-lock sequencer
         self.sample_root_dir = os.path.join(HERE, "Samples")
         self.sample_cur_path = self.sample_root_dir
         self.sample_dir_entries = []    # list of (short_name, full_path, is_dir) up to 16
-        self.sample_step_lane = 0
-        self.sample_step_cur = 0
+        self.sample_step_lane = 0       # active slot 0..15
+        self.sample_step_cur = 0        # live playhead 0..15
         self.sample_step_bits = [0] * 16
         self.sample_last_step_t = 0.0
+        self.sample_browser_open = False
+        self.sample_browser_cur = 0
+        self.sample_replace_open = False
+        self.sample_pending_wav = ("", "")
+        self.sample_knob_bank = 0       # 0=K1..K8, 1=K9..K16 (SHIFT + LOCK)
+        self.sample_lock_step = -1      # -1=none, 0..15=held step pad for p-locks
+        self.sample_held_pads = []
+        self.sample_pad_down_t = {}
+        self.sample_pad_plocked = set()
+        self.sample_top_sel = 0         # 0=TEMPO, 1=FILL, 2=RATCHET, 3=SWING, 4=LEN
+        self.sample_ratchet = 1         # 1..4
+        self.sample_autofill = 0        # 0..3
+        self.sample_len = 16            # 1..16
+        self.sample_swing = 50          # 50..75%
+        self.sample_loop_cnt = 0
+        self.sample_ratchet_q = []      # [(fire_t, slot, vel, p16), ...]
+        self.sample_slots = [
+            {
+                "name": "",
+                "path": "",
+                "loaded": False,
+                "params": [float(d[3]) for d in SAMPLE_PARAM_DEFS],
+                "plocks": {},
+            }
+            for _ in range(16)
+        ]
+        self.sample_knob_disp = [self._sample_norm_param(i, SAMPLE_PARAM_DEFS[i][3]) for i in range(8)]
+        self.sample_knob_target = list(self.sample_knob_disp)
+        self.sample_knob_last_anim = time.monotonic()
         self.group_d_used_combo = False
         self.lock_save_arm = -1         # -1=none, 0..15 awaiting 2nd click to overwrite
         self.lock_save_arm_t = 0.0
@@ -2028,7 +2100,8 @@ class StarfishApp:
 
     def save_global_state(self):
         self.global_state["master_gain_db"] = round(float(self.master_gain_db), 2)
-        self.global_state["ss_timeout"] = max(0, min(len(SS_TIMEOUT_LABELS) - 1, int(self.ui.get("ss_timeout", 2))))
+        _max_saved = len(SS_TIMEOUT_LABELS) - 2  # never persist transient "NOW" action
+        self.global_state["ss_timeout"] = max(0, min(_max_saved, int(self.ui.get("ss_timeout", 2))))
         self.global_state["page_sub_idx"] = {k: int(v) for k, v in self.sub_idx.items() if k != "MIXER"}
         self._save_json_dict(GLOBAL_STATE_PATH, self.global_state)
 
@@ -2282,9 +2355,11 @@ class StarfishApp:
         """Route external Bluetooth / USB MIDI keyboard input (4 independent channels: SYNTH, ARP, PROG, DRUM)."""
         if now is None:
             now = time.monotonic()
-        self._wake_screensaver(now)
-        self.midi_in_t = now
         kind, ch, a, b = ev
+        # v25: Only wake screensaver on deliberate note_on / pgm events (ignore BT/USB MIDI CC/bend/clock chatter!)
+        if (kind == "note_on" and int(b) > 0) or kind == "pgm":
+            self._wake_screensaver(now)
+        self.midi_in_t = now
         synth_ch = int(self.ui.get("midi_synth_ch", 0))
         arp_ch = int(self.ui.get("midi_arp_ch", 0))
         prog_ch = int(self.ui.get("midi_prog_ch", 0))
@@ -3157,25 +3232,281 @@ class StarfishApp:
             except Exception:
                 pass
         self.sample_dir_entries = entries[:16]
-        if self.sample_step_lane >= max(1, len(self.sample_dir_entries)):
-            self.sample_step_lane = 0
+        if self.sample_browser_cur >= max(1, len(self.sample_dir_entries)):
+            self.sample_browser_cur = 0
         if not quiet:
             rel = os.path.relpath(cur, root)
             lbl = "Samples/" if rel == "." else f"Samples/{rel}"
             self.show_hud(f"{lbl[:16]} ({len(self.sample_dir_entries)})", 0.9)
 
+    def _sample_norm_param(self, pid, val):
+        _, lo, hi, _, _ = SAMPLE_PARAM_DEFS[pid & 15]
+        if hi <= lo:
+            return 0.0
+        return max(0.0, min(1.0, (float(val) - lo) / (hi - lo)))
+
+    def _sample_fmt_param(self, pid, val):
+        pid = pid & 15
+        v = float(val)
+        if pid == 0:
+            return f"{v:+.0f}ST"
+        if pid == 3:
+            hz = int(90.0 * (200.0 ** max(0.0, min(1.0, v))))
+            return f"{hz/1000.0:.1f}k" if hz >= 1000 else f"{hz}Hz"
+        if pid == 5:
+            if abs(v - 0.5) < 0.03:
+                return "C"
+            return f"L{int((0.5 - v) * 200)}" if v < 0.5 else f"R{int((v - 0.5) * 200)}"
+        if pid == 7:
+            return SAMPLE_COND_LABELS[max(0, min(6, int(round(v))))]
+        if pid == 8:
+            ms = int(2.0 + v * v * 480.0)
+            return f"{ms}ms"
+        if pid == 15:
+            return f"x{max(1, min(4, int(round(v))))}"
+        return f"{int(round(max(0.0, min(1.0, v)) * 100.0))}%"
+
+    def _sample_sync_knob_targets(self, slot_idx=None, step_idx=None, snap=False):
+        ln = (self.sample_step_lane if slot_idx is None else int(slot_idx)) & 15
+        slot = self.sample_slots[ln]
+        pl = slot["plocks"].get(step_idx) if (step_idx is not None and 0 <= step_idx < 16) else None
+        base_i = 8 if (self.sample_knob_bank & 1) else 0
+        for i in range(8):
+            pid = base_i + i
+            v = pl[pid] if (pl and pid in pl) else slot["params"][pid]
+            nrm = self._sample_norm_param(pid, v)
+            self.sample_knob_target[i] = nrm
+            if snap:
+                self.sample_knob_disp[i] = nrm
+
+    def _decode_wav_to_float(self, path):
+        with wave.open(path, "rb") as wf:
+            ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            n_frames = wf.getnframes()
+            if ch not in (1, 2) or sw not in (1, 2, 3, 4) or n_frames < 2:
+                return None
+            max_frames = 48000 * 8
+            read_frames = min(n_frames, max_frames)
+            raw = wf.readframes(read_frames)
+        actual_frames = len(raw) // (ch * sw)
+        if actual_frames < 2:
+            return None
+        total = actual_frames * ch
+        buf = (ctypes.c_float * total)()
+        if sw == 1:
+            for i in range(total):
+                buf[i] = (raw[i] - 128) / 128.0
+        elif sw == 2:
+            vals = struct.unpack(f"<{total}h", raw[:total * 2])
+            inv = 1.0 / 32768.0
+            for i in range(total):
+                buf[i] = vals[i] * inv
+        elif sw == 3:
+            inv = 1.0 / 8388608.0
+            for i in range(total):
+                o = i * 3
+                b0, b1, b2 = raw[o], raw[o + 1], raw[o + 2]
+                v = b0 | (b1 << 8) | (b2 << 16)
+                if v & 0x800000:
+                    v -= 0x1000000
+                buf[i] = v * inv
+        else:
+            vals = struct.unpack(f"<{total}i", raw[:total * 4])
+            inv = 1.0 / 2147483648.0
+            for i in range(total):
+                buf[i] = vals[i] * inv
+        return buf, actual_frames, ch, int(sr)
+
+    def _sample_load_wav_to_slot(self, slot_idx, name, path, sync=False):
+        ln = int(slot_idx) & 15
+        slot = self.sample_slots[ln]
+        slot["name"] = str(name)[:15]
+        slot["path"] = str(path)
+        def _worker():
+            try:
+                dec = self._decode_wav_to_float(path)
+                if not dec:
+                    self.show_hud("WAV LOAD FAILED", 1.0)
+                    return
+                buf, frames, ch, sr = dec
+                if hasattr(self.lib, "mp_smp_load_wav"):
+                    rc = self.lib.mp_smp_load_wav(ln, buf, int(frames), int(ch), ctypes.c_uint32(sr))
+                    if rc > 0:
+                        slot["loaded"] = True
+                        self.show_hud(f"S{ln + 1:02d}: {slot['name'][:11]}", 0.9)
+                    else:
+                        self.show_hud("WAV DSP ERR", 0.9)
+                else:
+                    slot["loaded"] = True
+            except Exception as exc:
+                self.log(f"[SMP] wav load err: {exc}")
+                self.show_hud("WAV READ ERR", 0.9)
+        if sync:
+            _worker()
+        else:
+            self.show_hud(f"LOADING S{ln + 1:02d}...", 0.6)
+            threading.Thread(target=_worker, daemon=True).start()
+
+    def _sample_effective_params(self, slot_idx, step_idx):
+        slot = self.sample_slots[slot_idx & 15]
+        pl = slot["plocks"].get(step_idx)
+        arr = (ctypes.c_float * 16)()
+        for i in range(16):
+            arr[i] = float(pl[i]) if (pl and i in pl) else float(slot["params"][i])
+        return arr
+
+    def _sample_cond_pass(self, cond_val):
+        c = max(0, min(6, int(round(cond_val))))
+        if c == 0:
+            return True
+        if c == 1:
+            return random.random() < 0.75
+        if c == 2:
+            return random.random() < 0.50
+        if c == 3:
+            return random.random() < 0.25
+        if c == 4:
+            return (self.sample_loop_cnt % 2) == 0
+        if c == 5:
+            return (self.sample_loop_cnt % 2) == 1
+        return (self.sample_loop_cnt % 4) == 0
+
     def _tick_sample_seq(self, now):
+        # Smoothly animate the 8 virtual rotary knobs toward target values
+        dt_a = max(0.0, min(0.08, now - self.sample_knob_last_anim))
+        self.sample_knob_last_anim = now
+        k_smooth = 1.0 - math.exp(-18.0 * dt_a)
+        for i in range(8):
+            self.sample_knob_disp[i] += (self.sample_knob_target[i] - self.sample_knob_disp[i]) * k_smooth
+
         if not (self.sample_mode and (self.sample_sub & 3) == 3 and self.playing):
             return
-        step_dur = 15.0 / max(40.0, float(self.bpm))
+        # Fire scheduled ratchet repeats
+        if self.sample_ratchet_q:
+            keep_rq = []
+            for fire_t, s_ln, s_vel, s_p16 in self.sample_ratchet_q:
+                if now >= fire_t:
+                    if hasattr(self.lib, "mp_smp_trigger"):
+                        self.lib.mp_smp_trigger(s_ln, ctypes.c_float(s_vel), s_p16)
+                else:
+                    keep_rq.append((fire_t, s_ln, s_vel, s_p16))
+            self.sample_ratchet_q = keep_rq
+
+        plen = max(1, min(16, int(self.sample_len)))
+        base_dur = 15.0 / max(40.0, float(self.bpm))
+        swing_frac = (max(50, min(75, int(self.sample_swing))) - 50.0) / 50.0
+        cur_s = int(self.sample_step_cur) % plen
+        step_dur = base_dur * (1.0 + swing_frac if (cur_s & 1) == 0 else 1.0 - swing_frac)
         if self.sample_last_step_t <= 0.0:
-            self.sample_last_step_t = now
-            return
+            self.sample_last_step_t = now - step_dur
         if (now - self.sample_last_step_t) >= step_dur:
             self.sample_last_step_t += step_dur
             if (now - self.sample_last_step_t) > step_dur * 2.0:
                 self.sample_last_step_t = now
-            self.sample_step_cur = (self.sample_step_cur + 1) & 15
+            nxt_s = (cur_s + 1) % plen
+            if nxt_s == 0:
+                self.sample_loop_cnt += 1
+            self.sample_step_cur = nxt_s
+            fill_m = int(self.sample_autofill) & 3
+            fill_hit = (
+                (fill_m == 1 and (nxt_s & 3) == 3) or
+                (fill_m == 2 and (nxt_s & 1) == 1) or
+                (fill_m == 3)
+            )
+            active_ln = int(self.sample_step_lane) & 15
+            for ln in range(16):
+                slot = self.sample_slots[ln]
+                if not slot["loaded"]:
+                    continue
+                on = bool((int(self.sample_step_bits[ln]) >> nxt_s) & 1)
+                if not on and not (fill_hit and ln == active_ln):
+                    continue
+                p16 = self._sample_effective_params(ln, nxt_s)
+                if not self._sample_cond_pass(p16[7]):
+                    continue
+                vel = 0.72 if (fill_hit and not on) else 0.94
+                if hasattr(self.lib, "mp_smp_trigger"):
+                    self.lib.mp_smp_trigger(ln, ctypes.c_float(vel), p16)
+                rat = max(int(self.sample_ratchet), int(round(p16[15])))
+                if rat > 1:
+                    sub_d = base_dur / float(rat)
+                    for ri in range(1, min(4, rat)):
+                        self.sample_ratchet_q.append((now + sub_d * ri, ln, vel * (0.90 ** ri), p16))
+                if ln == active_ln and self.sample_lock_step < 0:
+                    self._sample_sync_knob_targets(ln, nxt_s, snap=False)
+
+    def _sample_tweak_top_bar(self, step):
+        s_dir = 1 if step > 0 else -1
+        sel = int(self.sample_top_sel) % 5
+        if sel == 0:
+            self.bpm = round(max(60.0, min(200.0, float(self.bpm) + s_dir * 1.0)), 1)
+            self.set_param(P_BPM, self.bpm)
+            self.show_hud(f"TEMPO: {self.bpm:.0f} BPM", 0.75)
+        elif sel == 1:
+            self.sample_autofill = (int(self.sample_autofill) + s_dir) & 3
+            self.show_hud(f"AUTO-FILL: {SAMPLE_FILL_LABELS[self.sample_autofill]}", 0.75)
+        elif sel == 2:
+            self.sample_ratchet = max(1, min(4, int(self.sample_ratchet) + s_dir))
+            self.show_hud(f"RATCHET: x{self.sample_ratchet}", 0.75)
+        elif sel == 3:
+            self.sample_swing = max(50, min(75, int(self.sample_swing) + s_dir))
+            self.show_hud(f"SWING: {self.sample_swing}%", 0.75)
+        else:
+            self.sample_len = max(1, min(16, int(self.sample_len) + s_dir))
+            self.show_hud(f"LENGTH: {self.sample_len}", 0.75)
+
+    def _sample_on_knob(self, knob, delta):
+        ki = int(knob) & 7
+        base_i = 8 if (self.sample_knob_bank & 1) else 0
+        pid = base_i + ki
+        label, lo, hi, _, step_sz = SAMPLE_PARAM_DEFS[pid]
+        now = time.monotonic()
+        idle = now - self.knob_time[ki]
+        self.knob_time[ki] = now
+        is_disc = pid in (0, 7, 15)
+        if is_disc:
+            if idle > 0.45:
+                self.knob_rest[ki] = 0.0
+            self.knob_rest[ki] += float(delta)
+            det = 10.0 if pid == 0 else 14.0
+            if abs(self.knob_rest[ki]) < det:
+                return
+            steps = 1 if self.knob_rest[ki] > 0 else -1
+            self.knob_rest[ki] = 0.0
+        else:
+            if idle > 0.25:
+                self.knob_rest[ki] = 0.0
+            self.knob_rest[ki] += float(delta)
+            steps = int(self.knob_rest[ki] / 4.0)
+            if not steps:
+                return
+            self.knob_rest[ki] -= steps * 4.0
+
+        ln = int(self.sample_step_lane) & 15
+        slot = self.sample_slots[ln]
+        lstep = int(self.sample_lock_step)
+        if lstep >= 0:
+            # Holding a step pad: write per-step p-lock without toggling off on release!
+            self.sample_step_bits[ln] |= (1 << lstep)
+            pl = slot["plocks"].setdefault(lstep, {})
+            cur = float(pl.get(pid, slot["params"][pid]))
+            nv = max(lo, min(hi, round(cur + steps * step_sz) if is_disc else (cur + steps * step_sz)))
+            pl[pid] = nv
+            self.sample_pad_plocked.add(lstep)
+            nrm = self._sample_norm_param(pid, nv)
+            self.sample_knob_target[ki] = nrm
+            self.sample_knob_disp[ki] = nrm
+            self.show_hud(f"P-LOCK S{lstep + 1:02d} {label}: {self._sample_fmt_param(pid, nv)}", 0.9)
+        else:
+            cur = float(slot["params"][pid])
+            nv = max(lo, min(hi, round(cur + steps * step_sz) if is_disc else (cur + steps * step_sz)))
+            slot["params"][pid] = nv
+            nrm = self._sample_norm_param(pid, nv)
+            self.sample_knob_target[ki] = nrm
+            self.sample_knob_disp[ki] = nrm
+            self.show_hud(f"S{ln + 1:02d} {label}: {self._sample_fmt_param(pid, nv)}", 0.75)
 
     def _toggle_drums_sync(self):
         """GROUP D + PLAY: Toggle drums in sync without stopping the main playhead."""
@@ -3206,10 +3537,17 @@ class StarfishApp:
 
     def exit_sample(self, to_page=None, msg="SAMPLE MODE OFF"):
         self.stop_transport(skip_mode_exit=True)
+        if hasattr(self.lib, "mp_smp_stop_all"):
+            self.lib.mp_smp_stop_all()
         if hasattr(self.lib, "mp_panic"):
             self.lib.mp_panic()
         self.sample_mode = False
         self.sample_drums_on = False
+        self.sample_browser_open = False
+        self.sample_replace_open = False
+        self.sample_lock_step = -1
+        self.sample_held_pads.clear()
+        self.sample_ratchet_q.clear()
         if self.sample_saved_mute_mask is not None:
             self.mute_mask = int(self.sample_saved_mute_mask)
             self.sample_saved_mute_mask = None
@@ -3232,7 +3570,7 @@ class StarfishApp:
                 "events": [],
                 "preset_idx": -1,
                 "inst_presets": [-1] * IDEAS_MAX_INST,
-                "inst_mute": 0xFF,  # v24: all 8 instruments start OFF until user enables/records them
+                "inst_mute": 0x00,  # v25: all 8 instruments start ON (SHIFT+Top 1-8 or MUTE toggles ON/OFF)
                 "inst_xpose": [0] * IDEAS_MAX_INST,
                 "inst_cut": [None] * IDEAS_MAX_INST,
                 "inst_res": [None] * IDEAS_MAX_INST,
@@ -3250,7 +3588,7 @@ class StarfishApp:
             ip = [base_p] + [-1] * (IDEAS_MAX_INST - 1)
             part["inst_presets"] = ip
         if "inst_mute" not in part:
-            part["inst_mute"] = 0xFF
+            part["inst_mute"] = 0x00
         if "drums" not in part:
             part["drums"] = 0
         if "name" not in part or not isinstance(part.get("name"), str):
@@ -3316,7 +3654,7 @@ class StarfishApp:
                                 "events": norm_evts,
                                 "preset_idx": base_p,
                                 "inst_presets": ip,
-                                "inst_mute": int(p.get("inst_mute", 0xFF)) & 0xFF,
+                                "inst_mute": int(p.get("inst_mute", 0x00)) & 0xFF,
                                 "inst_xpose": xp,
                                 "inst_cut": ic,
                                 "inst_res": ir,
@@ -3452,6 +3790,9 @@ class StarfishApp:
         ti = (int(self.ideas_active_lane) if track is None else int(track)) & 7
         m = max(12, min(114, int(midi)))
         v = max(1, min(127, int(vel)))
+        # v25: live pad/MIDI playing on the active track always auditions cleanly even if muted
+        self.ideas_audition_until[ti] = time.monotonic() + 2.5
+        self._ideas_sync_mt_mutes()
         if hasattr(self.lib, "mp_mt_note"):
             self.lib.mp_mt_note(ti, m, v)
         else:
@@ -3707,7 +4048,7 @@ class StarfishApp:
 
     def _ideas_sync_mt_mutes(self):
         part = self._ideas_ensure_part_fields(self.ideas_parts[self.ideas_play_part % IDEAS_MAX_PARTS])
-        mask = int(part.get("inst_mute", 0xFF)) & 0xFF
+        mask = int(part.get("inst_mute", 0x00)) & 0xFF
         if self.ideas_others_mute:
             mask |= (~(1 << (int(self.ideas_active_lane) & 7))) & 0xFF
         now = time.monotonic()
@@ -5776,7 +6117,13 @@ class StarfishApp:
     def on_knob(self, knob, delta):
         if not delta:
             return
+        if self.screensaver_on and abs(delta) < 2:
+            # Ignore +-1 capacitive/encoder jitter while screensaver is active
+            return
         self._wake_screensaver()
+        if self.sample_mode and (self.sample_sub & 3) == 3:
+            self._sample_on_knob(knob, delta)
+            return
         if self.ideas_mode:
             if self.recording and self.playing:
                 self.ideas_rec_knobs = min(99, self.ideas_rec_knobs + 1)
@@ -6042,11 +6389,20 @@ class StarfishApp:
             elif key == "theme":
                 self.show_hud(f"THEME: {THEME_NAMES[int(nv) % 8]}", 0.9)
             elif key == "ss_timeout":
-                self.save_global_state()
-                self.last_activity_t = time.monotonic()
-                if int(nv) == 0:
-                    self.screensaver_on = False
-                self.show_hud(f"SCREENSAVER: {SS_TIMEOUT_LABELS[int(nv) % len(SS_TIMEOUT_LABELS)]}", 0.9)
+                idx_ss = max(0, min(len(SS_TIMEOUT_LABELS) - 1, int(nv)))
+                if idx_ss == len(SS_TIMEOUT_LABELS) - 1:
+                    # "NOW": launch screensaver immediately & reset saved idle timer back to 1M (index 2)
+                    self.screensaver_on = True
+                    self.ui["ss_timeout"] = 2
+                    self.last_activity_t = time.monotonic()
+                    self.save_global_state()
+                    self.show_hud("SCREENSAVER NOW (NEXT: 1M)", 1.0)
+                else:
+                    self.save_global_state()
+                    self.last_activity_t = time.monotonic()
+                    if idx_ss == 0:
+                        self.screensaver_on = False
+                    self.show_hud(f"SCREENSAVER: {SS_TIMEOUT_LABELS[idx_ss]}", 0.9)
             elif key in ("euc_hits", "euc_rot"):
                 dp = self.drum_params[self.sel_drum & 7]
                 hits = int(self.ui["euc_hits"])
@@ -6429,6 +6785,11 @@ class StarfishApp:
                         self.fixed_vel = not self.fixed_vel
                         self.show_hud("FIXED VEL ON" if self.fixed_vel else "FIXED VEL OFF", 1.0)
                     elif ev == "LOCK":
+                        if self.sample_mode and (self.sample_sub & 3) == 3 and self.shift_down:
+                            self.sample_knob_bank ^= 1
+                            self._sample_sync_knob_targets(snap=False)
+                            self.show_hud("SAMPLE KNOBS 9-16" if self.sample_knob_bank else "SAMPLE KNOBS 1-8", 0.95)
+                            continue
                         self.mixer_open = False
                         if self.ideas_mode:
                             self.exit_ideas(to_page="HOME", msg="")
@@ -6486,7 +6847,15 @@ class StarfishApp:
                     elif ev.startswith("IDEAS_TRK_"):
                         if self.ideas_mode:
                             ti = int(ev.split("_")[2]) & 7
-                            self._ideas_select_track(ti)
+                            if self.shift_down:
+                                part_m = self._ideas_ensure_part_fields(self.ideas_parts[self.ideas_sel_part % IDEAS_MAX_PARTS])
+                                part_m["inst_mute"] = (int(part_m.get("inst_mute", 0)) ^ (1 << ti)) & 0xFF
+                                self._ideas_sync_mt_mutes()
+                                self._save_ideas()
+                                is_off = bool(part_m["inst_mute"] & (1 << ti))
+                                self.show_hud(f"T{ti + 1} {IDEAS_LANE_NAMES[ti]}: {'OFF' if is_off else 'ON'}", 0.9)
+                            else:
+                                self._ideas_select_track(ti)
                     elif ev == "GROUP_F":
                         # Standalone IDEAS songwriting mode; Edit Mode locks out exiting to other modes!
                         if self.ideas_mode and self.shift_down:
@@ -6545,7 +6914,13 @@ class StarfishApp:
                                 self._save_ideas()
                                 self.show_hud(f"PART DRUMS {'ON' if p_cur['drums'] else 'OFF'}", 0.9)
                             elif t_idx == 0:
-                                self.show_hud("SYNTH ACTIVE IN IDEAS", 0.85)
+                                p_cur = self._ideas_ensure_part_fields(self.ideas_parts[self.ideas_sel_part % IDEAS_MAX_PARTS])
+                                ti = int(self.ideas_active_lane) & 7
+                                p_cur["inst_mute"] = (int(p_cur.get("inst_mute", 0)) ^ (1 << ti)) & 0xFF
+                                self._ideas_sync_mt_mutes()
+                                self._save_ideas()
+                                is_off = bool(p_cur["inst_mute"] & (1 << ti))
+                                self.show_hud(f"T{ti + 1} {IDEAS_LANE_NAMES[ti]}: {'OFF' if is_off else 'ON'}", 0.9)
                             else:
                                 self.show_hud(f"{TRACK_NAMES[t_idx]} INACTIVE (F:EXIT)", 0.85)
                         elif self.erase_down:
@@ -6694,9 +7069,16 @@ class StarfishApp:
                                 self.ideas_play_part = self.ideas_sel_part
                                 self.ideas_play_mode = 0
                                 self._ideas_sync_mutes()
+                            if self.sample_mode and (self.sample_sub & 3) == 3:
+                                self.sample_step_cur = -1
+                                self.sample_last_step_t = 0.0
+                                self.sample_loop_cnt = 0
+                                self.sample_ratchet_q.clear()
                             self.lib.mp_set_playing(1)
                             if self.autojam_mode:
                                 self.show_hud("PAD MODE PLAY", 0.8)
+                            elif self.sample_mode and (self.sample_sub & 3) == 3:
+                                self.show_hud("SAMPLE SEQ PLAY", 0.8)
                             elif self.ideas_mode and self.recording:
                                 ii = int(self.ideas_active_lane) & 7
                                 ov_tag = "OVD" if self.ideas_overdub else "RPL"
@@ -6704,7 +7086,14 @@ class StarfishApp:
                             else:
                                 self.show_hud("PLAYING" if not self.recording else "REC + PLAYING", 0.8)
                     elif ev == "STOP":
-                        if self.ideas_mode and self.ideas_kb_open:
+                        if self.sample_mode and self.sample_replace_open:
+                            self.sample_replace_open = False
+                            self.sample_pending_wav = ("", "")
+                            self.show_hud("REPLACE CANCELLED", 0.8)
+                        elif self.sample_mode and self.sample_browser_open:
+                            self.sample_browser_open = False
+                            self.show_hud("BROWSER CLOSED", 0.75)
+                        elif self.ideas_mode and self.ideas_kb_open:
                             self.ideas_kb_open = False
                             self.show_hud("NAME CANCELLED", 0.75)
                         elif self.ideas_mode and self.ideas_part_edit_open:
@@ -7117,10 +7506,18 @@ class StarfishApp:
                             pname = str(self.presets[nxt_pi].get("name", "SYNTH"))[:14]
                             self.show_hud(f"T{ti + 1} [{bk}] {pname}", 0.9)
                     elif self.sample_mode and (self.sample_sub & 3) == 3:
-                        n_ent = max(1, len(self.sample_dir_entries))
-                        self.sample_step_lane = (int(self.sample_step_lane) + step) % n_ent
-                        if self.sample_dir_entries:
-                            self.show_hud(f"L{self.sample_step_lane + 1:02d}: {self.sample_dir_entries[self.sample_step_lane][0]}", 0.75)
+                        if self.shift_down:
+                            self._sample_tweak_top_bar(step)
+                        elif self.sample_browser_open:
+                            n_ent = max(1, len(self.sample_dir_entries))
+                            self.sample_browser_cur = (int(self.sample_browser_cur) + step) % n_ent
+                            if self.sample_dir_entries:
+                                self.show_hud(self.sample_dir_entries[self.sample_browser_cur][0], 0.65)
+                        else:
+                            self.sample_step_lane = (int(self.sample_step_lane) + step) & 15
+                            self._sample_sync_knob_targets(snap=True)
+                            nm = self.sample_slots[self.sample_step_lane]["name"] or "EMPTY"
+                            self.show_hud(f"S{self.sample_step_lane + 1:02d}: {nm[:12]}", 0.7)
                     elif self.page == "SEQ":
                         # v23: In SEQ mode, 4D encoder picks Drum Kits (never Synth presets)
                         self._apply_drum_kit(self.drum_kit + step, show_hud=True)
@@ -7154,14 +7551,33 @@ class StarfishApp:
                             if (self.sample_sub & 3) == 0:
                                 self._scan_ni_sd_plugins(quiet=False)
                             elif (self.sample_sub & 3) == 3:
-                                if self.sample_dir_entries and 0 <= self.sample_step_lane < len(self.sample_dir_entries):
-                                    nm, fullp, is_d = self.sample_dir_entries[self.sample_step_lane]
-                                    if is_d:
-                                        self._scan_samples_dir(fullp, quiet=False)
-                                    else:
-                                        self.show_hud(f"WAV: {nm}", 0.85)
+                                if self.sample_replace_open:
+                                    pnm, pfp = self.sample_pending_wav
+                                    self.sample_replace_open = False
+                                    self.sample_browser_open = False
+                                    self.sample_pending_wav = ("", "")
+                                    if pfp:
+                                        self._sample_load_wav_to_slot(self.sample_step_lane, pnm, pfp)
+                                elif not self.sample_browser_open:
+                                    self.sample_browser_open = True
+                                    self._scan_samples_dir(quiet=True)
+                                    self.show_hud("SAMPLES/ BROWSER", 0.8)
                                 else:
-                                    self._scan_samples_dir(quiet=False)
+                                    if self.sample_dir_entries and 0 <= self.sample_browser_cur < len(self.sample_dir_entries):
+                                        nm, fullp, is_d = self.sample_dir_entries[self.sample_browser_cur]
+                                        if is_d:
+                                            self._scan_samples_dir(fullp, quiet=False)
+                                        else:
+                                            slot = self.sample_slots[self.sample_step_lane & 15]
+                                            if slot["loaded"]:
+                                                self.sample_pending_wav = (nm, fullp)
+                                                self.sample_replace_open = True
+                                                self.show_hud(f"REPLACE S{self.sample_step_lane + 1:02d}?", 1.1)
+                                            else:
+                                                self.sample_browser_open = False
+                                                self._sample_load_wav_to_slot(self.sample_step_lane, nm, fullp)
+                                    else:
+                                        self._scan_samples_dir(quiet=False)
                             continue
                         if self.page == "SAVE" and self.save_bank_x_only:
                             slot = int(self.ui["save_slot"]) % BANK_X_SLOTS
@@ -7179,26 +7595,27 @@ class StarfishApp:
                                 self.page = self.save_prev_page if self.save_prev_page and self.save_prev_page != "SAVE" else "HOME"
                         elif self.ideas_mode:
                             if self.ideas_kb_open:
-                                # Handle OG M+ keyboard key activation
-                                ki = int(self.ideas_kb_idx)
+                                # Handle OG M+ keyboard key activation safely across all keys 0..41
+                                ki = max(0, min(41, int(self.ideas_kb_idx)))
+                                buf_s = str(self.ideas_kb_buf or "")[:11]
                                 sp = self.ideas_sel_part % IDEAS_MAX_PARTS
                                 part = self._ideas_ensure_part_fields(self.ideas_parts[sp])
                                 if ki == 40:
                                     self.ideas_kb_open = False
                                     self.show_hud("NAME CANCELLED", 0.75)
                                 elif ki == 41:
-                                    part["name"] = self.ideas_kb_buf.strip()[:11]
+                                    part["name"] = buf_s.strip()[:11]
                                     self.ideas_kb_open = False
                                     self._save_ideas()
                                     self.show_hud(f"SAVED: {part['name'] or 'DEFAULT'}", 0.9)
                                 elif ki == 39:
-                                    self.ideas_kb_buf = self.ideas_kb_buf[:-1]
+                                    self.ideas_kb_buf = buf_s[:-1]
                                 elif ki == 38:
-                                    if len(self.ideas_kb_buf) < 11:
-                                        self.ideas_kb_buf += " "
-                                elif 0 <= ki < 38:
-                                    if len(self.ideas_kb_buf) < 11:
-                                        self.ideas_kb_buf += IDEAS_KB_CHARS[ki]
+                                    if len(buf_s) < 11:
+                                        self.ideas_kb_buf = buf_s + " "
+                                elif 0 <= ki < min(38, len(IDEAS_KB_CHARS)):
+                                    if len(buf_s) < 11:
+                                        self.ideas_kb_buf = buf_s + str(IDEAS_KB_CHARS[ki])
                                 continue
                             if self.shift_down:
                                 # SHIFT + 4D PUSH toggles Part Summary Editor cleanly!
@@ -7314,10 +7731,18 @@ class StarfishApp:
                                 self.show_hud(f"LOADED: {pname[:18]}", 1.1)
                     elif ev in ("up", "down"):
                         if self.sample_mode and (self.sample_sub & 3) == 3:
-                            n_ent = max(1, len(self.sample_dir_entries))
-                            self.sample_step_lane = (int(self.sample_step_lane) + (-1 if ev == "up" else 1)) % n_ent
-                            if self.sample_dir_entries:
-                                self.show_hud(f"L{self.sample_step_lane + 1:02d}: {self.sample_dir_entries[self.sample_step_lane][0]}", 0.75)
+                            if self.sample_browser_open:
+                                n_ent = max(1, len(self.sample_dir_entries))
+                                self.sample_browser_cur = (int(self.sample_browser_cur) + (-1 if ev == "up" else 1)) % n_ent
+                                if self.sample_dir_entries:
+                                    self.show_hud(self.sample_dir_entries[self.sample_browser_cur][0], 0.65)
+                            else:
+                                # Bottom-to-top 4x4 slot grid matching physical pads: UP=+4, DOWN=-4
+                                dlt = 4 if ev == "up" else -4
+                                self.sample_step_lane = (int(self.sample_step_lane) + dlt) & 15
+                                self._sample_sync_knob_targets(snap=True)
+                                nm = self.sample_slots[self.sample_step_lane]["name"] or "EMPTY"
+                                self.show_hud(f"S{self.sample_step_lane + 1:02d}: {nm[:12]}", 0.7)
                         elif self.page == "SAVE" and self.save_bank_x_only:
                             if self.save_confirm_open:
                                 self.save_confirm_open = False
@@ -7392,6 +7817,17 @@ class StarfishApp:
                         else:
                             self._apply_drum_kit(self.drum_kit + (1 if ev == "up" else -1), show_hud=True)
                     elif ev in ("left", "right"):
+                        if self.sample_mode and (self.sample_sub & 3) == 3:
+                            dlt = 1 if ev == "right" else -1
+                            if self.shift_down:
+                                self.sample_top_sel = (int(self.sample_top_sel) + dlt) % 5
+                                self.show_hud(("TEMPO", "AUTO-FILL", "RATCHET", "SWING", "LEN")[self.sample_top_sel], 0.7)
+                            elif not self.sample_browser_open:
+                                self.sample_step_lane = (int(self.sample_step_lane) + dlt) & 15
+                                self._sample_sync_knob_targets(snap=True)
+                                nm = self.sample_slots[self.sample_step_lane]["name"] or "EMPTY"
+                                self.show_hud(f"S{self.sample_step_lane + 1:02d}: {nm[:12]}", 0.7)
+                            continue
                         if self.page == "SAVE" and self.save_bank_x_only:
                             if self.save_confirm_open:
                                 self.save_confirm_open = False
@@ -7514,11 +7950,14 @@ class StarfishApp:
                                 else:
                                     self.show_hud(f"PAD {pnum + 1}: EMPTY", 0.75)
                             elif (self.sample_sub & 3) == 3:
-                                # Elektron-style 16-step pad sequencer toggle!
-                                ln = int(self.sample_step_lane) & 15
-                                self.sample_step_bits[ln] ^= (1 << pnum)
-                                on_now = bool((self.sample_step_bits[ln] >> pnum) & 1)
-                                self.show_hud(f"L{ln + 1:02d} STEP {pnum + 1:02d}: {'ON' if on_now else 'OFF'}", 0.65)
+                                # Elektron-style step pad: short tap toggles step; hold + turn knob writes p-lock!
+                                now_sp = time.monotonic()
+                                if pnum not in self.sample_held_pads:
+                                    self.sample_held_pads.append(pnum)
+                                self.sample_pad_down_t[pnum] = now_sp
+                                self.sample_pad_plocked.discard(pnum)
+                                self.sample_lock_step = pnum
+                                self._sample_sync_knob_targets(self.sample_step_lane, pnum, snap=False)
                         elif self.autojam_mode:
                             # v21: Tapping pad 0..15 selects that Lucid Rhythms visual on Track 0 (Synth voice)
                             self._apply_autojam_scene(pnum)
@@ -7681,6 +8120,22 @@ class StarfishApp:
                                 self.perform_held_pads.remove(fx_id)
                             self.perform_fx = self.perform_held_pads[-1] if self.perform_held_pads else 0
                             self.set_param(P_PERF_FX, float(self.perform_fx))
+                        elif pnum in self.sample_held_pads:
+                            self.sample_held_pads.remove(pnum)
+                            down_t = self.sample_pad_down_t.pop(pnum, time.monotonic())
+                            held_dur = time.monotonic() - down_t
+                            was_pl = pnum in self.sample_pad_plocked
+                            self.sample_pad_plocked.discard(pnum)
+                            self.sample_lock_step = self.sample_held_pads[-1] if self.sample_held_pads else -1
+                            if self.sample_mode and (self.sample_sub & 3) == 3 and not was_pl and held_dur < 0.25:
+                                ln = int(self.sample_step_lane) & 15
+                                self.sample_step_bits[ln] ^= (1 << pnum)
+                                on_now = bool((self.sample_step_bits[ln] >> pnum) & 1)
+                                if not on_now:
+                                    self.sample_slots[ln]["plocks"].pop(pnum, None)
+                                self.show_hud(f"S{ln + 1:02d} STEP {pnum + 1:02d}: {'ON' if on_now else 'OFF'}", 0.65)
+                            elif self.sample_lock_step < 0:
+                                self._sample_sync_knob_targets(self.sample_step_lane, None, snap=False)
                         elif pnum in self.seq_held_pads:
                             self.seq_held_pads.remove(pnum)
                             was_plocked = pnum in self.seq_plocked_pads
@@ -8003,7 +8458,9 @@ class StarfishApp:
                 leds[erase_led] = n.led_byte(cr if self.erase_down else cw, n.BRIGHT if self.erase_down else n.DIM)
         lock_led = n.LEDS["LOCK"] if "LOCK" in n.LEDS else None
         if lock_led is not None:
-            if self.page == "LOCK" and not self.mixer_open:
+            if self.sample_mode and (self.sample_sub & 3) == 3 and self.sample_knob_bank:
+                leds[lock_led] = n.led_byte(ca, n.BRIGHT)
+            elif self.page == "LOCK" and not self.mixer_open:
                 l_act = int(self.ui["lock_action"]) & 3
                 l_col = cs if l_act == 0 else (cp if l_act == 1 else (cr if l_act == 2 else cc))
                 leds[lock_led] = n.led_byte(l_col, n.BRIGHT)
@@ -8062,14 +8519,16 @@ class StarfishApp:
             if self.sample_mode and (self.sample_sub & 3) == 3:
                 ln = int(self.sample_step_lane) & 15
                 on = bool((int(self.sample_step_bits[ln]) >> pnum) & 1)
+                has_pl = bool(self.sample_slots[ln]["plocks"].get(pnum))
                 is_cur = self.playing and (pnum == (int(self.sample_step_cur) & 15))
                 if is_cur:
                     leds[n.LED_PAD + pad] = n.led_byte(cw, n.BRIGHT)
+                elif self.sample_lock_step == pnum or (on and has_pl):
+                    leds[n.LED_PAD + pad] = n.led_byte(ca, n.BRIGHT)
                 elif on:
                     leds[n.LED_PAD + pad] = n.led_byte(cp, n.BRIGHT)
-                elif (pnum & 3) == 0:
-                    leds[n.LED_PAD + pad] = n.led_byte(ca, n.DIM)
                 else:
+                    # v25: NO yellow quarter-note marker pads — empty pads uniformly dim blue
                     leds[n.LED_PAD + pad] = n.led_byte(cb, n.DIM)
             elif self.autojam_mode:
                 act = (pnum == self.autojam_scene)
@@ -8743,16 +9202,44 @@ class StarfishApp:
         st.screensaver_on = 1 if self.screensaver_on else 0
         st.screensaver_idx = _ss_idx
         st.screensaver_t = float(now)
-        # v24: SAMPLE nested Samples/ browser + Elektron 16-step pad sequencer
+        # v24/v25: SAMPLE nested Samples/ browser + Elektron 16-slot RAM WAV sampler
         st.sample_step_lane = int(self.sample_step_lane) & 15
         st.sample_step_cur = int(self.sample_step_cur) & 15
+        st.sample_browser_open = 1 if (self.sample_mode and self.sample_browser_open) else 0
+        st.sample_browser_cur = int(self.sample_browser_cur) & 15
+        st.sample_knob_bank = int(self.sample_knob_bank) & 1
+        st.sample_lock_step = int(self.sample_lock_step) if -1 <= int(self.sample_lock_step) <= 15 else -1
+        st.sample_replace_open = 1 if (self.sample_mode and self.sample_replace_open) else 0
+        st.sample_top_sel = int(self.sample_top_sel) % 5
+        st.sample_ratchet = max(1, min(4, int(self.sample_ratchet)))
+        st.sample_autofill = int(self.sample_autofill) & 3
+        st.sample_len = max(1, min(16, int(self.sample_len)))
+        st.sample_swing = max(50, min(75, int(self.sample_swing)))
+        st.sample_pending_wav = _cstr(self.sample_pending_wav[0], 16)
+        st.autojam_sim_t = float(getattr(self, "aj_sim_t", 0.0))
+        st.ss_color_mode = 0
+        _act_slot = self.sample_slots[st.sample_step_lane]
+        _lock_pl = _act_slot["plocks"].get(int(self.sample_lock_step)) if int(self.sample_lock_step) >= 0 else None
+        _base_k = 8 if st.sample_knob_bank else 0
+        for _ki in range(8):
+            _pid = _base_k + _ki
+            _val = _lock_pl[_pid] if (_lock_pl and _pid in _lock_pl) else _act_slot["params"][_pid]
+            st.sample_knob_disp[_ki] = float(max(0.0, min(1.0, self.sample_knob_disp[_ki])))
+            st.sample_knob_lbl[_ki].value = _cstr(SAMPLE_PARAM_DEFS[_pid][0], 10)
+            st.sample_knob_val[_ki].value = _cstr(self._sample_fmt_param(_pid, _val), 12)
         for _si in range(16):
             st.sample_step_bits[_si] = int(self.sample_step_bits[_si]) & 0xFFFF
-            if _si < len(self.sample_dir_entries):
-                st.sample_dir_entries[_si].value = _cstr(self.sample_dir_entries[_si][0], 16)
-                st.sample_is_dir[_si] = 1 if self.sample_dir_entries[_si][2] else 0
+            st.sample_slot_loaded[_si] = 1 if self.sample_slots[_si]["loaded"] else 0
+            st.sample_plock_mask[_si] = 1 if _act_slot["plocks"].get(_si) else 0
+            if self.sample_browser_open:
+                if _si < len(self.sample_dir_entries):
+                    st.sample_dir_entries[_si].value = _cstr(self.sample_dir_entries[_si][0], 16)
+                    st.sample_is_dir[_si] = 1 if self.sample_dir_entries[_si][2] else 0
+                else:
+                    st.sample_dir_entries[_si].value = b""
+                    st.sample_is_dir[_si] = 0
             else:
-                st.sample_dir_entries[_si].value = b""
+                st.sample_dir_entries[_si].value = _cstr(self.sample_slots[_si]["name"], 16)
                 st.sample_is_dir[_si] = 0
         _root = os.path.abspath(self.sample_root_dir)
         _cur = os.path.abspath(self.sample_cur_path)
@@ -8985,8 +9472,8 @@ def main():
 
     nimh = load_demo()
     lib = ctypes.CDLL(so_path)
-    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 24:
-        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v24). Re-upload & rebuild via GitHub Actions.")
+    if not hasattr(lib, "mp_gfx_render_left") or not hasattr(lib, "mp_gfx_version") or lib.mp_gfx_version() < 25:
+        say("ERROR: libstarfish_dsp.so is outdated (requires gfx v25). Re-upload & rebuild via GitHub Actions.")
         sys.exit(1)
 
     lib.mp_set_gain.argtypes = (ctypes.c_float,)
@@ -9038,6 +9525,18 @@ def main():
         lib.mp_mt_note.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int)
     if hasattr(lib, "mp_mt_panic"):
         lib.mp_mt_panic.restype = None
+    if hasattr(lib, "mp_smp_load_wav"):
+        lib.mp_smp_load_wav.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_int, ctypes.c_int, ctypes.c_uint32)
+        lib.mp_smp_load_wav.restype = ctypes.c_int
+    if hasattr(lib, "mp_smp_clear_slot"):
+        lib.mp_smp_clear_slot.argtypes = (ctypes.c_int,)
+    if hasattr(lib, "mp_smp_slot_loaded"):
+        lib.mp_smp_slot_loaded.argtypes = (ctypes.c_int,)
+        lib.mp_smp_slot_loaded.restype = ctypes.c_int
+    if hasattr(lib, "mp_smp_stop_all"):
+        lib.mp_smp_stop_all.restype = None
+    if hasattr(lib, "mp_smp_trigger"):
+        lib.mp_smp_trigger.argtypes = (ctypes.c_int, ctypes.c_float, ctypes.POINTER(ctypes.c_float))
     if hasattr(lib, "mp_get_fill_active"):
         lib.mp_get_fill_active.restype = ctypes.c_int
     if hasattr(lib, "mp_panic"):

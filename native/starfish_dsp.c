@@ -895,6 +895,171 @@ static void trigger_drum(int v, float vel) {
     h->snap_mul = expf(-1.0f / (fmaxf(0.030f, snap_dec) * SAMPLE_RATE));
 }
 
+/* ==================== v25: 16-SLOT RAM-PRELOADED WAV SAMPLER (ELEKTRON-STYLE) ==================== */
+#define SMP_SLOTS      16
+#define SMP_VOICES     16
+#define SMP_MAX_FRAMES (48000 * 8) /* max 8s per slot (~1.5 MB mono float max) */
+#define SMP_DLY_LEN    24000       /* 0.5s stereo slap/echo buffer */
+#define SMP_REV_LEN    4096        /* velvet room comb buffer */
+
+typedef struct {
+    float   *pcm;        /* mono/interleaved normalized float PCM (NULL = empty) */
+    int      frames;
+    int      ch;         /* 1=mono, 2=stereo */
+    uint32_t sample_rate;
+} SmpSlot;
+
+typedef struct {
+    int   active;
+    int   slot;
+    double pos;
+    double end_pos;
+    double rate;
+    float vel;
+    float env;
+    float atk_inc;
+    float dec_mul;
+    int   atk_phase;
+    int   fade_out_rem;  /* click-free steal fade */
+    float drive;
+    float crush_bits;
+    float crush_hold;
+    int   crush_cnt;
+    float cut_k;
+    float res_k;
+    float lp1, lp2, bp;
+    float pan_l, pan_r;
+    float vol;
+    float cho_mix;
+    float rev_send;
+    float dly_send;
+    float cho_ph;
+} SmpVoice;
+
+static SmpSlot   g_smp_slots[SMP_SLOTS];
+static SmpVoice  g_smp_voices[SMP_VOICES];
+static float     g_smp_dly_l[SMP_DLY_LEN];
+static float     g_smp_dly_r[SMP_DLY_LEN];
+static int       g_smp_dly_w = 0;
+static float     g_smp_rev_l[SMP_REV_LEN];
+static float     g_smp_rev_r[SMP_REV_LEN];
+static int       g_smp_rev_w = 0;
+
+static void smp_render_sample(float *out_l, float *out_r) {
+    float mix_l = 0.0f, mix_r = 0.0f;
+    float rev_in_l = 0.0f, rev_in_r = 0.0f;
+    float dly_in_l = 0.0f, dly_in_r = 0.0f;
+    for (int vi = 0; vi < SMP_VOICES; vi++) {
+        SmpVoice *v = &g_smp_voices[vi];
+        if (!v->active) continue;
+        SmpSlot *sl = &g_smp_slots[v->slot];
+        if (!sl->pcm || sl->frames < 2 || v->pos >= v->end_pos) {
+            v->active = 0;
+            continue;
+        }
+        int i0 = (int)v->pos;
+        float fr = (float)(v->pos - (double)i0);
+        int i1 = (i0 + 1 < sl->frames) ? (i0 + 1) : i0;
+        float s_l, s_r;
+        if (sl->ch == 2) {
+            s_l = sl->pcm[i0 * 2]     + (sl->pcm[i1 * 2]     - sl->pcm[i0 * 2])     * fr;
+            s_r = sl->pcm[i0 * 2 + 1] + (sl->pcm[i1 * 2 + 1] - sl->pcm[i0 * 2 + 1]) * fr;
+        } else {
+            float m = sl->pcm[i0] + (sl->pcm[i1] - sl->pcm[i0]) * fr;
+            s_l = s_r = m;
+        }
+        v->pos += v->rate;
+
+        /* Attack / Decay envelope + click-free voice-steal fade-out */
+        if (v->atk_phase) {
+            v->env += v->atk_inc;
+            if (v->env >= 1.0f) { v->env = 1.0f; v->atk_phase = 0; }
+        } else {
+            v->env *= v->dec_mul;
+        }
+        float fg = 1.0f;
+        if (v->fade_out_rem > 0) {
+            fg = (float)v->fade_out_rem / 128.0f;
+            v->fade_out_rem--;
+            if (v->fade_out_rem == 0) v->active = 0;
+        }
+        /* Gentle 3 ms end-of-sample fade to avoid pops */
+        double rem = v->end_pos - v->pos;
+        if (rem < 144.0) fg *= clampf((float)(rem / 144.0), 0.0f, 1.0f);
+        if (v->env < 0.0004f) { v->active = 0; continue; }
+
+        float mono = 0.5f * (s_l + s_r);
+        /* Bitcrush when enabled */
+        if (v->crush_bits > 0.02f) {
+            int hold_n = 1 + (int)(v->crush_bits * 10.0f);
+            if (++v->crush_cnt >= hold_n) {
+                v->crush_cnt = 0;
+                float q = 256.0f - v->crush_bits * 236.0f;
+                if (q < 8.0f) q = 8.0f;
+                v->crush_hold = floorf(mono * q) / q;
+            }
+            mono = v->crush_hold;
+            s_l = s_r = mono;
+        }
+        /* Soft drive saturation */
+        if (v->drive > 1.01f) {
+            float drv = v->drive;
+            s_l = fast_tanh(s_l * drv) / fast_tanh(drv);
+            s_r = fast_tanh(s_r * drv) / fast_tanh(drv);
+        }
+        /* 2-pole State Variable Low-Pass Filter with resonance */
+        float f_in = 0.5f * (s_l + s_r);
+        float hp = f_in - v->lp1 - v->res_k * v->bp;
+        v->bp = sanitize(v->bp + v->cut_k * hp);
+        v->lp1 = sanitize(v->lp1 + v->cut_k * v->bp);
+        if (fabsf(v->bp) > 1.2f) v->bp = fast_tanh(v->bp * 0.7f) * 1.4f;
+        float diff = (s_l - s_r) * 0.5f;
+        float fl = v->lp1 + diff * 0.5f;
+        float fr_s = v->lp1 - diff * 0.5f;
+
+        /* Subtle stereo chorus spread */
+        if (v->cho_mix > 0.01f) {
+            v->cho_ph += 0.00018f;
+            if (v->cho_ph >= 1.0f) v->cho_ph -= 1.0f;
+            float w = fast_sin01(v->cho_ph) * v->cho_mix * 0.28f;
+            float tl = fl * (1.0f + w) + fr_s * w * 0.3f;
+            float tr = fr_s * (1.0f - w) + fl * w * 0.3f;
+            fl = tl; fr_s = tr;
+        }
+
+        float amp = v->env * fg * v->vel * v->vol;
+        float ol = fl * v->pan_l * amp;
+        float or_s = fr_s * v->pan_r * amp;
+        mix_l += ol;
+        mix_r += or_s;
+        rev_in_l += ol * v->rev_send;
+        rev_in_r += or_s * v->rev_send;
+        dly_in_l += ol * v->dly_send;
+        dly_in_r += or_s * v->dly_send;
+    }
+
+    /* Warm stereo delay return (ping-pong 180 ms / 270 ms feel) */
+    int d_rd_l = (g_smp_dly_w + SMP_DLY_LEN - 14400) % SMP_DLY_LEN;
+    int d_rd_r = (g_smp_dly_w + SMP_DLY_LEN - 18000) % SMP_DLY_LEN;
+    float dl = g_smp_dly_l[d_rd_l];
+    float dr = g_smp_dly_r[d_rd_r];
+    g_smp_dly_l[g_smp_dly_w] = sanitize(dly_in_l + dr * 0.42f);
+    g_smp_dly_r[g_smp_dly_w] = sanitize(dly_in_r + dl * 0.42f);
+    if (++g_smp_dly_w >= SMP_DLY_LEN) g_smp_dly_w = 0;
+
+    /* Silky velvet room reverb return */
+    int r_rd_l = (g_smp_rev_w + SMP_REV_LEN - 3313) & (SMP_REV_LEN - 1);
+    int r_rd_r = (g_smp_rev_w + SMP_REV_LEN - 3917) & (SMP_REV_LEN - 1);
+    float rl = g_smp_rev_l[r_rd_l];
+    float rr = g_smp_rev_r[r_rd_r];
+    g_smp_rev_l[g_smp_rev_w] = sanitize(rev_in_l * 0.6f + rl * 0.68f);
+    g_smp_rev_r[g_smp_rev_w] = sanitize(rev_in_r * 0.6f + rr * 0.68f);
+    g_smp_rev_w = (g_smp_rev_w + 1) & (SMP_REV_LEN - 1);
+
+    *out_l += mix_l + dl * 0.45f + rl * 0.48f;
+    *out_r += mix_r + dr * 0.45f + rr * 0.48f;
+}
+
 static void stream_push_audio(const float *out_lr, int frames);
 
 static void render_block(float *out_lr, int frames) {
@@ -2470,13 +2635,16 @@ static void render_block(float *out_lr, int frames) {
         }
         g_perf_w = (g_perf_w + 1) & (PERF_BUF_LEN - 1);
 
-        /* ---- v15 HI-FI EAR-SAFE MASTER BUS: DC Block -> 2-Pole Silk LP (~10.5kHz) -> 4-Track Auto-Balance -> Glue Comp -> Limiter ---- */
+        /* Mix v25 RAM-preloaded WAV sampler cleanly into stereo bus */
+        smp_render_sample(&sl, &sr);
+
+        /* ---- v25 HI-FI MASTER BUS: DC Block -> Crisp 2-Pole Silk LP (~10.5kHz -3dB) -> 4-Track Auto-Balance -> Glue Comp -> Limiter ---- */
         sl = sanitize(sl);
         sr = sanitize(sr);
         float dc_l = sl - g_dc_x_l + 0.997f * g_dc_y_l; g_dc_x_l = sl; g_dc_y_l = sanitize(dc_l);
         float dc_r = sr - g_dc_x_r + 0.997f * g_dc_y_r; g_dc_x_r = sr; g_dc_y_r = sanitize(dc_r);
-        /* Gentle 2-pole zero-resonance silk low-pass (~10.5 kHz) eliminates ear-piercing ultrasonic harshness */
-        const float air_k = 0.56f;
+        /* Crisp 2-pole zero-resonance silk low-pass (air_k=0.85 => -3dB ~10.5kHz, open top end with zero ultrasonic harshness) */
+        const float air_k = 0.85f;
         g_air_lp1_l = sanitize(g_air_lp1_l + (dc_l - g_air_lp1_l) * air_k);
         g_air_lp2_l = sanitize(g_air_lp2_l + (g_air_lp1_l - g_air_lp2_l) * air_k);
         g_air_lp1_r = sanitize(g_air_lp1_r + (dc_r - g_air_lp1_r) * air_k);
@@ -2511,9 +2679,9 @@ static void render_block(float *out_lr, int frames) {
         sl *= g_lim_env;
         sr *= g_lim_env;
 
-        /* Final NaN/denormal guard + hard safety clamp */
-        float ml = clampf(sanitize(sl), -0.98f, 0.98f);
-        float mr = clampf(sanitize(sr), -0.98f, 0.98f);
+        /* Final soft-knee safety saturation + NaN/denormal guard */
+        float ml = clampf(sanitize(soft_knee_hifi(sl)), -0.98f, 0.98f);
+        float mr = clampf(sanitize(soft_knee_hifi(sr)), -0.98f, 0.98f);
         out_lr[i * 2]     = ml;
         out_lr[i * 2 + 1] = mr;
 
@@ -3712,6 +3880,129 @@ void mp_stats(uint32_t *out_5) {
     out_5[3] = g_worst_us;
     out_5[4] = (uint32_t)(g_peak_lvl * 100.0f);
     g_worst_us = 0;
+}
+
+/* ==================== v25: EXPORTED SAMPLER API ==================== */
+int mp_smp_load_wav(int slot, const float *pcm, int frames, int ch, uint32_t sr) {
+    if (slot < 0 || slot >= SMP_SLOTS || !pcm || frames < 2 || (ch != 1 && ch != 2)) return -1;
+    if (frames > SMP_MAX_FRAMES) frames = SMP_MAX_FRAMES;
+    float *buf = (float *)malloc((size_t)frames * (size_t)ch * sizeof(float));
+    if (!buf) return -2;
+    memcpy(buf, pcm, (size_t)frames * (size_t)ch * sizeof(float));
+
+    pthread_mutex_lock(&g_lock);
+    for (int vi = 0; vi < SMP_VOICES; vi++) {
+        if (g_smp_voices[vi].slot == slot) g_smp_voices[vi].active = 0;
+    }
+    float *old = g_smp_slots[slot].pcm;
+    g_smp_slots[slot].pcm = buf;
+    g_smp_slots[slot].frames = frames;
+    g_smp_slots[slot].ch = ch;
+    g_smp_slots[slot].sample_rate = (sr >= 8000 && sr <= 192000) ? sr : 48000u;
+    pthread_mutex_unlock(&g_lock);
+    if (old) free(old);
+    return frames;
+}
+
+void mp_smp_clear_slot(int slot) {
+    if (slot < 0 || slot >= SMP_SLOTS) return;
+    pthread_mutex_lock(&g_lock);
+    for (int vi = 0; vi < SMP_VOICES; vi++) {
+        if (g_smp_voices[vi].slot == slot) g_smp_voices[vi].active = 0;
+    }
+    float *old = g_smp_slots[slot].pcm;
+    g_smp_slots[slot].pcm = NULL;
+    g_smp_slots[slot].frames = 0;
+    g_smp_slots[slot].ch = 1;
+    g_smp_slots[slot].sample_rate = 48000u;
+    pthread_mutex_unlock(&g_lock);
+    if (old) free(old);
+}
+
+int mp_smp_slot_loaded(int slot) {
+    if (slot < 0 || slot >= SMP_SLOTS) return 0;
+    return g_smp_slots[slot].pcm != NULL && g_smp_slots[slot].frames > 1 ? 1 : 0;
+}
+
+void mp_smp_stop_all(void) {
+    pthread_mutex_lock(&g_lock);
+    for (int vi = 0; vi < SMP_VOICES; vi++) {
+        g_smp_voices[vi].active = 0;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+/* params[16]: 0=pitch_st(-24..24), 1=len(0..1), 2=drive(0..1), 3=cut(0..1), 4=res(0..1),
+               5=pan(0..1), 6=vol(0..1), 7=cond(unused DSP), 8=atk(0..1), 9=start(0..1),
+               10=end(0..1), 11=crush(0..1), 12=chorus(0..1), 13=reverb(0..1), 14=delay(0..1), 15=ratchet */
+void mp_smp_trigger(int slot, float vel, const float *p16) {
+    if (slot < 0 || slot >= SMP_SLOTS) return;
+    pthread_mutex_lock(&g_lock);
+    SmpSlot *sl = &g_smp_slots[slot];
+    if (!sl->pcm || sl->frames < 2) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
+    /* Prefer free voice, else gently fade-out same-slot or oldest active voice */
+    int pick = -1;
+    for (int vi = 0; vi < SMP_VOICES; vi++) {
+        if (!g_smp_voices[vi].active) { pick = vi; break; }
+    }
+    if (pick < 0) {
+        pick = 0;
+        for (int vi = 0; vi < SMP_VOICES; vi++) {
+            if (g_smp_voices[vi].slot == slot) { pick = vi; break; }
+        }
+    }
+    SmpVoice *v = &g_smp_voices[pick];
+    float pitch_st = p16 ? clampf(p16[0], -24.0f, 24.0f) : 0.0f;
+    float len_n    = p16 ? clampf(p16[1], 0.02f, 1.0f)   : 0.90f;
+    float drive_n  = p16 ? clampf(p16[2], 0.0f, 1.0f)    : 0.0f;
+    float cut_n    = p16 ? clampf(p16[3], 0.0f, 1.0f)    : 1.0f;
+    float res_n    = p16 ? clampf(p16[4], 0.0f, 1.0f)    : 0.08f;
+    float pan_n    = p16 ? clampf(p16[5], 0.0f, 1.0f)    : 0.5f;
+    float vol_n    = p16 ? clampf(p16[6], 0.0f, 1.0f)    : 0.85f;
+    float atk_n    = p16 ? clampf(p16[8], 0.0f, 1.0f)    : 0.0f;
+    float start_n  = p16 ? clampf(p16[9], 0.0f, 0.92f)   : 0.0f;
+    float end_n    = p16 ? clampf(p16[10], 0.08f, 1.0f)  : 1.0f;
+    if (end_n <= start_n + 0.04f) end_n = clampf(start_n + 0.04f, 0.08f, 1.0f);
+    float crush_n  = p16 ? clampf(p16[11], 0.0f, 1.0f)   : 0.0f;
+    float cho_n    = p16 ? clampf(p16[12], 0.0f, 1.0f)   : 0.0f;
+    float rev_n    = p16 ? clampf(p16[13], 0.0f, 1.0f)   : 0.12f;
+    float dly_n    = p16 ? clampf(p16[14], 0.0f, 1.0f)   : 0.0f;
+
+    v->active = 1;
+    v->slot = slot;
+    v->pos = (double)(start_n * (float)(sl->frames - 1));
+    v->end_pos = (double)(end_n * (float)(sl->frames - 1));
+    double sr_ratio = (double)sl->sample_rate / (double)SAMPLE_RATE;
+    v->rate = sr_ratio * pow(2.0, (double)pitch_st / 12.0);
+    v->vel = clampf(vel, 0.05f, 1.0f);
+    /* Always at least 2 ms attack fade-in to eliminate trigger clicks */
+    float atk_sec = 0.002f + atk_n * atk_n * 0.48f;
+    v->env = 0.0f;
+    v->atk_inc = 1.0f / (atk_sec * SAMPLE_RATE);
+    v->atk_phase = 1;
+    float dec_sec = (len_n >= 0.96f) ? 8.0f : (0.04f + len_n * len_n * 3.2f);
+    v->dec_mul = expf(-1.0f / (dec_sec * SAMPLE_RATE));
+    v->fade_out_rem = 0;
+    v->drive = 1.0f + drive_n * 4.5f;
+    v->crush_bits = crush_n;
+    v->crush_hold = 0.0f;
+    v->crush_cnt = 0;
+    float fc = 90.0f * powf(200.0f, cut_n);
+    v->cut_k = clampf(2.0f * fast_sin01(fc * (0.5f / SAMPLE_RATE)), 0.01f, 0.78f);
+    v->res_k = clampf(1.35f - res_n * 1.18f, 0.14f, 1.4f);
+    v->lp1 = v->lp2 = v->bp = 0.0f;
+    float ang = pan_n * 1.5707963f;
+    v->pan_l = cosf(ang);
+    v->pan_r = sinf(ang);
+    v->vol = vol_n * 1.1f;
+    v->cho_mix = cho_n;
+    v->rev_send = rev_n * 0.65f;
+    v->dly_send = dly_n * 0.65f;
+    v->cho_ph = 0.0f;
+    pthread_mutex_unlock(&g_lock);
 }
 
 #ifdef NO_ALSA
